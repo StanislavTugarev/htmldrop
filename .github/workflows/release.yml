@@ -57,13 +57,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(cut -d' ' -f1 "dist/$ASSET.sha256")
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --title "$GITHUB_REF_NAME" \
-            --notes "build-index for x86_64 Linux (static, musl).
+          notes="build-index for x86_64 Linux (static, musl).
 
           To use it in a space repository, set in .github/workflows/pages.yml:
 
               BUILD_INDEX_VERSION: $GITHUB_REF_NAME
               BUILD_INDEX_SHA256: $sha"
+          # A release may already exist if it was created in the GitHub UI
+          # (that also creates the tag): then attach the files to it.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --notes "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"
+          fi

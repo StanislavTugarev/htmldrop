@@ -20,7 +20,7 @@ env:
   # and checksum. To upgrade, change both lines to the values from the release notes.
   BUILD_INDEX_REPO: StanislavTugarev/htmldrop
   BUILD_INDEX_VERSION: v0.1.0
-  BUILD_INDEX_SHA256: REPLACE_WITH_SHA256_FROM_RELEASE_NOTES
+  BUILD_INDEX_SHA256: 97d419e769986082407366d37df61f8a4951c0cb8f3fd8fe09993744d219d953
 
 jobs:
   deploy:
