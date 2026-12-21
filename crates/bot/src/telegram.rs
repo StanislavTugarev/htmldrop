@@ -275,7 +275,10 @@ async fn create_invite(space: &Membership, tg_id: i64, arg: &str, app: &App) -> 
     ))
 }
 
-const CB_REMOVE_MEMBER: &str = "mrm:";
+// Callback data prefixes. Payloads are ids only, never user data.
+const CB_MEMBERS: &str = "mls:"; // mls:<space>: show the member list
+const CB_REMOVE_ASK: &str = "mra:"; // mra:<space>:<tg_id>: ask to confirm removal
+const CB_REMOVE_MEMBER: &str = "mrm:"; // mrm:<space>:<tg_id>: confirmed removal
 
 async fn members_view(space: &Membership, app: &App) -> Result<(String, InlineKeyboardMarkup)> {
     let members = db::members(&app.db, space.space_id).await?;
@@ -292,49 +295,113 @@ async fn members_view(space: &Membership, app: &App) -> Result<(String, InlineKe
         if m.role == "member" {
             rows.push(vec![InlineKeyboardButton::callback(
                 format!("Удалить {name}"),
-                format!("{CB_REMOVE_MEMBER}{}:{}", space.space_id, m.tg_id),
+                format!("{CB_REMOVE_ASK}{}:{}", space.space_id, m.tg_id),
             )]);
         }
     }
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
 
+/// Parses `<space uuid>:<tg_id>`.
+fn parse_space_member(payload: &str) -> Result<(Uuid, i64)> {
+    let (space_id, target) = payload.split_once(':').context("malformed callback data")?;
+    Ok((space_id.parse()?, target.parse()?))
+}
+
 async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
-    let tg_id = tg_id(&q.from)?;
     let data = q.data.as_deref().unwrap_or_default();
-
-    if let Some(rest) = data.strip_prefix(CB_REMOVE_MEMBER) {
-        let (space_id, target) = rest.split_once(':').context("malformed callback data")?;
-        let space_id: Uuid = space_id.parse()?;
-        let target: i64 = target.parse()?;
-
-        // Re-check the role on every press: the button may be stale.
-        let space = db::membership(&app.db, space_id, tg_id).await?;
-        let Some(space) = space.filter(|s| s.is_owner()) else {
-            bot.answer_callback_query(q.id.clone())
-                .text(OWNER_ONLY)
-                .await?;
-            return Ok(());
-        };
-        let removed = db::remove_member(&app.db, space_id, target).await?;
-        if removed {
-            tracing::info!(%space_id, target, "member removed");
-        }
-        bot.answer_callback_query(q.id.clone())
-            .text(if removed {
-                "Участник удалён."
-            } else {
-                "Этот пользователь уже не участник."
-            })
-            .await?;
-        if let Some(message) = &q.message {
-            refresh_members_message(bot, message.chat().id, message.id(), &space, app).await?;
-        }
-        return Ok(());
+    if let Some(payload) = data.strip_prefix(CB_MEMBERS) {
+        return member_callback(bot, q, app, payload.parse()?, None, false).await;
     }
-
+    if let Some(payload) = data.strip_prefix(CB_REMOVE_ASK) {
+        let (space_id, target) = parse_space_member(payload)?;
+        return member_callback(bot, q, app, space_id, Some(target), false).await;
+    }
+    if let Some(payload) = data.strip_prefix(CB_REMOVE_MEMBER) {
+        let (space_id, target) = parse_space_member(payload)?;
+        return member_callback(bot, q, app, space_id, Some(target), true).await;
+    }
     bot.answer_callback_query(q.id.clone()).await?;
     Ok(())
+}
+
+/// Member management buttons: back to the list (`target` is None), ask to
+/// confirm removal (`confirmed` false) or remove (`confirmed` true).
+async fn member_callback(
+    bot: &Tg,
+    q: &CallbackQuery,
+    app: &App,
+    space_id: Uuid,
+    target: Option<i64>,
+    confirmed: bool,
+) -> Result<()> {
+    // Re-check the role on every press: the button may be stale.
+    let space = db::membership(&app.db, space_id, tg_id(&q.from)?).await?;
+    let Some(space) = space.filter(|s| s.is_owner()) else {
+        bot.answer_callback_query(q.id.clone())
+            .text(OWNER_ONLY)
+            .await?;
+        return Ok(());
+    };
+    let Some(message) = &q.message else {
+        bot.answer_callback_query(q.id.clone()).await?;
+        return Ok(());
+    };
+    let (chat_id, message_id) = (message.chat().id, message.id());
+
+    match (target, confirmed) {
+        (Some(target), false) => {
+            let members = db::members(&app.db, space_id).await?;
+            let Some(m) = members
+                .iter()
+                .find(|m| m.tg_id == target && m.role == "member")
+            else {
+                bot.answer_callback_query(q.id.clone())
+                    .text("Этот пользователь уже не участник.")
+                    .await?;
+                return refresh_members_message(bot, chat_id, message_id, &space, app).await;
+            };
+            let name = display_name(&m.first_name, m.username.as_deref(), m.tg_id);
+            let keyboard = InlineKeyboardMarkup::new(vec![vec![
+                InlineKeyboardButton::callback(
+                    "Да, удалить",
+                    format!("{CB_REMOVE_MEMBER}{space_id}:{target}"),
+                ),
+                InlineKeyboardButton::callback("Отмена", format!("{CB_MEMBERS}{space_id}")),
+            ]]);
+            bot.answer_callback_query(q.id.clone()).await?;
+            bot.edit_message_text(
+                chat_id,
+                message_id,
+                format!(
+                    "Удалить {} из пространства <b>{}</b>? Публиковать он больше не сможет.",
+                    escape_html(&name),
+                    escape_html(&space.name())
+                ),
+            )
+            .reply_markup(keyboard)
+            .await?;
+            Ok(())
+        }
+        (Some(target), true) => {
+            let removed = db::remove_member(&app.db, space_id, target).await?;
+            if removed {
+                tracing::info!(%space_id, target, "member removed");
+            }
+            bot.answer_callback_query(q.id.clone())
+                .text(if removed {
+                    "Участник удалён."
+                } else {
+                    "Этот пользователь уже не участник."
+                })
+                .await?;
+            refresh_members_message(bot, chat_id, message_id, &space, app).await
+        }
+        (None, _) => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            refresh_members_message(bot, chat_id, message_id, &space, app).await
+        }
+    }
 }
 
 async fn refresh_members_message(
@@ -409,8 +476,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_member_callback_fits_telegram_limit() {
-        let data = format!("{CB_REMOVE_MEMBER}{}:{}", Uuid::new_v4(), i64::MAX);
-        assert!(data.len() <= 64, "{} bytes", data.len());
+    fn member_callbacks_fit_telegram_limit() {
+        for prefix in [CB_REMOVE_ASK, CB_REMOVE_MEMBER] {
+            let data = format!("{prefix}{}:{}", Uuid::new_v4(), i64::MAX);
+            assert!(data.len() <= 64, "{} bytes", data.len());
+            assert_eq!(
+                parse_space_member(&data[prefix.len()..]).unwrap().1,
+                i64::MAX
+            );
+        }
     }
 }

@@ -13,6 +13,13 @@ use crate::telegram::App;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Local development convenience. Production has no .env file, and a missing
+    // one is not an error; variables already set in the environment win.
+    match dotenvy::dotenv() {
+        Ok(_) => {}
+        Err(e) if e.not_found() => {}
+        Err(e) => return Err(e).context("reading .env"),
+    }
     let cfg = Config::from_env()?;
     init_logging(cfg.bot_mode);
 
