@@ -104,7 +104,7 @@ pub fn file_stem(file_name: &str) -> Option<String> {
 ///
 /// Only letters and digits are transliterated: emoji and symbols are separators
 /// (deunicode would otherwise turn 🙂 into "slight smile"), and apostrophes that
-/// deunicode produces for ъ/ь are dropped.
+/// deunicode produces for Cyrillic hard and soft signs are dropped.
 pub fn slugify(input: &str) -> String {
     let mut out = String::new();
     let mut dash = false;
@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn extracts_title() {
         assert_eq!(
-            extract_title("<html><head><TITLE lang=en>\n  Отчёт &amp; план\n</title>").as_deref(),
-            Some("Отчёт & план")
+            extract_title("<html><head><TITLE lang=en>\n  Report &amp; plan\n</title>").as_deref(),
+            Some("Report & plan")
         );
         assert_eq!(extract_title("<title></title>"), None);
         assert_eq!(extract_title("<titles>x</titles>"), None);
@@ -451,11 +451,11 @@ mod tests {
 
     #[test]
     fn truncates_description_at_word_boundary() {
-        let long = "слово ".repeat(100);
+        let long = "word ".repeat(100);
         let html = format!(r#"<meta name="description" content="{long}">"#);
         let d = extract_description(&html).unwrap();
         assert!(d.chars().count() <= DESCRIPTION_MAX_CHARS);
-        assert!(d.ends_with("слово…"), "{d}");
+        assert!(d.ends_with("word…"), "{d}");
     }
 
     #[test]
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn slugify_caps_length() {
-        let s = slugify(&"длинное слово ".repeat(20));
+        let s = slugify(&"a long phrase ".repeat(20));
         assert!(s.len() <= SLUG_MAX_LEN);
         assert!(!s.ends_with('-'));
         assert!(s
@@ -577,8 +577,8 @@ mod tests {
     #[test]
     fn decodes_entities() {
         assert_eq!(
-            decode_entities("a &amp; b &#1055;&#x438; &unknown; & x"),
-            "a & b Пи &unknown; & x"
+            decode_entities("a &amp; b &#80;&#x69; &unknown; & x"),
+            "a & b Pi &unknown; & x"
         );
     }
 }

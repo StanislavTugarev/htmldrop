@@ -1,281 +1,285 @@
-# htmldrop — ТЗ
+# htmldrop — specification
 
-## 1. Что строим
+## 1. What we are building
 
-Telegram-бот, которому отправляешь `.html`-файл (обычно сгенерированный AI, например Claude), а он публикует его на GitHub Pages: коммит в отдельную ветку → PR → автоматический merge → деплой Pages → бот присылает ссылку, когда страница реально открывается. На корне сайта — страница-навигатор со списком опубликованных страниц.
+A Telegram bot that takes an `.html` file (usually AI-generated, for example by Claude) and publishes it to GitHub Pages: a commit in a separate branch → PR → automatic merge → Pages deploy → the bot sends a link once the page actually opens. The site root is a navigator page listing the published pages.
 
-Ключевые свойства:
+Key properties:
 
-- **Пространство (space)** = один GitHub-репозиторий с Pages. У пространства есть владелец и участники (whitelist). Публиковать могут только участники.
-- Смотреть страницы может кто угодно по ссылке, без GitHub-аккаунта. Публиковать через бота тоже можно без GitHub-аккаунта: коммитит бот.
-- **Бот и контент разделены.** Код бота — этот репозиторий. Контент — в репозитории пространства, созданном из шаблона (папка `template/` этого репо станет отдельным template-репо).
-- **Фаза 1:** одно пространство, авторизация в GitHub через fine-grained PAT из env.
-- **Фаза 2:** публичный мультитенантный бот: любой создаёт репо из шаблона, ставит GitHub App, и бот работает с его репо. Код фазы 1 должен переживать переход без переписывания: меняется только источник токена и выбор репо.
+- **A space** is one GitHub repository with Pages. A space has an owner and members (a whitelist). Only members can publish.
+- Anyone with the link can view pages, no GitHub account needed. Publishing through the bot does not need a GitHub account either: the bot makes the commits.
+- **The bot and the content are separate.** The bot's code is this repository. The content lives in the space repository, created from a template (the `template/` folder of this repo will become a separate template repo).
+- **Phase 1:** one space, GitHub authorization with a fine-grained PAT from env.
+- **Phase 2:** a public multi-tenant bot: anyone creates a repo from the template, installs the GitHub App, and the bot works with their repo. Phase 1 code must survive the transition without a rewrite: only the token source and the choice of repo change.
 
-## 2. Стек
+## 2. Stack
 
 - Rust (stable, edition 2021), `tokio`
-- `teloxide` — Telegram (long polling для локальной разработки, webhook для прода; webhook — через `teloxide::update_listeners::webhooks::axum_to_router`, чтобы смержить с нашими роутами)
-- `axum` — HTTP: webhook Telegram, `/healthz`, в фазе 2 callback GitHub App
-- `octocrab` — GitHub API (поддерживает и PAT, и GitHub App). Для эндпоинтов, которых в нём нет, — его generic-методы `get`/`post`/`patch`, не отдельный HTTP-клиент
-- `reqwest` — только для поллинга опубликованной страницы
-- `sqlx` (postgres, runtime tokio, rustls, migrate, uuid, chrono) — Postgres, миграции в `migrations/`, применяются при старте через `sqlx::migrate!`
-- `serde`, `serde_json`, `anyhow`, `tracing`, `tracing-subscriber` (JSON-логи в проде), `uuid`, `chrono`, `sha2`, `rand`
-- Транслитерация для slug — `deunicode` или своя небольшая таблица ru→lat (на выбор, обоснуй)
-- Парсинг HTML для извлечения `<title>`/meta: можно `scraper`, можно аккуратный поиск по строке, если покрыт тестами. Предпочтение — простейшее рабочее
+- `teloxide` — Telegram (long polling for local development, webhook for production; the webhook goes through `teloxide::update_listeners::webhooks::axum_to_router` so that it can be merged with our routes)
+- `axum` — HTTP: Telegram webhook, `/healthz`, the GitHub App callback in phase 2
+- `octocrab` — GitHub API (supports both PAT and GitHub App). For endpoints it lacks, use its generic `get`/`post`/`patch` methods, not a separate HTTP client
+- `reqwest` — only for polling the published page
+- `sqlx` (postgres, runtime tokio, rustls, migrate, uuid, chrono) — Postgres, migrations in `migrations/`, applied at startup with `sqlx::migrate!`
+- `serde`, `serde_json`, `anyhow`, `tracing`, `tracing-subscriber` (JSON logs in production), `uuid`, `chrono`, `sha2`, `rand`
+- `dotenvy` — loads an optional `.env` for local development
+- Slug transliteration — `deunicode` or a small custom ru→lat table (your choice, justify it)
+- HTML parsing to extract `<title>`/meta: `scraper` is fine, careful string search is fine if covered by tests. Prefer the simplest thing that works
 
-Всё на Rust, включая генератор навигатора (крейт `site`, см. ниже). У `site` минимум зависимостей: `serde`, `serde_json`, `chrono` и стандартная библиотека. Без tokio и HTTP: это синхронная CLI-утилита.
+Everything is in Rust, including the navigator generator (the `site` crate, see below). `site` has minimal dependencies: `serde`, `serde_json`, `chrono` and the standard library. No tokio and no HTTP: it is a synchronous CLI tool.
 
-Деплой: Google Cloud Run + Postgres на Neon (бесплатный тариф; бот видит только `DATABASE_URL`).
+Deployment: Google Cloud Run + Postgres on Neon (free tier; the bot only sees `DATABASE_URL`).
 
-## 3. Структура репозитория
+## 3. Repository layout
 
-Cargo workspace из двух крейтов. Разделение нужно, чтобы релизная сборка генератора не тянула tokio, sqlx и teloxide, а схема `meta.json` была одним типом на двоих.
+A Cargo workspace with two crates. The split keeps tokio, sqlx and teloxide out of the generator's release build, and makes the `meta.json` schema a single type shared by both.
 
 ```
 /Cargo.toml         workspace
-/crates/bot/        бинарник бота; зависит от `site` (тип Meta)
+/crates/bot/        the bot binary; depends on `site` (the Meta type)
   src/
   migrations/
-/crates/site/       lib: типы Meta/SiteConfig + рендер навигатора; bin `build-index`
+/crates/site/       lib: Meta/SiteConfig types + navigator rendering; bin `build-index`
   src/lib.rs
   src/bin/build-index.rs
-/Dockerfile         образ бота
+/Dockerfile         bot image
 /.env.example
 /.github/workflows/
-  ci.yml            fmt + clippy + test на push/PR
-  release.yml       на тег v*: статический build-index под x86_64-unknown-linux-musl → GitHub Release (+ .sha256)
-/deploy/README.md   как деплоить в Cloud Run
-/template/          содержимое будущего template-репо для страниц
+  ci.yml            fmt + clippy + test on push/PR
+  release.yml       on tag v*: static build-index for x86_64-unknown-linux-musl → GitHub Release (+ .sha256)
+/deploy/README.md   how to deploy to Cloud Run
+/template/          contents of the future template repo for pages
   .github/workflows/pages.yml
   site.json
   pages/.gitkeep
   p/.gitkeep
-  README.md         как поднять своё пространство
+  README.md         how to set up your own space
 ```
 
-Репозиторий бота публичный: шаблонные репо скачивают из его релизов бинарник `build-index` без авторизации.
+The bot repository is public: template repos download the `build-index` binary from its releases without authorization.
 
-## 4. Репозиторий пространства (`template/`)
+## 4. Space repository (`template/`)
 
-### Раскладка контента
+### Content layout
 
-- `pages/<slug>/index.html` + `pages/<slug>/meta.json` — **listed**-страницы, попадают в навигатор.
-- `p/<random-id>/index.html` + `meta.json` — **unlisted**-страницы, в навигатор не попадают. `random-id` — 10 символов `[a-z0-9]`.
-- `site.json` — `{ "title": "...", "description": "..." }`, заголовок навигатора.
+- `pages/<slug>/index.html` + `pages/<slug>/meta.json` — **listed** pages, shown in the navigator.
+- `p/<random-id>/index.html` + `meta.json` — **unlisted** pages, not shown in the navigator. `random-id` is 10 characters of `[a-z0-9]`.
+- `site.json` — `{ "title": "...", "description": "..." }`, the navigator heading.
+- `meta.json` is written by the bot: `{ "title", "description", "listed", "published_at", "updated_at" }` (times in RFC 3339). **No Telegram IDs or author names in the repo**: the repo may be public, so authorship is stored only in the bot's database.
 
-### Соответствие путей в репо и URL
+### Mapping repo paths to URLs
 
-| В репо | В `_site/` | Публичный URL |
+| In the repo | In `_site/` | Public URL |
 |---|---|---|
 | `pages/<slug>/index.html` | `<slug>/index.html` | `<base>/<slug>/` |
 | `p/<id>/index.html` | `p/<id>/index.html` | `<base>/p/<id>/` |
-| — (генерируется) | `index.html` | `<base>/` |
+| — (generated) | `index.html` | `<base>/` |
 
-`<base>` — `pages_base_url` пространства, например `https://owner.github.io/repo`. Listed-страницы «поднимаются» на уровень выше, чтобы ссылки были короткими. Unlisted остаются под `p/`, поэтому **slug `p` зарезервирован**.
+`<base>` is the space's `pages_base_url`, for example `https://owner.github.io/repo`. Listed pages are lifted one level up to keep links short. Unlisted pages stay under `p/`, so **the slug `p` is reserved**.
 
-Отображение «путь в репо → URL» реализуется **одной функцией в крейте `site`** (например, `public_url(base, repo_path)`). Её используют и генератор (ссылки в навигаторе), и бот (превью, ссылка после публикации, поллинг деплоя). Своих склеек URL ни в одном месте больше нет: именно из-за двух независимых мест и появилось это противоречие.
-- `meta.json` пишет бот: `{ "title", "description", "listed", "published_at", "updated_at" }` (время в RFC 3339). **Никаких Telegram ID и имён авторов в репо**: репо может быть публичным, авторство хранится только в БД бота.
+The "repo path → URL" mapping is implemented by **one function in the `site` crate** (for example `public_url(base, repo_path)`). Both the generator (navigator links) and the bot (preview, link after publishing, deploy polling) use it. URLs are not assembled anywhere else.
 
-### Workflow `pages.yml`
+### The `pages.yml` workflow
 
-- Триггер: push в `main`, плюс `workflow_dispatch`.
-- Деплой через официальные `actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages` (Pages source = «GitHub Actions»).
+- Trigger: push to `main`, plus `workflow_dispatch`.
+- Deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages` (Pages source = "GitHub Actions").
 - `concurrency: { group: pages, cancel-in-progress: false }`.
-- Шаги: checkout → скачать `build-index` из релиза репо бота → проверить SHA-256 → `./build-index --root . --out _site` → upload → deploy.
-- Версия и контрольная сумма бинарника зашиты в workflow (`env: BUILD_INDEX_VERSION`, `BUILD_INDEX_SHA256`). Не `latest`: бинарник исполняется в чужих репо с их `GITHUB_TOKEN`, поэтому версия фиксируется и проверяется. Обновление — осознанная правка двух строк.
-- Rust-тулчейн в Action не ставим и ничего не компилируем: скачанный бинарник стартует за секунду, а сборка из исходников добавила бы 1–2 минуты к каждой публикации.
+- Steps: checkout → download `build-index` from the bot repo's release → verify SHA-256 → `./build-index --root . --out _site` → upload → deploy.
+- The binary's version and checksum are pinned in the workflow (`env: BUILD_INDEX_VERSION`, `BUILD_INDEX_SHA256`). Not `latest`: the binary runs in other people's repos with their `GITHUB_TOKEN`, so the version is pinned and verified. Upgrading is a deliberate two-line change.
+- A checksum that is not set or does not match fails the step with a clear message.
+- The Action installs no Rust toolchain and compiles nothing: the downloaded binary starts in a second, while building from source would add 1–2 minutes to every publication.
 
-### Генератор `build-index` (крейт `site`)
+### The `build-index` generator (`site` crate)
 
-- Синхронная CLI: `build-index --root <repo> --out <dir>`. Аргументы разбирать вручную или через `std::env::args`, без `clap`.
-- Копирует `pages/<slug>/` в `_site/<slug>/` и `p/` в `_site/p/` (таблица выше). `meta.json` в `_site/` не копирует: он нужен только генератору.
-- Если в `pages/` всё же оказалась папка `p` (руками, в обход бота), она пропускается с предупреждением в stderr.
-- Генерирует `_site/index.html`: читает `site.json` и все `pages/*/meta.json`, сортирует по `updated_at` (новые сверху), рисует карточки: заголовок (ссылка на `<slug>/`), описание, дата обновления.
-- Навигатор: один самодостаточный HTML-файл, inline CSS, светлая/тёмная тема через `prefers-color-scheme`, адаптивный, без JS (или минимум). Аккуратно, но без излишеств. Содержит `<meta name="robots" content="noindex, nofollow">`.
-- Шаблон навигатора — строковая константа в `site` (`include_str!` из `.html`-файла в крейте), подстановка руками. Без шаблонизаторов.
-- Все строки из `meta.json` экранировать (`&`, `<`, `>`, `"`, `'`). Функция экранирования — в `site`, бот использует её же.
-- Битый `meta.json` или его отсутствие — страница пропускается с предупреждением в stderr, процесс завершается с кодом 0.
-- Тип `Meta` (serde) определён в `site` и используется ботом при записи `meta.json`, поэтому схема не может разойтись.
+- Synchronous CLI: `build-index --root <repo> --out <dir>`. Parse arguments by hand or with `std::env::args`, without `clap`.
+- Copies `pages/<slug>/` to `_site/<slug>/` and `p/` to `_site/p/` (table above). `meta.json` is not copied to `_site/`: only the generator needs it.
+- If a `p` folder does end up in `pages/` (by hand, bypassing the bot), it is skipped with a warning on stderr.
+- Generates `_site/index.html`: reads `site.json` and every `pages/*/meta.json`, sorts by `updated_at` (newest first), renders cards: title (a link to `<slug>/`), description, update date.
+- Navigator: one self-contained HTML file, inline CSS, light/dark theme via `prefers-color-scheme`, responsive, no JS (or a minimum). Neat, without excess. Contains `<meta name="robots" content="noindex, nofollow">`.
+- The navigator template is a string constant in `site` (`include_str!` from an `.html` file in the crate), filled in by hand. No template engines.
+- Every string from `meta.json` is escaped (`&`, `<`, `>`, `"`, `'`). The escaping function lives in `site`, and the bot uses the same one.
+- A broken or missing `meta.json` means the page is skipped with a warning on stderr, and the process exits with code 0.
+- The `Meta` type (serde) is defined in `site` and used by the bot to write `meta.json`, so the schema cannot diverge.
 
 ### `template/README.md`
 
-Пошагово: «Use this template» → Settings → Pages → Source: GitHub Actions → (фаза 1) создать fine-grained PAT с `Contents: RW` и `Pull requests: RW` только на этот репо / (фаза 2) установить GitHub App. Отдельно предупредить: **Pages публичен, страница доступна любому, у кого есть ссылка; не публикуйте то, что не готовы показать посторонним.**
+Step by step: "Use this template" → Settings → Pages → Source: GitHub Actions → (phase 1) create a fine-grained PAT with `Contents: RW` and `Pull requests: RW` for this repo only / (phase 2) install the GitHub App. Separate warnings:
 
-## 5. Модель данных (Postgres)
+- **Pages is public, a page is available to anyone who has the link; do not publish anything you are not ready to show to strangers.**
+- In a public repo, unlisted pages are visible in the repo's file list.
+- A deleted page stays in the git history, in any repo.
 
-Ориентир; правки по делу — в отчёте.
+## 5. Data model (Postgres)
+
+A guideline; justified changes go in the report.
 
 - `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT, created_at)`
 - `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, pages_base_url TEXT, created_at, UNIQUE(github_owner, github_repo))`
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
-- `pages(space_id, path TEXT, listed BOOL, title TEXT, author_tg_id BIGINT, created_at, updated_at, PK(space_id, path))`, где `path` — `pages/<slug>` или `p/<id>`
-- `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, created_at)` — аудит + основа для rate limit
-- `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — состояние диалога между «прислал файл» и «нажал Опубликовать». Протухает через 1 час (чистить при старте и раз в N минут). **Состояние диалога только в БД**, не в памяти: Cloud Run может перезапустить или сменить инстанс.
+- `pages(space_id, path TEXT, id UUID UNIQUE, listed BOOL, title TEXT, author_tg_id BIGINT, deleting_since NULL, created_at, updated_at, PK(space_id, path))`, where `path` is `pages/<slug>` or `p/<id>`. `id` is what buttons refer to: a path does not fit into `callback_data`
+- `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, created_at)` — audit log + basis for the rate limit
+- `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
 
-Фаза 1: при старте bootstrap-пространство из env (`BOOTSTRAP_*`) upsert'ится в `spaces`, владелец — в `users`/`memberships`. PAT хранится только в env, не в БД.
+Phase 1: at startup the bootstrap space from env (`BOOTSTRAP_*`) is upserted into `spaces`, its owner into `users`/`memberships`. The PAT is kept only in env, not in the database.
 
-## 6. Поведение бота
+## 6. Bot behavior
 
-### Доступ
+### Access
 
-- Любое обновление от пользователя, который не состоит ни в одном пространстве, получает короткий ответ «доступ по приглашению» и больше ничего. В GitHub не ходим.
-- `/start inv_<code>` — принять инвайт: проверить срок и `uses < max_uses`, добавить в `memberships` как `member`, инкрементировать `uses`, сообщить, в какое пространство добавлен. Владельцу — уведомление «X присоединился».
+- Any update from a user who is not in any space gets a short "by invitation only" reply and nothing else. GitHub is not contacted.
+- `/start inv_<code>` — accept an invite: check the expiry and `uses < max_uses`, add to `memberships` as `member`, increment `uses`, say which space the user was added to. The owner is notified: "X joined".
 
-### Публикация (основной поток)
+### Publishing (main flow)
 
-1. Пользователь присылает документ. Принимаем `.html`/`.htm` или mime `text/html`. Остальное — вежливый отказ.
-2. Если пользователь в нескольких пространствах — inline-кнопки выбора пространства (фаза 1: одно пространство, шаг пропускается).
-3. Скачать файл (`getFile`) и провалидировать:
-   - размер ≤ `MAX_HTML_BYTES` (по умолчанию 5 МБ);
-   - валидный UTF-8;
-   - похоже на HTML (`<!doctype html` или `<html`, без учёта регистра);
-   - **предупреждение, не блок**: использование `window.claude.` без `?.` — такая страница зависит от рантайма Claude и на Pages может не работать.
-4. Извлечь метаданные:
-   - `title` — `<title>`, иначе имя файла без расширения;
-   - `description` — `<meta name="description">`, иначе `<meta name="claude:search">`, иначе пусто (обрезать до ~300 символов по границе слова).
-5. Предложить slug: транслитерация `title` → lowercase → `[a-z0-9-]`, схлопнуть дефисы, максимум 60 символов, непустой (fallback — `page-<6 random>`). Зарезервированные slug (`p`) отклоняются: при автогенерации добавляется суффикс `-1`, при ручном вводе — ошибка с объяснением. Список зарезервированных — константа в `site`, рядом с `public_url`.
-6. Сохранить `pending_uploads`, показать превью: заголовок, описание, будущий URL, предупреждения. Кнопки:
-   - **[Опубликовать]**
-   - **[Изменить slug]** → бот ждёт следующее текстовое сообщение как slug (состояние в `pending_uploads`, валидация тем же правилом)
-   - **[Сделать unlisted] / [Сделать listed]** — переключатель
-   - **[Отмена]**
-7. Конфликты slug (проверка по таблице `pages`):
-   - страница с этим path уже есть и автор — этот пользователь → текст кнопки «Обновить существующую»;
-   - автор другой → публикация недоступна, нужно сменить slug (владелец пространства может перезаписать чужую — кнопка «Перезаписать» только для `owner`). Автор страницы при перезаписи не меняется: права владельца от авторства не зависят, а автор не должен терять доступ к своей странице.
-8. Rate limit: не больше `RATE_LIMIT_PER_HOUR` (по умолчанию 20) записей в `publications` от пользователя за час.
-9. Перед коммитом: если в `<head>` нет `<meta name="robots"`, вставить `<meta name="robots" content="noindex, nofollow">` сразу после открывающего `<head>` (если `<head>` нет — после `<html…>`; если нет и его — в начало). Больше HTML не трогаем никак. Зачем: `robots.txt` у project pages (`user.github.io/repo/`) не работает, поисковик ищет его только в корне домена, так что запрет индексации возможен только через meta в каждой странице.
-10. Git (один атомарный коммит через Git Data API):
-    - взять sha `main` → создать blobs (`index.html`, `meta.json`) → tree с `base_tree` → commit → ref `refs/heads/publish/<slug>-<6 random>`;
-    - открыть PR «Publish: <title>» (для обновления — «Update: <title>»), в теле — «Published via htmldrop» и path;
-    - сразу смержить (squash), удалить ветку;
-    - записать `publications` (pr_number, merge_sha, status) и upsert в `pages`.
-11. Ответить «Опубликовано, жду деплой…», затем в фоне поллить URL страницы (GET с cache-busting query `?v=<merge_sha>`, каждые 10 с, таймаут 10 мин), пока не придёт 200 и SHA-256 тела не совпадёт с SHA-256 того, что мы закоммитили (Pages отдаёт файл как есть). Тогда отредактировать сообщение: ссылка на страницу + ссылка на навигатор. Таймаут — сообщение «PR смержен, но деплой не подтвердился за 10 минут» + ссылка на Actions репо.
-12. Если публиковал не владелец — владельцу уведомление: кто, что, ссылка, кнопки **[Открыть]** (URL) и **[Снести]**.
+1. The user sends a document. Accept `.html`/`.htm` or mime `text/html`. Politely refuse anything else.
+2. If the user is in several spaces — inline buttons to choose one (phase 1: a single space, the step is skipped).
+3. Download the file (`getFile`) and validate it:
+   - size ≤ `MAX_HTML_BYTES` (5 MB by default);
+   - valid UTF-8;
+   - looks like HTML (`<!doctype html` or `<html`, case-insensitive);
+   - **a warning, not a block**: `window.claude.` used without `?.` — such a page depends on the Claude runtime and may not work on Pages.
+4. Extract metadata:
+   - `title` — `<title>`, otherwise the file name without its extension;
+   - `description` — `<meta name="description">`, otherwise `<meta name="claude:search">`, otherwise empty (cut to ~300 characters at a word boundary).
+5. Suggest a slug: transliterate `title` → lowercase → `[a-z0-9-]`, collapse hyphens, at most 60 characters, non-empty (fallback — `page-<6 random>`). Reserved slugs (`p`) are rejected: an auto-generated one gets the suffix `-1`, a typed one gets an error with an explanation. The list of reserved slugs is a constant in `site`, next to `public_url`.
+6. Save to `pending_uploads` and show a preview: title, description, future URL, warnings. Buttons:
+   - **[Publish]**
+   - **[Change slug]** → the bot treats the next text message as the slug (state in `pending_uploads`, validated by the same rule)
+   - **[Make unlisted] / [Make listed]** — a toggle. When a page is made unlisted, the bot asks the GitHub API whether the repo is private; if it is public, the preview warns that the page is visible in the repo's file list
+   - **[Cancel]**
+7. Slug conflicts (checked against the `pages` table):
+   - a page with this path exists and this user is its author → the button reads "Update existing";
+   - another author → publishing is unavailable, the slug has to be changed (the space owner may overwrite someone else's page — the "Overwrite" button is only for `owner`). Overwriting does not change the page's author: the owner's rights do not depend on authorship, and the author must not lose access to their page.
+8. Rate limit: at most `RATE_LIMIT_PER_HOUR` (20 by default) rows in `publications` per user per hour. Deletions count as rows but are never blocked by the limit.
+9. Before the commit: if `<head>` has no `<meta name="robots"`, insert `<meta name="robots" content="noindex, nofollow">` right after the opening `<head>` (without `<head>` — after `<html…>`; without that — after `<!doctype…>`, so the page stays in standards mode; otherwise at the start). The HTML is not changed in any other way. Why: `robots.txt` does not work for project pages (`user.github.io/repo/`), crawlers only look for it at the domain root, so indexing can only be prevented by a meta tag in every page.
+10. Git (one atomic commit through the Git Data API):
+    - take the sha of `main` → create blobs (`index.html`, `meta.json`) → tree with `base_tree` → commit → ref `refs/heads/publish/<slug>-<6 random>`;
+    - open a PR "Publish: <title>" (for an update — "Update: <title>"), with "Published via htmldrop" and the path in the body;
+    - merge right away (squash), delete the branch;
+    - write `publications` (pr_number, merge_sha, status) and upsert into `pages`.
+11. Reply "Published, waiting for the deploy…", then poll the page URL in the background (GET with a cache-busting query `?v=<merge_sha>`, every 10 s, 10 min timeout) until it returns 200 and the SHA-256 of the body matches the SHA-256 of what we committed (Pages serves the file as is). Then edit the message: a link to the page + a link to the navigator. On timeout — "The PR is merged, but the deploy was not confirmed within 10 minutes" + a link to the repo's Actions.
+12. If the publisher is not the owner — notify the owner: who, what, the link, buttons **[Open]** (URL) and **[Take down]**. The notification is sent when deploy polling ends, so that the link already works.
 
-Ошибки GitHub на любом шаге: пользователю — понятное сообщение без технических деталей и токенов, в лог — подробности, в `publications` — `status='failed'` + `error`. Если ветка уже создана, а merge упал — попытаться закрыть PR и удалить ветку.
+GitHub errors at any step: the user gets a clear message without technical details or tokens, the log gets the details, `publications` gets `status='failed'` + `error`. If the branch was created but the merge failed — try to close the PR and delete the branch.
 
-### Удаление
+### Deletion
 
-- Такой же PR-поток: tree с `base_tree`, в котором файлы страницы удаляются (`sha: null`), PR «Delete: <title>», merge, удалить строку из `pages`, записать `publications`.
-- Удалять может автор страницы или владелец пространства. Кнопка «Снести» из уведомления — только владелец (проверять роль при обработке callback, а не только при показе кнопки).
+- The same PR flow: a tree with `base_tree` in which the page's files are removed (`sha: null`), PR "Delete: <title>", merge, delete the row from `pages`, write `publications`.
+- The page's author or the space owner can delete it. The "Take down" button in the notification is for the owner only (check the role when handling the callback, not only when showing the button).
+- Every deletion asks for confirmation. The bot says that the page stays in the repo's git history, in any repo.
 
-### Команды
+### Commands
 
 - `/start [inv_<code>]`, `/help`
-- `/list` — мои страницы в пространстве (владелец видит все), с кнопками «Открыть» / «Удалить»
-- `/delete <slug|id>` — удалить (с подтверждением)
-- `/invite` (owner) — создать инвайт: срок 7 дней, `max_uses` 1 по умолчанию, `/invite 5` — на 5 использований; ответ — ссылка `https://t.me/<bot_username>?start=inv_<code>`
-- `/members` (owner) — список участников с кнопкой «Удалить из пространства»
-- `/connect` и `/spaces` — фаза 2
+- `/list` — my pages in the space (the owner sees all), with "Open" / "Delete" buttons
+- `/delete <slug|id>` — delete (with confirmation)
+- `/invite` (owner) — create an invite: valid for 7 days, `max_uses` 1 by default, `/invite 5` — for 5 uses; the reply is a link `https://t.me/<bot_username>?start=inv_<code>`
+- `/members` (owner) — list of members with a "Remove from the space" button (with confirmation)
+- `/connect` and `/spaces` — phase 2
 
-### Telegram-детали
+### Telegram details
 
-- Сообщения в `ParseMode::Html`, весь пользовательский и файловый текст экранировать.
-- `callback_data` ≤ 64 байт: кладём короткий префикс действия + UUID (`pub:<uuid>`), не данные.
-- Каждый callback перепроверяет права и актуальность (pending не протух, пользователь — его автор).
+- Messages use `ParseMode::Html`; all text from users and files is escaped.
+- `callback_data` ≤ 64 bytes: a short action prefix + a UUID (`pub:<uuid>`), not data.
+- Every callback re-checks permissions and freshness (the draft has not expired, the user is its author).
+- All user-facing bot texts are in English and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
 
-## 7. Режимы запуска и деплой
+## 7. Run modes and deployment
 
-- `BOT_MODE=polling` — для локальной разработки, без HTTP-входа от Telegram (axum всё равно поднимает `/healthz`).
-- `BOT_MODE=webhook` — прод: при старте `setWebhook` на `${PUBLIC_BASE_URL}/telegram` с `secret_token`; входящие запросы без верного заголовка `X-Telegram-Bot-Api-Secret-Token` отклоняются.
-- Слушать `0.0.0.0:$PORT` (Cloud Run задаёт `PORT`).
-- Обработчик webhook отвечает быстро, долгая работа (GitHub, поллинг деплоя) идёт в `tokio::spawn`. **Важно для Cloud Run:** по умолчанию CPU выделяется только пока обрабатывается запрос, и фоновые задачи после ответа замораживаются. Деплой с `--no-cpu-throttling` (CPU always allocated). Объяснить это в `deploy/README.md`.
-- Graceful shutdown по SIGTERM.
-- `Dockerfile`: multi-stage, сборка `-p bot` в `rust:<версия>-slim` (или с `cargo-chef` для кеша зависимостей), рантайм — `gcr.io/distroless/cc-debian12` или `debian:bookworm-slim` + ca-certificates. sqlx — с offline-режимом (`.sqlx/` в репо, `SQLX_OFFLINE=true` при сборке), чтобы образ собирался без БД.
-- `deploy/README.md`: Artifact Registry, сборка (Cloud Build или локальный docker), секреты в Secret Manager → `--set-secrets`, `gcloud run deploy` с `--no-cpu-throttling --min-instances 0 --max-instances 1`, настройка Neon (ниже), регистрация webhook.
+- `BOT_MODE=polling` — for local development, without incoming HTTP from Telegram (axum still serves `/healthz`).
+- `BOT_MODE=webhook` — production: at startup `setWebhook` to `${PUBLIC_BASE_URL}/telegram` with a `secret_token`; incoming requests without the correct `X-Telegram-Bot-Api-Secret-Token` header are rejected.
+- Listen on `0.0.0.0:$PORT` (Cloud Run sets `PORT`).
+- The webhook handler answers quickly; long work (GitHub, deploy polling) goes into `tokio::spawn`. **Important for Cloud Run:** by default CPU is allocated only while a request is being handled, and background tasks freeze after the response. Deploy with `--no-cpu-throttling` (CPU always allocated). Explain this in `deploy/README.md`.
+- Graceful shutdown on SIGTERM.
+- `Dockerfile`: multi-stage, build `-p bot` in `rust:<version>-slim` (or with `cargo-chef` to cache dependencies), runtime — `gcr.io/distroless/cc-debian12` or `debian:bookworm-slim` + ca-certificates. sqlx in offline mode (`.sqlx/` in the repo, `SQLX_OFFLINE=true` during the build) so that the image builds without a database.
+- `deploy/README.md`: Artifact Registry, building (Cloud Build or local docker), secrets in Secret Manager → `--set-secrets`, `gcloud run deploy` with `--no-cpu-throttling --min-instances 0 --max-instances 1`, Neon setup (below), webhook registration.
 
 ### Neon
 
-- Использовать **прямую** (direct) строку подключения, не `-pooler`. Пулер Neon — это PgBouncer в transaction mode, а sqlx активно использует prepared statements и держит свой пул. Плюс миграции надёжнее гонять по прямому соединению. Нагрузка крошечная, так что лимит прямых соединений не проблема.
-- `sslmode=require` в `DATABASE_URL`; sqlx с rustls.
-- Пул sqlx маленький: `max_connections` 5, `acquire_timeout` ~10 с. Neon засыпает после ~5 минут простоя и просыпается за сотни миллисекунд. Первый запрос после сна чуть медленнее, на это и нужен таймаут с запасом.
-- Для локальной разработки — отдельная ветка (branch) Neon в том же проекте (`DATABASE_URL` в `.env`), прод-база не трогается. Альтернатива — локальный Postgres в docker, описать оба варианта в `deploy/README.md` в двух строках.
+- Use the **direct** connection string, not `-pooler`. Neon's pooler is PgBouncer in transaction mode, while sqlx relies on prepared statements and keeps its own pool. Migrations are also safer over a direct connection. The load is tiny, so the direct connection limit is not a problem.
+- `sslmode=require` in `DATABASE_URL`; sqlx with rustls.
+- A small sqlx pool: `max_connections` 5, `acquire_timeout` ~10 s. Neon falls asleep after ~5 minutes of inactivity and wakes up in hundreds of milliseconds. The first query after sleep is a little slower, hence the generous timeout.
+- For local development — a separate Neon branch in the same project (`DATABASE_URL` in `.env`), the production database is not touched. The alternative is a local Postgres in docker; describe both options in `deploy/README.md` in two lines.
 
-### Переменные окружения
+### Environment variables
 
 ```
 BOT_MODE=polling|webhook
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_WEBHOOK_SECRET=        # webhook mode
-PUBLIC_BASE_URL=                # https://<cloud-run-url>, webhook mode и фаза 2
+PUBLIC_BASE_URL=                # https://<cloud-run-url>, webhook mode and phase 2
 DATABASE_URL=
 PORT=8080
 MAX_HTML_BYTES=5242880
 RATE_LIMIT_PER_HOUR=20
 RUST_LOG=info
 
-# фаза 1
+# phase 1
 BOOTSTRAP_OWNER_TG_ID=
-BOOTSTRAP_GITHUB_OWNER=
-BOOTSTRAP_GITHUB_REPO=
-BOOTSTRAP_GITHUB_TOKEN=         # fine-grained PAT: Contents RW, Pull requests RW, один репо
+BOOTSTRAP_GITHUB_OWNER=         # login only, not a URL
+BOOTSTRAP_GITHUB_REPO=          # repository name only
+BOOTSTRAP_GITHUB_TOKEN=         # fine-grained PAT: Contents RW, Pull requests RW, one repo
 BOOTSTRAP_PAGES_BASE_URL=       # https://<owner>.github.io/<repo>
 
-# фаза 2
+# phase 2
 GITHUB_APP_ID=
 GITHUB_APP_SLUG=
 GITHUB_APP_PRIVATE_KEY=         # PEM
 GITHUB_APP_CLIENT_ID=
 GITHUB_APP_CLIENT_SECRET=
-SPACE_CREATORS=                 # пусто = создавать пространства может любой; иначе список tg_id через запятую
+SPACE_CREATORS=                 # empty = anyone can create spaces; otherwise a comma-separated list of tg_id
 ```
 
-## 8. Фаза 2: GitHub App (мультитенантность)
+## 8. Phase 2: GitHub App (multi-tenancy)
 
-- **Права App:** Contents RW, Pull requests RW, Pages Read (чтобы получить `html_url` через `GET /repos/{o}/{r}/pages` и проверить, что Pages включён). Больше ничего. Webhook App не обязателен.
-- Включить «Request user authorization (OAuth) during installation». Setup URL: `${PUBLIC_BASE_URL}/github/setup`.
-- **Подключение:**
-  1. `/connect` → бот создаёт одноразовый `state` (в БД, TTL 15 мин, привязан к tg_id) и даёт ссылку `https://github.com/apps/<slug>/installations/new?state=<state>`.
-  2. GitHub редиректит на `/github/setup?installation_id=…&setup_action=…&code=…&state=…`.
-  3. Сервер: проверить и погасить `state`; обменять `code` на user token; через `GET /user/installations` убедиться, что `installation_id` действительно доступен этому GitHub-пользователю (иначе подменённый `installation_id` подключил бы чужой репо); получить репозитории установки.
-  4. Один репо → проверить Pages, создать `space` (`auth_kind='app'`), пользователь — owner. Несколько репо → бот в Telegram спрашивает, какой подключить.
-  5. Браузеру — простая HTML-страница «Готово, вернитесь в Telegram».
-- **Токены:** installation token получать через octocrab по `installation_id` при каждой операции (или кешировать в памяти до истечения). User token после проверки не хранить.
-- Если GitHub отвечает 401/404 по установке (App удалён) — пометить пространство отключённым, уведомить владельца.
-- `/spaces` — список моих пространств, роль, кнопки «отключить» (owner).
-- Bootstrap-пространство с PAT продолжает работать как раньше.
-- Выбор клиента — простая функция «по `space` вернуть готовый `Octocrab`», `match` по `auth_kind`. Без трейтов.
+- **App permissions:** Contents RW, Pull requests RW, Pages Read (to get `html_url` from `GET /repos/{o}/{r}/pages` and check that Pages is enabled). Nothing else. The App webhook is not required.
+- Enable "Request user authorization (OAuth) during installation". Setup URL: `${PUBLIC_BASE_URL}/github/setup`.
+- **Connecting:**
+  1. `/connect` → the bot creates a one-time `state` (in the database, 15 min TTL, bound to the tg_id) and gives a link `https://github.com/apps/<slug>/installations/new?state=<state>`.
+  2. GitHub redirects to `/github/setup?installation_id=…&setup_action=…&code=…&state=…`.
+  3. The server: verify and consume `state`; exchange `code` for a user token; use `GET /user/installations` to make sure that `installation_id` really is accessible to this GitHub user (otherwise a forged `installation_id` would connect someone else's repo); get the installation's repositories.
+  4. One repo → check Pages, create a `space` (`auth_kind='app'`), the user is the owner. Several repos → the bot asks in Telegram which one to connect.
+  5. The browser gets a simple HTML page "Done, go back to Telegram".
+- **Tokens:** get the installation token through octocrab by `installation_id` for each operation (or cache it in memory until it expires). Do not store the user token after the check.
+- If GitHub answers 401/404 for an installation (the App was removed) — mark the space as disconnected and notify the owner.
+- `/spaces` — list of my spaces, role, "disconnect" buttons (owner).
+- The bootstrap space with a PAT keeps working as before.
+- Choosing the client is a plain function "given a `space`, return a ready `Octocrab`", a `match` on `auth_kind`. No traits.
 
-## 9. Тесты
+## 9. Tests
 
-- Юнит: slug (кириллица, эмодзи, пустой результат, длина), извлечение title/description, вставка robots-meta (есть `<head>`, нет `<head>`, уже есть robots, `<HEAD>` в верхнем регистре, `<header>` не путать с `<head>`), детектор `window.claude.`, валидация файла, экранирование.
-- `site`: тест рендера на фикстурах во временной директории (несколько страниц, битый `meta.json`, отсутствующий `site.json`, экранирование, сортировка).
-- Интеграционный тест публикации в реальный тестовый репо — опционально, только при заданных env, по умолчанию пропускается.
+- Unit: slug (Cyrillic, emoji, empty result, length), title/description extraction, robots meta insertion (with `<head>`, without `<head>`, robots already present, uppercase `<HEAD>`, `<header>` not mistaken for `<head>`), the `window.claude.` detector, file validation, escaping.
+- `site`: a rendering test on fixtures in a temporary directory (several pages, a broken `meta.json`, a missing `site.json`, escaping, sorting).
+- An integration test publishing to a real test repo — optional, only when the env variables are set, skipped by default.
 
-## 10. Этапы
+## 10. Stages
 
-После каждого этапа — стоп и отчёт.
+After each stage — stop and report.
 
-- **M0. Каркас.** Крейт, конфиг из env, логи, Postgres + миграции, bootstrap-пространство, axum с `/healthz`, polling-режим, `/start`, `/help`, проверка whitelist. Инвайты (`/invite`, `/start inv_…`, `/members`).
-- **M1. Шаблон пространства.** Крейт `site` (типы, рендер, `build-index`), `release.yml`, `ci.yml`, `template/` целиком: workflow, `site.json`, README. Проверяется вручную: тег `v0.1.0` → релиз с бинарником → репо из шаблона с версией и SHA-256 этого релиза → ручной коммит страницы → навигатор и страница открываются.
-- **M2. Публикация.** Полный поток из раздела 6 с PAT: приём файла, валидация, метаданные, slug, превью с кнопками, robots-meta, коммит через Git Data API, PR, merge, поллинг деплоя, обновление существующей страницы, конфликты, rate limit.
-- **M3. Управление.** `/list`, `/delete`, удаление через PR, уведомления владельцу с «Снести». Плюс видимость репо: бот через API узнаёт, приватный ли репо пространства. Если публичный — при выборе unlisted предупреждает, что страница видна в списке файлов репо. При удалении (в любом репо) сообщает, что страница остаётся в истории git. То же — в README шаблона.
-- **M4. Прод.** Webhook-режим, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Плюс восстановление поллинга деплоя после рестарта: `chat_id`/`message_id` сообщения о статусе хранятся в `publications`, при старте незавершённые записи моложе 10 минут подхватываются и поллинг продолжается.
-- **M5. Фаза 2.** GitHub App, `/connect`, `/spaces`, мультитенантность.
+- **M0. Skeleton.** Crate, config from env, logs, Postgres + migrations, bootstrap space, axum with `/healthz`, polling mode, `/start`, `/help`, whitelist check. Invites (`/invite`, `/start inv_…`, `/members`).
+- **M1. Space template.** The `site` crate (types, rendering, `build-index`), `release.yml`, `ci.yml`, the whole `template/`: workflow, `site.json`, README. Verified by hand: tag `v0.1.0` → release with the binary → repo from the template with that release's version and SHA-256 → manual commit of a page → the navigator and the page open.
+- **M2. Publishing.** The full flow from section 6 with a PAT: receiving a file, validation, metadata, slug, preview with buttons, robots meta, commit through the Git Data API, PR, merge, deploy polling, updating an existing page, conflicts, rate limit.
+- **M3. Management.** `/list`, `/delete`, deletion through a PR, owner notifications with "Take down". Plus repo visibility: the bot asks the API whether the space's repo is private. If it is public, choosing unlisted warns that the page is visible in the repo's file list. On deletion (in any repo) it says that the page stays in the git history. The same goes into the template README.
+- **M4. Production.** Webhook mode, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Plus resuming deploy polling after a restart: the `chat_id`/`message_id` of the status message are stored in `publications`; at startup, unfinished records younger than 10 minutes are picked up and polling continues.
+- **M5. Phase 2.** GitHub App, `/connect`, `/spaces`, multi-tenancy, a separate template repo.
 
-## 11. Бэклог (после M5, не делать сейчас)
+## 11. Backlog (after M5, not now)
 
-- **Три языка интерфейса: en, es, ru.** Язык по умолчанию — из `language_code` пользователя в Telegram, с ручным переключением (`/language`); выбор хранится в `users`. Описания команд — через `setMyCommands` с `language_code`.
-- **Управление пространствами:** выйти из пространства самому, владелец исключает участника, переключение активного пространства (дополняет `/spaces` из фазы 2).
-- **Удаление и замена страниц:** доработать UX потоков из раздела 6 (замена — новая версия файла по тому же slug, явная кнопка в `/list`).
-- **Нормальный UI/UX:** меню команд, понятные пустые состояния, единый стиль сообщений и кнопок, онбординг после `/start`.
-- **Язык навигатора** — настройка пространства: `lang` в `site.json`, тексты навигатора по нему.
-- **Вводный гайд:** как сделать HTML-страницу с помощью AI (включая готовый промпт: самодостаточный HTML, префикс ключей `localStorage` по slug, без жёсткой зависимости от `window.claude`) и как поднять своё пространство. Команда `/guide` + раздел в README шаблона.
+- **Three interface languages: en, es, ru.** The default comes from the user's Telegram `language_code`, with a manual switch (`/language`); the choice is stored in `users`. Command descriptions go through `setMyCommands` with `language_code`.
+- **Space management:** leaving a space yourself, the owner removing a member, switching the active space (complements `/spaces` from phase 2).
+- **Deleting and replacing pages:** polish the UX of the flows in section 6 (replacing means a new version of the file at the same slug, with an explicit button in `/list`).
+- **Proper UI/UX:** a command menu, clear empty states, a consistent style of messages and buttons, onboarding after `/start`.
+- **Navigator language** — a space setting: `lang` in `site.json`, with the navigator texts following it.
+- **Introductory guide:** how to make an HTML page with AI (including a ready prompt: self-contained HTML, `localStorage` keys prefixed by slug, no hard dependency on `window.claude`) and how to set up your own space. A `/guide` command + a section in the template README.
 
-### Что закладываем уже сейчас (с M2)
-
-Все пользовательские тексты бота — **в одном модуле** (`texts.rs` или подобный): функции или константы, а не строковые литералы по хендлерам. Пока язык один — русский, и никаких i18n-крейтов не нужно. Смысл в том, что потом перевод — это замена одного модуля, а не поиск строк по всему коду. Это единственное требование из бэклога, которое действует до M5.
-
-### Шаблон отчёта
+### Report template
 
 ```
-## Этап Mx — готово / частично
-Что сделано: …
-Как проверить руками: шаги
-Решения, принятые мной (и почему): …
-Отклонения от SPEC: …
-Новые зависимости: …
-Открытые вопросы / что смущает: …
+## Stage Mx — done / partial
+What was done: …
+How to check by hand: steps
+Decisions I made (and why): …
+Deviations from the SPEC: …
+New dependencies: …
+Open questions / concerns: …
 ```

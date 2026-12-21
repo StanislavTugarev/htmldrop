@@ -36,7 +36,7 @@ pub struct SiteConfig {
 impl Default for SiteConfig {
     fn default() -> Self {
         SiteConfig {
-            title: "Страницы".to_string(),
+            title: "Pages".to_string(),
             description: String::new(),
         }
     }
@@ -135,7 +135,7 @@ pub fn render_index(site: &SiteConfig, entries: &[Entry]) -> String {
 
     let mut content = String::new();
     if sorted.is_empty() {
-        content.push_str("<p class=\"empty\">Пока здесь нет ни одной страницы.</p>\n");
+        content.push_str("<p class=\"empty\">There are no pages here yet.</p>\n");
     } else {
         content.push_str("<ul class=\"cards\">\n");
         for e in sorted {
@@ -153,7 +153,7 @@ pub fn render_index(site: &SiteConfig, entries: &[Entry]) -> String {
             content.push_str(&format!(
                 "<time datetime=\"{}\">{}</time></a></li>\n",
                 e.meta.updated_at.to_rfc3339(),
-                e.meta.updated_at.format("%d.%m.%Y")
+                e.meta.updated_at.format("%-d %b %Y")
             ));
         }
         content.push_str("</ul>\n");
@@ -338,7 +338,7 @@ mod tests {
             escape_html(r#"<a href="x">Tom & 'Jerry'</a>"#),
             "&lt;a href=&quot;x&quot;&gt;Tom &amp; &#39;Jerry&#39;&lt;/a&gt;"
         );
-        assert_eq!(escape_html("Привет 🙂"), "Привет 🙂");
+        assert_eq!(escape_html("Café 🙂"), "Café 🙂");
         assert_eq!(escape_html("&amp;"), "&amp;amp;");
     }
 
@@ -422,14 +422,14 @@ mod tests {
         assert!(html.contains("<title>My &lt;site&gt;</title>"));
         assert!(html.contains("a &amp; b"));
         assert!(html.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
-        assert!(html.contains("01.05.2026"));
+        assert!(html.contains("1 May 2026"));
         assert!(!html.contains("{{"));
     }
 
     #[test]
     fn render_empty_state() {
         let html = render_index(&SiteConfig::default(), &[]);
-        assert!(html.contains("Пока здесь нет ни одной страницы."));
+        assert!(html.contains("There are no pages here yet."));
         assert!(!html.contains("class=\"lead\""));
     }
 
@@ -489,8 +489,8 @@ mod tests {
         let out = root.0.join("_site");
         build(&root.0, &out).unwrap();
         let index = fs::read_to_string(out.join("index.html")).unwrap();
-        assert!(index.contains("<title>Страницы</title>"));
-        assert!(index.contains("Пока здесь нет ни одной страницы."));
+        assert!(index.contains("<title>Pages</title>"));
+        assert!(index.contains("There are no pages here yet."));
     }
 
     #[test]
@@ -500,7 +500,7 @@ mod tests {
         let out = root.0.join("_site");
         build(&root.0, &out).unwrap();
         let index = fs::read_to_string(out.join("index.html")).unwrap();
-        assert!(index.contains("<title>Страницы</title>"));
+        assert!(index.contains("<title>Pages</title>"));
     }
 
     #[cfg(unix)]
