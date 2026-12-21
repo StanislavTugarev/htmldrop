@@ -23,6 +23,8 @@ pub struct Config {
     pub port: u16,
     pub max_html_bytes: usize,
     pub rate_limit_per_hour: u32,
+    /// Always the public API; tests point it at a fake server.
+    pub github_api_url: String,
     pub bootstrap: Option<Bootstrap>,
 }
 
@@ -113,13 +115,14 @@ impl Config {
             port,
             max_html_bytes,
             rate_limit_per_hour,
+            github_api_url: "https://api.github.com".to_string(),
             bootstrap,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -129,6 +132,11 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| map.get(k).cloned())
+    }
+
+    /// Defaults for tests that need an `App`.
+    pub fn test_config() -> Config {
+        cfg(&BASE).unwrap()
     }
 
     const BASE: [(&str, &str); 2] = [

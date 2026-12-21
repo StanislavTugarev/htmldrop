@@ -6,7 +6,11 @@ use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(10)
+};
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// What the page address should answer once the deploy is done.

@@ -1,6 +1,8 @@
 mod config;
 mod db;
 mod deploy;
+#[cfg(test)]
+mod e2e;
 mod github;
 mod manage;
 mod page;

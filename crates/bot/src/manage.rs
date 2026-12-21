@@ -447,7 +447,7 @@ mod tests {
     use serde_json::{json, Value};
     use teloxide::types::ParseMode;
 
-    use crate::config::{BotMode, Config};
+    use crate::config::tests::test_config;
     use crate::db::tests::{bootstrap_cfg, test_pool, unique_id};
     use crate::github::tests::{body_of, calls, fake_github};
 
@@ -537,21 +537,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let cfg = Config {
-                bot_mode: BotMode::Polling,
-                telegram_bot_token: String::new(),
-                telegram_webhook_secret: None,
-                public_base_url: None,
-                database_url: String::new(),
-                port: 0,
-                max_html_bytes: 1,
-                rate_limit_per_hour: 1,
-                bootstrap: None,
-            };
             let app = App {
                 db,
                 bot_username: "htmldrop_bot".into(),
-                cfg: Arc::new(cfg),
+                cfg: Arc::new(test_config()),
                 http: reqwest::Client::new(),
             };
             Some(World {

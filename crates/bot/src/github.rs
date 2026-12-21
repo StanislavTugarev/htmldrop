@@ -26,6 +26,8 @@ pub fn client(cfg: &Config, space: &Membership) -> Result<Octocrab> {
                 })
                 .context("no PAT configured for this space")?;
             Octocrab::builder()
+                .base_uri(cfg.github_api_url.as_str())
+                .context("invalid GitHub API URL")?
                 .personal_token(b.github_token.clone())
                 .set_connect_timeout(Some(Duration::from_secs(10)))
                 .set_read_timeout(Some(Duration::from_secs(30)))

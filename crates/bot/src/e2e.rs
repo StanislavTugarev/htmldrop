@@ -1,0 +1,495 @@
+//! End-to-end test: two people use the bot through its real dispatcher, with
+//! in-memory Telegram, GitHub and Pages on one local server.
+//!
+//! Like the database tests, it runs only when `TEST_DATABASE_URL` is set.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use teloxide::prelude::*;
+use teloxide::types::ParseMode;
+
+use crate::config::tests::test_config;
+use crate::db::{self, tests::*};
+use crate::telegram::{self, App};
+
+/// Repository files: path → content.
+type Files = BTreeMap<String, String>;
+
+#[derive(Default)]
+struct Fake {
+    // Telegram
+    updates: Vec<Value>,
+    next_id: i64,
+    uploads: HashMap<String, String>,
+    /// Per chat: messages currently shown, id → (text, keyboard).
+    chats: HashMap<i64, BTreeMap<i64, (String, Value)>>,
+    /// Per chat: every text ever sent, edited in, or shown as an alert.
+    log: HashMap<i64, Vec<String>>,
+    // GitHub
+    blobs: Vec<String>,
+    trees: Vec<Files>,
+    commits: Vec<usize>,
+    branches: HashMap<String, usize>,
+    pulls: Vec<(String, String)>,
+    // Pages
+    site: Files,
+    deploys_broken: bool,
+}
+
+#[derive(Clone)]
+struct World(Arc<Mutex<Fake>>);
+
+impl World {
+    fn lock(&self) -> MutexGuard<'_, Fake> {
+        self.0.lock().unwrap()
+    }
+}
+
+async fn serve(State(w): State<World>, method: Method, uri: Uri, body: Bytes) -> Response {
+    let path = uri.path().to_string();
+    let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if let Some(page) = path.strip_prefix("/site/") {
+        return w.lock().serve_page(page.trim_end_matches('/'));
+    }
+    if let Some(route) = path.strip_prefix("/repos/") {
+        // Skip owner and repository.
+        let route = route.splitn(3, '/').nth(2).unwrap_or("");
+        return w.lock().github(&method, route, &json_body);
+    }
+    if let Some(file) = path.strip_prefix("/file/bot1:TEST/") {
+        return w.lock().uploads[file].clone().into_response();
+    }
+    let api_method = path.rsplit('/').next().unwrap();
+    if api_method == "GetUpdates" && w.lock().updates.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let result = w.lock().telegram(api_method, &json_body);
+    Json(json!({ "ok": true, "result": result })).into_response()
+}
+
+impl Fake {
+    fn id(&mut self) -> i64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn telegram(&mut self, method: &str, body: &Value) -> Value {
+        let chat = body["chat_id"].as_i64().unwrap_or(0);
+        let text = body["text"].as_str().unwrap_or("").to_string();
+        match method {
+            "GetMe" => json!({
+                "id": 1, "is_bot": true, "first_name": "Bot", "username": "htmldrop_bot",
+                "can_join_groups": false, "can_read_all_group_messages": false,
+                "supports_inline_queries": false, "can_connect_to_business": false,
+                "has_main_web_app": false,
+            }),
+            "GetUpdates" => Value::Array(std::mem::take(&mut self.updates)),
+            "GetFile" => {
+                let id = body["file_id"].as_str().unwrap();
+                let size = self.uploads[id].len();
+                json!({ "file_id": id, "file_unique_id": id, "file_size": size, "file_path": id })
+            }
+            "SendMessage" | "EditMessageText" => {
+                let id = match body["message_id"].as_i64() {
+                    Some(id) => id,
+                    None => self.id(),
+                };
+                let keyboard = body["reply_markup"]["inline_keyboard"].clone();
+                self.log.entry(chat).or_default().push(text.clone());
+                let shown = self.chats.entry(chat).or_default();
+                shown.insert(id, (text, keyboard));
+                message(chat, id)
+            }
+            "DeleteMessage" => {
+                let id = body["message_id"].as_i64().unwrap();
+                self.chats.entry(chat).or_default().remove(&id);
+                json!(true)
+            }
+            "AnswerCallbackQuery" => {
+                // Callback ids are "<chat>:<n>", see `Person::press`.
+                let query = body["callback_query_id"].as_str().unwrap();
+                let chat = query.split_once(':').unwrap().0.parse().unwrap();
+                if !text.is_empty() {
+                    self.log.entry(chat).or_default().push(text);
+                }
+                json!(true)
+            }
+            "GetWebhookInfo" => {
+                json!({ "url": "", "has_custom_certificate": false, "pending_update_count": 0 })
+            }
+            "DeleteWebhook" => json!(true),
+            other => panic!("unexpected Telegram method {other}"),
+        }
+    }
+
+    fn main(&self) -> &Files {
+        &self.trees[self.commits[self.branches["main"]]]
+    }
+
+    fn github(&mut self, method: &Method, route: &str, body: &Value) -> Response {
+        // Object ids are indexes into the vectors above.
+        let index = |v: &Value| v.as_str().unwrap().parse::<usize>().unwrap();
+        let sha = |i: usize| json!({ "sha": i.to_string() });
+        let answer = match (method.as_str(), route) {
+            ("GET", "") => json!({ "private": false }),
+            ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
+            ("GET", "git/trees/main") => {
+                let blobs = self.main().keys();
+                let tree: Vec<_> = blobs
+                    .map(|p| json!({ "path": p, "type": "blob" }))
+                    .collect();
+                json!({ "truncated": false, "tree": tree })
+            }
+            ("GET", r) if r.starts_with("git/commits/") => {
+                let commit: usize = r["git/commits/".len()..].parse().unwrap();
+                json!({ "tree": sha(self.commits[commit]) })
+            }
+            ("POST", "git/blobs") => {
+                self.blobs.push(body["content"].as_str().unwrap().into());
+                sha(self.blobs.len() - 1)
+            }
+            ("POST", "git/trees") => {
+                let mut files = self.trees[index(&body["base_tree"])].clone();
+                for entry in body["tree"].as_array().unwrap() {
+                    let path = entry["path"].as_str().unwrap();
+                    if entry["sha"].is_null() {
+                        // Like GitHub, refuse to delete what is not there.
+                        if files.remove(path).is_none() {
+                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                        }
+                    } else {
+                        files.insert(path.into(), self.blobs[index(&entry["sha"])].clone());
+                    }
+                }
+                self.trees.push(files);
+                sha(self.trees.len() - 1)
+            }
+            ("POST", "git/commits") => {
+                self.commits.push(index(&body["tree"]));
+                sha(self.commits.len() - 1)
+            }
+            ("POST", "git/refs") => {
+                let name = body["ref"].as_str().unwrap();
+                let name = name.strip_prefix("refs/heads/").unwrap();
+                self.branches.insert(name.into(), index(&body["sha"]));
+                json!({})
+            }
+            ("POST", "pulls") => {
+                let field = |k: &str| body[k].as_str().unwrap().to_string();
+                self.pulls.push((field("title"), field("head")));
+                json!({ "number": self.pulls.len() })
+            }
+            ("PUT", r) if r.ends_with("/merge") => {
+                let number: usize = r.split('/').nth(1).unwrap().parse().unwrap();
+                let head = self.branches[&self.pulls[number - 1].1];
+                self.branches.insert("main".into(), head);
+                self.deploy();
+                json!({ "merged": true, "sha": head.to_string(), "message": "" })
+            }
+            ("DELETE", r) => {
+                let name = r.strip_prefix("git/refs/heads/").unwrap();
+                self.branches.remove(name).unwrap();
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            other => panic!("unexpected GitHub request {other:?}"),
+        };
+        Json(answer).into_response()
+    }
+
+    /// The Pages workflow: puts `main` online unless deploys are broken.
+    fn deploy(&mut self) {
+        if !self.deploys_broken {
+            self.site = self.main().clone();
+        }
+    }
+
+    fn serve_page(&self, dir: &str) -> Response {
+        let page = self.site.iter().find(|(path, _)| {
+            let repo_dir = path.strip_suffix("/index.html");
+            repo_dir.and_then(site::site_dir).as_deref() == Some(dir)
+        });
+        match page {
+            Some((_, html)) => html.clone().into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+}
+
+fn message(chat: i64, id: i64) -> Value {
+    json!({
+        "message_id": id, "date": 0, "text": "x",
+        "chat": { "id": chat, "type": "private", "first_name": "U" },
+    })
+}
+
+/// Someone chatting with the bot; private chats have the user's id.
+struct Person {
+    id: i64,
+    name: &'static str,
+    world: World,
+    /// How much of the chat log `expect` has already consumed.
+    read: usize,
+}
+
+impl Person {
+    fn new(name: &'static str, world: &World) -> Person {
+        Person {
+            id: unique_id(),
+            name,
+            world: world.clone(),
+            read: 0,
+        }
+    }
+
+    fn user(&self) -> Value {
+        json!({ "id": self.id, "is_bot": false, "first_name": self.name })
+    }
+
+    fn send(&self, extra: Value) {
+        let mut w = self.world.lock();
+        let (update_id, message_id) = (w.id(), w.id());
+        let mut m = message(self.id, message_id);
+        let fields = m.as_object_mut().unwrap();
+        fields.remove("text");
+        fields.insert("from".into(), self.user());
+        fields.extend(extra.as_object().unwrap().clone());
+        w.updates
+            .push(json!({ "update_id": update_id, "message": m }));
+    }
+
+    fn say(&self, text: &str) {
+        self.send(json!({ "text": text }));
+    }
+
+    fn send_page(&self, title: &str, text: &str) {
+        let html = format!("<!doctype html><html><head><title>{title}</title></head>{text}</html>");
+        let (id, size) = {
+            let mut w = self.world.lock();
+            let id = format!("file{}", w.id());
+            w.uploads.insert(id.clone(), html.clone());
+            (id, html.len())
+        };
+        self.send(json!({ "document": {
+            "file_id": id, "file_unique_id": id, "file_size": size,
+            "file_name": "page.html", "mime_type": "text/html",
+        }}));
+    }
+
+    /// The newest button with this label: (message id, callback data or URL).
+    fn button(&self, label: &str) -> Option<(i64, String)> {
+        let w = self.world.lock();
+        let shown = w.chats.get(&self.id)?;
+        shown.iter().rev().find_map(|(id, (_, keyboard))| {
+            let mut buttons = keyboard
+                .as_array()?
+                .iter()
+                .flat_map(|r| r.as_array().unwrap());
+            let button = buttons.find(|b| b["text"] == label)?;
+            let value = button.get("callback_data").or(button.get("url"))?;
+            Some((*id, value.as_str()?.to_string()))
+        })
+    }
+
+    fn press(&self, label: &str) {
+        let (message_id, data) = self
+            .button(label)
+            .unwrap_or_else(|| panic!("{} has no button {label:?}", self.name));
+        let mut w = self.world.lock();
+        let (update_id, n) = (w.id(), w.id());
+        w.updates
+            .push(json!({ "update_id": update_id, "callback_query": {
+                "id": format!("{}:{n}", self.id), "chat_instance": "1", "from": self.user(),
+                "message": message(self.id, message_id), "data": data,
+            }}));
+    }
+
+    /// Waits for the next text containing `part` in this chat and returns it.
+    async fn expect(&mut self, part: &str) -> String {
+        for _ in 0..500 {
+            let found = self.unread().iter().position(|t| t.contains(part));
+            if let Some(i) = found {
+                let text = self.unread()[i].clone();
+                self.read += i + 1;
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "{} did not get {part:?}, only {:#?}",
+            self.name,
+            self.unread()
+        );
+    }
+
+    fn unread(&self) -> Vec<String> {
+        let w = self.world.lock();
+        let log = w.log.get(&self.id).map_or(&[][..], |l| &l[..]);
+        log[self.read..].to_vec()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_people_share_a_space() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let world = World(Arc::default());
+    {
+        let mut w = world.lock();
+        w.trees.push(Files::new());
+        w.commits.push(0);
+        w.branches.insert("main".into(), 0);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new()
+        .fallback(serve)
+        .with_state(world.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let mut olga = Person::new("Olga", &world);
+    let mut max = Person::new("Max", &world);
+
+    let mut space = bootstrap_cfg(olga.id);
+    space.pages_base_url = format!("{address}/site");
+    db::bootstrap(&pool, &space).await.unwrap();
+    let mut cfg = test_config();
+    cfg.github_api_url = address.clone();
+    cfg.bootstrap = Some(space);
+    let app = App {
+        db: pool,
+        bot_username: "htmldrop_bot".into(),
+        cfg: Arc::new(cfg),
+        http: reqwest::Client::new(),
+    };
+    let bot = Bot::new("1:TEST")
+        .set_api_url(address.parse().unwrap())
+        .parse_mode(ParseMode::Html);
+    let running = tokio::spawn(telegram::run(bot, app));
+
+    // Max is a stranger until he opens Olga's invite; the link works once.
+    max.say("/list");
+    max.expect("by invitation only").await;
+    olga.say("/invite");
+    let invite = olga.expect("start=inv_").await;
+    let code = invite.rsplit("start=").next().unwrap();
+    max.say(&format!("/start {code}"));
+    max.expect("You were added").await;
+    olga.expect("Max joined").await;
+    max.say("/invite");
+    max.expect("Only the space owner").await;
+
+    // He uploads a page, fixes the slug and looks at both visibilities.
+    max.send_page("Trip", "by Max");
+    max.expect("/site/trip/").await;
+    max.press("Change slug");
+    max.expect("Send a new slug").await;
+    max.say("p");
+    max.expect("reserved").await;
+    max.say("Shared Plan");
+    max.expect("/site/shared-plan/").await;
+    max.press("Make unlisted");
+    max.expect("repository is public").await;
+    max.press("Make listed");
+    max.expect("/site/shared-plan/").await;
+    max.press("Publish");
+    max.expect("Done").await;
+    olga.expect("Max published a page").await;
+    let (_, url) = olga.button("Open").unwrap();
+    let online = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    assert!(
+        online.contains("by Max") && online.contains("noindex"),
+        "{online}"
+    );
+
+    // Olga overwrites it, and it is still Max's page to update.
+    olga.send_page("Shared Plan", "by Olga");
+    olga.expect("Someone else's page").await;
+    olga.press("Overwrite");
+    olga.expect("Done").await;
+    max.send_page("Shared Plan", "by Max again");
+    max.expect("You already have a page").await;
+    max.press("Update existing");
+    max.expect("Done").await;
+    olga.expect("Max updated a page").await;
+
+    // Max can neither take Olga's address nor delete her page.
+    olga.send_page("Rules", "by Olga");
+    olga.expect("/site/rules/").await;
+    olga.press("Publish");
+    olga.expect("Done").await;
+    max.send_page("Rules", "by Max");
+    max.expect("taken by someone else's page").await;
+    assert!(max.button("Publish").is_none() && max.button("Overwrite").is_none());
+    max.press("Cancel");
+    max.expect("was cancelled").await;
+    max.say("/delete rules");
+    max.expect("There is no page “rules”").await;
+    max.say("/list");
+    let list = max.expect("Your pages").await;
+    assert!(
+        list.contains("1 total") && !list.contains("Rules"),
+        "{list}"
+    );
+
+    // Olga takes Max's page down while deploys are broken: the bot must not
+    // claim success until the page is really offline.
+    world.lock().deploys_broken = true;
+    olga.press("Take down");
+    olga.expect("stays in the repository's git history").await;
+    olga.press("Yes, delete");
+    olga.expect("waiting for it to disappear").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(olga.unread(), Vec::<String>::new(), "claimed too early");
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
+    {
+        let mut w = world.lock();
+        w.deploys_broken = false;
+        w.deploy();
+    }
+    olga.expect("no longer opens on the site").await;
+    assert_eq!(
+        reqwest::get(&url).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    max.say("/list");
+    max.expect("You have no pages").await;
+
+    // Removed from the space, Max is a stranger again and the invite is spent.
+    olga.say("/members");
+    olga.expect("Max").await;
+    olga.press("Remove Max");
+    olga.expect("Remove Max from").await;
+    olga.press("Yes, remove");
+    olga.expect("Member removed").await;
+    max.say("/list");
+    max.expect("by invitation only").await;
+    max.say(&format!("/start {code}"));
+    max.expect("invite is not valid").await;
+
+    let w = world.lock();
+    let titles: Vec<_> = w.pulls.iter().map(|(title, _)| title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Publish: Trip",
+            "Update: Shared Plan",
+            "Update: Shared Plan",
+            "Publish: Rules",
+            "Delete: Shared Plan",
+        ]
+    );
+    assert_eq!(w.branches.len(), 1, "merged branches are deleted");
+    let files: Vec<_> = w.main().keys().collect();
+    assert_eq!(files, ["pages/rules/index.html", "pages/rules/meta.json"]);
+    assert!(!running.is_finished(), "the dispatcher keeps running");
+    running.abort();
+}
