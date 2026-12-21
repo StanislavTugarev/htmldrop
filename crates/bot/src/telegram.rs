@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::{self, InviteOutcome, Membership};
+use crate::manage;
 use crate::texts;
 use crate::upload;
 
@@ -151,6 +152,12 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
             texts::greeting(&current.name(), &current.pages_base_url, current.is_owner())
         }
         Some(("help", _)) => texts::help(current.is_owner()),
+        Some(("list", _)) => {
+            return manage::on_list(bot, msg.chat.id, current, tg_id, app).await;
+        }
+        Some(("delete", arg)) => {
+            return manage::on_delete_command(bot, msg.chat.id, current, tg_id, arg, app).await;
+        }
         Some(("invite", arg)) => match owned {
             Some(space) => create_invite(space, tg_id, arg, app).await?,
             None => texts::OWNER_ONLY.to_string(),
@@ -272,6 +279,9 @@ async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
     let data = q.data.as_deref().unwrap_or_default();
     if upload::is_upload_callback(data) {
         return upload::on_callback(bot, q, data, app).await;
+    }
+    if manage::is_manage_callback(data) {
+        return manage::on_callback(bot, q, data, app).await;
     }
     if let Some(payload) = data.strip_prefix(CB_MEMBERS) {
         return member_callback(bot, q, app, payload.parse()?, None, false).await;

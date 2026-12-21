@@ -13,7 +13,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::db::{self, Membership, NewPending, Pending};
-use crate::github::{self, Change, FileChange};
+use crate::github::{self, Change, FileChange, RepoVisibility};
+use crate::manage;
 use crate::page;
 use crate::telegram::{tg_id, App, Tg};
 use crate::texts;
@@ -190,6 +191,18 @@ async fn preview(
     let url = site::public_url(&space.pages_base_url, &path)
         .with_context(|| format!("no public URL for {path}"))?;
     let target = target(app, p, space).await?;
+    // Unlisted pages are only hidden if nobody can browse the repository.
+    let repo_visibility = if p.listed {
+        None
+    } else {
+        Some(match github::client(&app.cfg, space) {
+            Ok(gh) => github::repo_visibility(&gh, space).await,
+            Err(e) => {
+                tracing::warn!(error = ?e, "no GitHub client to check repository visibility");
+                RepoVisibility::Unknown
+            }
+        })
+    };
     let text = texts::preview(&texts::Preview {
         notice,
         title: &p.title,
@@ -200,6 +213,7 @@ async fn preview(
         size_bytes: p.html.len(),
         warnings: &page::warnings(&String::from_utf8_lossy(&p.html)),
         target,
+        repo_visibility,
     });
 
     let id = p.id;
@@ -346,6 +360,7 @@ async fn start_publish(
 
 struct Published {
     publication_id: Uuid,
+    page_id: Uuid,
     pr_number: u64,
     url: String,
     merge_sha: String,
@@ -425,6 +440,11 @@ async fn run_publish(
         texts::deploy_timeout(published.pr_number, &actions, &published.url)
     };
     edit_text(bot, chat_id, message_id, text).await;
+
+    // Sent only now, so that the link in the notification already works.
+    if !space.is_owner() {
+        manage::notify_owner(bot, app, &space, published.page_id, target.is_update()).await;
+    }
 }
 
 async fn edit_text(bot: &Tg, chat_id: ChatId, message_id: MessageId, text: String) {
@@ -500,14 +520,7 @@ async fn publish(app: &App, p: &Pending, space: &Membership, target: Target) -> 
     let (merged, sha256, now) = match result {
         Ok(ok) => ok,
         Err(e) => {
-            let error = format!("{e:#}");
-            let error: String = error.chars().take(2000).collect();
-            if let Err(db_err) =
-                db::update_publication(&app.db, publication_id, "failed", None, None, Some(&error))
-                    .await
-            {
-                tracing::error!(error = ?db_err, "failed to record publish failure");
-            }
+            db::fail_publication(&app.db, publication_id, &e).await;
             return Err(e);
         }
     };
@@ -522,12 +535,14 @@ async fn publish(app: &App, p: &Pending, space: &Membership, target: Target) -> 
         None,
     )
     .await?;
-    db::upsert_page(&app.db, p.space_id, &path, p.listed, &p.title, p.tg_id, now).await?;
+    let page_id =
+        db::upsert_page(&app.db, p.space_id, &path, p.listed, &p.title, p.tg_id, now).await?;
     db::delete_pending(&app.db, p.id).await?;
     tracing::info!(%publication_id, path, pr = merged.pr_number, action, "page merged");
 
     Ok(Published {
         publication_id,
+        page_id,
         pr_number: merged.pr_number,
         url,
         merge_sha: merged.merge_sha,

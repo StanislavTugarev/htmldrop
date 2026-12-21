@@ -7,6 +7,7 @@
 use chrono::{DateTime, Utc};
 use site::escape_html as esc;
 
+use crate::github::RepoVisibility;
 use crate::page::{FileProblem, SlugProblem, Warning};
 use crate::upload::Target;
 
@@ -22,6 +23,8 @@ pub const CANCEL_BUTTON: &str = "Cancel";
 pub const COMMANDS: &[(&str, &str)] = &[
     ("start", "Start"),
     ("help", "What the bot can do"),
+    ("list", "Published pages"),
+    ("delete", "Delete a page"),
     ("invite", "Invite a member (owner)"),
     ("members", "Space members (owner)"),
 ];
@@ -31,6 +34,8 @@ pub fn help(is_owner: bool) -> String {
         "I publish HTML pages to GitHub Pages.\n\n\
          Send an .html file as a document. I will show a preview, and after you press “Publish” \
          I will put the page online and send you a link once it opens.\n\n\
+         /list — published pages\n\
+         /delete slug — delete a page\n\
          /help — this message",
     );
     if is_owner {
@@ -190,6 +195,8 @@ pub struct Preview<'a> {
     pub size_bytes: usize,
     pub warnings: &'a [Warning],
     pub target: Target,
+    /// Checked only for unlisted drafts.
+    pub repo_visibility: Option<RepoVisibility>,
 }
 
 pub fn preview(p: &Preview) -> String {
@@ -216,6 +223,17 @@ pub fn preview(p: &Preview) -> String {
     ));
     for w in p.warnings {
         text.push_str(&format!("\n⚠️ {}", warning(w)));
+    }
+    match p.repo_visibility {
+        None | Some(RepoVisibility::Private) => {}
+        Some(RepoVisibility::Public) => text.push_str(
+            "\n⚠️ The space's repository is public, so anyone can find this page in its file list. \
+             Unlisted only hides it from the navigator.",
+        ),
+        Some(RepoVisibility::Unknown) => text.push_str(
+            "\n⚠️ I could not check whether the space's repository is private. If it is public, \
+             anyone can find this page in its file list.",
+        ),
     }
     match p.target {
         Target::New => {}
@@ -311,6 +329,108 @@ pub fn deploy_timeout(pr_number: u64, actions_url: &str, url: &str) -> String {
     )
 }
 
+// --- Managing pages ------------------------------------------------------
+
+pub const OPEN_BUTTON: &str = "Open";
+pub const TAKE_DOWN_BUTTON: &str = "Take down";
+pub const PREVIOUS_BUTTON: &str = "← Previous";
+pub const NEXT_BUTTON: &str = "Next →";
+pub const DELETE_CONFIRM_BUTTON: &str = "Yes, delete";
+pub const DELETE_USAGE: &str =
+    "Usage: /delete slug, or the id of an unlisted page. See /list for your pages.";
+pub const DELETE_FAILED: &str =
+    "❌ Could not delete: GitHub returned an error. Please try again a bit later.";
+pub const ALREADY_DELETING: &str = "This page is already being deleted.";
+pub const PAGE_GONE: &str = "This page is already deleted.";
+pub const CANNOT_DELETE: &str = "Only the page's author or the space owner can delete it.";
+
+pub fn no_pages(is_owner: bool) -> String {
+    let whose = if is_owner {
+        "There are no pages in this space yet."
+    } else {
+        "You have no pages in this space yet."
+    };
+    format!("{whose} Send an .html file to publish one.")
+}
+
+pub fn pages_header(space: &str, is_owner: bool, total: i64) -> String {
+    let what = if is_owner { "Pages" } else { "Your pages" };
+    format!("{what} in <b>{}</b>, {total} total:\n", esc(space))
+}
+
+/// `author` is given only for someone else's page.
+pub fn pages_line(
+    number: i64,
+    title: &str,
+    url: &str,
+    listed: bool,
+    author: Option<&str>,
+) -> String {
+    let mut line = format!("\n{number}. <a href=\"{}\">{}</a>", esc(url), esc(title));
+    if !listed {
+        line.push_str(" (unlisted)");
+    }
+    if let Some(author) = author {
+        line.push_str(&format!(" — {}", esc(author)));
+    }
+    line
+}
+
+pub fn open_numbered_button(number: i64) -> String {
+    format!("Open {number}")
+}
+
+pub fn delete_numbered_button(number: i64) -> String {
+    format!("Delete {number}")
+}
+
+pub fn page_not_found(name: &str) -> String {
+    // A message is limited to 4096 characters, a command argument is not.
+    let name: String = name.chars().take(100).collect();
+    format!(
+        "There is no page “{}” that you can delete. See /list.",
+        esc(&name)
+    )
+}
+
+pub fn delete_confirm(notice: Option<&str>, title: &str, url: &str) -> String {
+    let notice = notice.map(|n| format!("{n}\n\n")).unwrap_or_default();
+    format!(
+        "{notice}Delete “{}”?\n{}\n\n\
+         It will disappear from the site, but it stays in the repository's git history.",
+        esc(title),
+        esc(url)
+    )
+}
+
+pub fn delete_cancelled(title: &str) -> String {
+    format!("“{}” was not deleted.", esc(title))
+}
+
+pub fn deleting(title: &str) -> String {
+    format!("⏳ Deleting “{}”…", esc(title))
+}
+
+pub fn deleted(title: &str) -> String {
+    format!(
+        "🗑 “{}” is deleted. It will disappear from the site after the next deploy, \
+         usually within a minute.\n\nThe page stays in the repository's git history.",
+        esc(title)
+    )
+}
+
+/// To the owner when a member publishes or updates a page.
+pub fn member_published(name: &str, updated: bool, title: &str, url: &str, listed: bool) -> String {
+    format!(
+        "{} {} {}: <b>{}</b>\n{}",
+        esc(name),
+        if updated { "updated" } else { "published" },
+        if listed { "a page" } else { "an unlisted page" },
+        esc(title),
+        esc(url)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +445,15 @@ mod tests {
             members_line(evil, false),
             publish_cancelled(evil),
             deployed(evil, evil, Some(evil)),
+            pages_header(evil, true, 1),
+            pages_line(1, evil, evil, false, Some(evil)),
+            page_not_found(evil),
+            delete_confirm(None, evil, evil),
+            delete_cancelled(evil),
+            deleting(evil),
+            deleted(evil),
+            pages_line(1, evil, evil, true, None),
+            member_published(evil, true, evil, evil, false),
             slug_problem(&SlugProblem::Reserved(evil.into())),
         ] {
             assert!(!text.contains("<b>&</b>"), "{text}");
@@ -351,6 +480,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_warns_about_a_public_repository() {
+        let text = |repo_visibility| {
+            preview(&Preview {
+                notice: None,
+                title: "T",
+                description: None,
+                url: "https://o.github.io/r/p/x/",
+                listed: false,
+                file_name: "t.html",
+                size_bytes: 1,
+                warnings: &[],
+                target: Target::New,
+                repo_visibility,
+            })
+        };
+        assert!(text(Some(RepoVisibility::Public)).contains("repository is public"));
+        assert!(text(Some(RepoVisibility::Unknown)).contains("could not check"));
+        assert!(!text(Some(RepoVisibility::Private)).contains("⚠️"));
+        assert!(!text(None).contains("⚠️"));
+    }
+
+    #[test]
     fn preview_mentions_target_and_warnings() {
         let p = Preview {
             notice: Some(PUBLISH_FAILED),
@@ -362,6 +513,7 @@ mod tests {
             size_bytes: 1500,
             warnings: &[Warning::WindowClaude],
             target: Target::Blocked,
+            repo_visibility: None,
         };
         let text = preview(&p);
         assert!(text.starts_with(PUBLISH_FAILED));

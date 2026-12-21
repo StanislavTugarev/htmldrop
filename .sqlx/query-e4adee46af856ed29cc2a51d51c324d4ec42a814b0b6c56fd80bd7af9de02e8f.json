@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE pages SET deleting_since = now()\n           WHERE id = $1\n             AND (deleting_since IS NULL OR deleting_since < now() - interval '5 minutes')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e4adee46af856ed29cc2a51d51c324d4ec42a814b0b6c56fd80bd7af9de02e8f"
+}

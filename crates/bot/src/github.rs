@@ -37,6 +37,66 @@ pub fn client(cfg: &Config, space: &Membership) -> Result<Octocrab> {
     }
 }
 
+/// Who can see the files of a space's repository.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RepoVisibility {
+    Public,
+    Private,
+    /// GitHub did not answer.
+    Unknown,
+}
+
+/// Asks GitHub whether the space's repository is private. Never fails: this is
+/// only used for a warning, so errors are logged and reported as `Unknown`.
+pub async fn repo_visibility(gh: &Octocrab, space: &Membership) -> RepoVisibility {
+    #[derive(Deserialize)]
+    struct Repo {
+        private: bool,
+    }
+    let route = format!("/repos/{}/{}", space.github_owner, space.github_repo);
+    match gh.get::<Repo, _, _>(route, None::<&()>).await {
+        Ok(Repo { private: true }) => RepoVisibility::Private,
+        Ok(Repo { private: false }) => RepoVisibility::Public,
+        Err(e) => {
+            tracing::warn!(error = ?e, "failed to check repository visibility");
+            RepoVisibility::Unknown
+        }
+    }
+}
+
+/// Paths of all files under `dir` on `main`; empty if the directory is gone.
+pub async fn files_under(gh: &Octocrab, space: &Membership, dir: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<Entry>,
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        path: String,
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    let route = format!(
+        "/repos/{}/{}/git/trees/{BASE_BRANCH}",
+        space.github_owner, space.github_repo
+    );
+    let tree: Tree = gh
+        .get(route, Some(&[("recursive", "1")]))
+        .await
+        .context("listing repository files")?;
+    if tree.truncated {
+        bail!("repository file list is truncated by GitHub");
+    }
+    let prefix = format!("{dir}/");
+    Ok(tree
+        .tree
+        .into_iter()
+        .filter(|e| e.kind == "blob" && e.path.starts_with(&prefix))
+        .map(|e| e.path)
+        .collect())
+}
+
 /// A file to write (`Some` content) or delete (`None`) in one commit.
 pub struct FileChange {
     pub path: String,
@@ -255,7 +315,7 @@ async fn cleanup(gh: &Octocrab, c: &Change<'_>, progress: &Progress) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -265,11 +325,11 @@ mod tests {
     use axum::Json;
     use serde_json::Value;
 
-    type Log = Arc<Mutex<Vec<(String, String, Value)>>>;
+    pub type Log = Arc<Mutex<Vec<(String, String, Value)>>>;
 
     /// Fake GitHub API: records every request and answers like GitHub does.
     /// `merge_fails` makes the merge endpoint answer 405 every time.
-    async fn fake_github(merge_fails: bool) -> (Octocrab, Log) {
+    pub async fn fake_github(merge_fails: bool) -> (Octocrab, Log) {
         let log: Log = Arc::default();
         let handler = move |State(log): State<Log>, req: Request| async move {
             let method = req.method().to_string();
@@ -283,6 +343,19 @@ mod tests {
                 .push((method.clone(), path.clone(), body));
             let ok = |v: Value| (StatusCode::OK, Json(v)).into_response();
             match (method.as_str(), path.as_str()) {
+                ("GET", "/repos/o/r") => ok(json!({ "private": false })),
+                ("GET", "/repos/o/private") => ok(json!({ "private": true })),
+                ("GET", "/repos/o/r/git/trees/main") => ok(json!({
+                    "truncated": false,
+                    "tree": [
+                        { "path": "pages/x", "type": "tree" },
+                        { "path": "pages/x/index.html", "type": "blob" },
+                        { "path": "pages/x/meta.json", "type": "blob" },
+                        { "path": "pages/x/img/a.svg", "type": "blob" },
+                        { "path": "pages/xy/index.html", "type": "blob" },
+                        { "path": "p/x/index.html", "type": "blob" },
+                    ]
+                })),
                 ("GET", "/repos/o/r/git/ref/heads/main") => {
                     ok(json!({ "object": { "sha": "head" } }))
                 }
@@ -342,7 +415,7 @@ mod tests {
         }
     }
 
-    fn calls(log: &Log) -> Vec<String> {
+    pub fn calls(log: &Log) -> Vec<String> {
         log.lock()
             .unwrap()
             .iter()
@@ -350,7 +423,7 @@ mod tests {
             .collect()
     }
 
-    fn body_of(log: &Log, call: &str) -> Value {
+    pub fn body_of(log: &Log, call: &str) -> Value {
         log.lock()
             .unwrap()
             .iter()
@@ -431,6 +504,51 @@ mod tests {
             body_of(&log, "PATCH /repos/o/r/pulls/42"),
             json!({ "state": "closed" })
         );
+    }
+
+    pub fn space(owner: &str, repo: &str) -> Membership {
+        Membership {
+            space_id: uuid::Uuid::nil(),
+            role: "owner".into(),
+            owner_tg_id: 1,
+            github_owner: owner.into(),
+            github_repo: repo.into(),
+            auth_kind: "pat".into(),
+            pages_base_url: "https://o.github.io/r".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn repository_visibility() {
+        let (gh, _) = fake_github(false).await;
+        for (repo, expected) in [
+            ("r", RepoVisibility::Public),
+            ("private", RepoVisibility::Private),
+            ("missing", RepoVisibility::Unknown),
+        ] {
+            assert_eq!(repo_visibility(&gh, &space("o", repo)).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_only_files_of_the_page() {
+        let (gh, _) = fake_github(false).await;
+        let space = space("o", "r");
+        assert_eq!(
+            files_under(&gh, &space, "pages/x").await.unwrap(),
+            [
+                "pages/x/index.html",
+                "pages/x/meta.json",
+                "pages/x/img/a.svg"
+            ]
+        );
+        assert!(files_under(&gh, &space, "pages/gone")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(files_under(&gh, &self::space("o", "missing"), "pages/x")
+            .await
+            .is_err());
     }
 
     /// Optional: publishes and removes a file in a real repository. Runs only

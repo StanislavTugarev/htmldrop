@@ -457,15 +457,26 @@ pub async fn cleanup_pending(pool: &PgPool) -> Result<u64> {
     Ok(res.rows_affected())
 }
 
+/// A published page with its author's display data.
 pub struct Page {
+    pub id: Uuid,
+    pub space_id: Uuid,
+    pub path: String,
+    pub listed: bool,
+    pub title: String,
     pub author_tg_id: i64,
+    pub author_username: Option<String>,
+    pub author_first_name: String,
     pub created_at: DateTime<Utc>,
 }
 
 pub async fn page(pool: &PgPool, space_id: Uuid, path: &str) -> Result<Option<Page>> {
     let row = sqlx::query_as!(
         Page,
-        "SELECT author_tg_id, created_at FROM pages WHERE space_id = $1 AND path = $2",
+        r#"SELECT p.id, p.space_id, p.path, p.listed, p.title, p.author_tg_id,
+                  u.username AS author_username, u.first_name AS author_first_name, p.created_at
+           FROM pages p JOIN users u ON u.tg_id = p.author_tg_id
+           WHERE p.space_id = $1 AND p.path = $2"#,
         space_id,
         path
     )
@@ -474,7 +485,87 @@ pub async fn page(pool: &PgPool, space_id: Uuid, path: &str) -> Result<Option<Pa
     Ok(row)
 }
 
-/// Records a published page. `author_tg_id` only applies to a new page: the
+pub async fn page_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Page>> {
+    let row = sqlx::query_as!(
+        Page,
+        r#"SELECT p.id, p.space_id, p.path, p.listed, p.title, p.author_tg_id,
+                  u.username AS author_username, u.first_name AS author_first_name, p.created_at
+           FROM pages p JOIN users u ON u.tg_id = p.author_tg_id
+           WHERE p.id = $1"#,
+        id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Pages of a space, most recently updated first; only `author`'s if given.
+pub async fn list_pages(
+    pool: &PgPool,
+    space_id: Uuid,
+    author: Option<i64>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Page>> {
+    let rows = sqlx::query_as!(
+        Page,
+        r#"SELECT p.id, p.space_id, p.path, p.listed, p.title, p.author_tg_id,
+                  u.username AS author_username, u.first_name AS author_first_name, p.created_at
+           FROM pages p JOIN users u ON u.tg_id = p.author_tg_id
+           WHERE p.space_id = $1 AND ($2::bigint IS NULL OR p.author_tg_id = $2)
+           ORDER BY p.updated_at DESC, p.path
+           LIMIT $3 OFFSET $4"#,
+        space_id,
+        author,
+        limit,
+        offset
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn count_pages(pool: &PgPool, space_id: Uuid, author: Option<i64>) -> Result<i64> {
+    let n = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM pages
+           WHERE space_id = $1 AND ($2::bigint IS NULL OR author_tg_id = $2)"#,
+        space_id,
+        author
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(n)
+}
+
+/// Takes the page for deletion; false if it is gone or already being deleted.
+/// A claim left by a crashed process expires after five minutes.
+pub async fn claim_page_deletion(pool: &PgPool, id: Uuid) -> Result<bool> {
+    let res = sqlx::query!(
+        r#"UPDATE pages SET deleting_since = now()
+           WHERE id = $1
+             AND (deleting_since IS NULL OR deleting_since < now() - interval '5 minutes')"#,
+        id
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn release_page_deletion(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query!("UPDATE pages SET deleting_since = NULL WHERE id = $1", id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_page(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query!("DELETE FROM pages WHERE id = $1", id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Records a published page and returns its id. `author_tg_id` only applies to a new page: the
 /// author never changes, so an owner's overwrite keeps the author's access.
 pub async fn upsert_page(
     pool: &PgPool,
@@ -484,12 +575,13 @@ pub async fn upsert_page(
     title: &str,
     author_tg_id: i64,
     at: DateTime<Utc>,
-) -> Result<()> {
-    sqlx::query!(
+) -> Result<Uuid> {
+    let id = sqlx::query_scalar!(
         r#"INSERT INTO pages (space_id, path, listed, title, author_tg_id, created_at, updated_at)
            VALUES ($1, $2, $3, $4, $5, $6, $6)
            ON CONFLICT (space_id, path) DO UPDATE
-           SET listed = EXCLUDED.listed, title = EXCLUDED.title, updated_at = EXCLUDED.updated_at"#,
+           SET listed = EXCLUDED.listed, title = EXCLUDED.title, updated_at = EXCLUDED.updated_at
+           RETURNING id"#,
         space_id,
         path,
         listed,
@@ -497,9 +589,9 @@ pub async fn upsert_page(
         author_tg_id,
         at
     )
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(())
+    Ok(id)
 }
 
 pub async fn publications_last_hour(pool: &PgPool, tg_id: i64) -> Result<i64> {
@@ -562,23 +654,32 @@ pub async fn update_publication(
     Ok(())
 }
 
+/// Marks a publication as failed. A database error here is only logged: the
+/// caller is already handling the original error.
+pub async fn fail_publication(pool: &PgPool, id: Uuid, error: &anyhow::Error) {
+    let text: String = format!("{error:#}").chars().take(2000).collect();
+    if let Err(e) = update_publication(pool, id, "failed", None, None, Some(&text)).await {
+        tracing::error!(error = ?e, publication = %id, "failed to record a failed publication");
+    }
+}
+
 /// Database tests. They run only when `TEST_DATABASE_URL` points at a disposable
 /// Postgres (migrations are applied); otherwise they pass without doing anything.
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    async fn test_pool() -> Option<PgPool> {
+    pub async fn test_pool() -> Option<PgPool> {
         let url = std::env::var("TEST_DATABASE_URL").ok()?;
         Some(connect(&url).await.unwrap())
     }
 
-    fn unique_id() -> i64 {
+    pub fn unique_id() -> i64 {
         // Random positive ids so tests do not collide on a shared database.
         i64::from_le_bytes(Uuid::new_v4().as_bytes()[..8].try_into().unwrap()).abs() / 2 + 1
     }
 
-    fn bootstrap_cfg(owner: i64) -> Bootstrap {
+    pub fn bootstrap_cfg(owner: i64) -> Bootstrap {
         Bootstrap {
             owner_tg_id: owner,
             github_owner: "test-owner".into(),

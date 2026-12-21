@@ -1,6 +1,7 @@
 mod config;
 mod db;
 mod github;
+mod manage;
 mod page;
 mod telegram;
 mod texts;

@@ -1,0 +1,772 @@
+//! Managing published pages: `/list`, `/delete`, deletion through a pull
+//! request and owner notifications about members' publications.
+
+use anyhow::{Context, Result};
+use octocrab::Octocrab;
+use teloxide::prelude::*;
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
+use uuid::Uuid;
+
+use crate::db::{self, Membership, Page};
+use crate::github::{self, Change, FileChange};
+use crate::page::random_id;
+use crate::telegram::{tg_id, App, Tg};
+use crate::texts;
+
+// Callback data. Payloads are ids only; every press re-reads the page and the
+// sender's role.
+const CB_LIST: &str = "lst:"; // lst:<space>:<offset>: show a part of the list
+const CB_ASK: &str = "dla:"; // dla:<page>: ask to confirm deletion
+const CB_CONFIRM: &str = "dly:"; // dly:<page>: confirmed deletion
+const CB_CANCEL: &str = "dlc:"; // dlc:<page>: keep the page
+
+const LIST_PAGE_SIZE: i64 = 10;
+
+pub fn is_manage_callback(data: &str) -> bool {
+    [CB_LIST, CB_ASK, CB_CONFIRM, CB_CANCEL]
+        .iter()
+        .any(|p| data.starts_with(p))
+}
+
+/// The author can delete their own page, the space owner any page.
+fn can_delete(page: &Page, space: &Membership, tg_id: i64) -> bool {
+    space.is_owner() || page.author_tg_id == tg_id
+}
+
+fn page_url(page: &Page, space: &Membership) -> Result<String> {
+    site::public_url(&space.pages_base_url, &page.path)
+        .with_context(|| format!("no public URL for {}", page.path))
+}
+
+fn url_button(label: String, url: &str) -> Result<InlineKeyboardButton> {
+    let url = reqwest::Url::parse(url).with_context(|| format!("invalid page URL {url}"))?;
+    Ok(InlineKeyboardButton::url(label, url))
+}
+
+/// `/list`: the sender's pages, or all pages of the space for its owner.
+pub async fn on_list(
+    bot: &Tg,
+    chat_id: ChatId,
+    space: &Membership,
+    tg_id: i64,
+    app: &App,
+) -> Result<()> {
+    let (text, keyboard) = list_view(space, tg_id, 0, app).await?;
+    bot.send_message(chat_id, text)
+        .reply_markup(keyboard)
+        .await?;
+    Ok(())
+}
+
+async fn list_view(
+    space: &Membership,
+    tg_id: i64,
+    offset: i64,
+    app: &App,
+) -> Result<(String, InlineKeyboardMarkup)> {
+    let author = (!space.is_owner()).then_some(tg_id);
+    let total = db::count_pages(&app.db, space.space_id, author).await?;
+    if total == 0 {
+        return Ok((
+            texts::no_pages(space.is_owner()),
+            InlineKeyboardMarkup::default(),
+        ));
+    }
+    // The list may have become shorter since the button was drawn.
+    let last = (total - 1) / LIST_PAGE_SIZE * LIST_PAGE_SIZE;
+    let offset = offset.clamp(0, last);
+    let pages = db::list_pages(&app.db, space.space_id, author, LIST_PAGE_SIZE, offset).await?;
+
+    let mut text = texts::pages_header(&space.name(), space.is_owner(), total);
+    let mut rows = Vec::new();
+    for (page, number) in pages.iter().zip(offset + 1..) {
+        let url = page_url(page, space)?;
+        let author = texts::display_name(
+            &page.author_first_name,
+            page.author_username.as_deref(),
+            page.author_tg_id,
+        );
+        text.push_str(&texts::pages_line(
+            number,
+            &page.title,
+            &url,
+            page.listed,
+            (page.author_tg_id != tg_id).then_some(author.as_str()),
+        ));
+        rows.push(vec![
+            url_button(texts::open_numbered_button(number), &url)?,
+            InlineKeyboardButton::callback(
+                texts::delete_numbered_button(number),
+                format!("{CB_ASK}{}", page.id),
+            ),
+        ]);
+    }
+    let mut nav = Vec::new();
+    let nav_button = |label: &str, offset: i64| {
+        InlineKeyboardButton::callback(label, format!("{CB_LIST}{}:{offset}", space.space_id))
+    };
+    if offset > 0 {
+        nav.push(nav_button(texts::PREVIOUS_BUTTON, offset - LIST_PAGE_SIZE));
+    }
+    if offset < last {
+        nav.push(nav_button(texts::NEXT_BUTTON, offset + LIST_PAGE_SIZE));
+    }
+    if !nav.is_empty() {
+        rows.push(nav);
+    }
+    Ok((text, InlineKeyboardMarkup::new(rows)))
+}
+
+/// `/delete <slug|id>`: finds the page and asks for confirmation.
+pub async fn on_delete_command(
+    bot: &Tg,
+    chat_id: ChatId,
+    space: &Membership,
+    tg_id: i64,
+    arg: &str,
+    app: &App,
+) -> Result<()> {
+    if arg.is_empty() {
+        bot.send_message(chat_id, texts::DELETE_USAGE).await?;
+        return Ok(());
+    }
+    let name = arg.to_lowercase();
+    let mut page = db::page(&app.db, space.space_id, &format!("pages/{name}")).await?;
+    if page.is_none() {
+        page = db::page(&app.db, space.space_id, &format!("p/{name}")).await?;
+    }
+    // Someone else's page gets the same answer as a missing one, so that
+    // members cannot probe for unlisted ids.
+    match page.filter(|p| can_delete(p, space, tg_id)) {
+        Some(page) => ask_to_confirm(bot, chat_id, &page, space, None).await,
+        None => {
+            bot.send_message(chat_id, texts::page_not_found(arg))
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+fn confirm_view(
+    page: &Page,
+    space: &Membership,
+    notice: Option<&str>,
+) -> Result<(String, InlineKeyboardMarkup)> {
+    let text = texts::delete_confirm(notice, &page.title, &page_url(page, space)?);
+    let keyboard = InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(
+            texts::DELETE_CONFIRM_BUTTON,
+            format!("{CB_CONFIRM}{}", page.id),
+        ),
+        InlineKeyboardButton::callback(texts::CANCEL_BUTTON, format!("{CB_CANCEL}{}", page.id)),
+    ]]);
+    Ok((text, keyboard))
+}
+
+/// Sends a confirmation as a new message, or turns `edit` into one.
+async fn ask_to_confirm(
+    bot: &Tg,
+    chat_id: ChatId,
+    page: &Page,
+    space: &Membership,
+    edit: Option<(MessageId, &str)>,
+) -> Result<()> {
+    let (text, keyboard) = confirm_view(page, space, edit.map(|(_, notice)| notice))?;
+    match edit {
+        Some((message_id, _)) => {
+            bot.edit_message_text(chat_id, message_id, text)
+                .reply_markup(keyboard)
+                .await?
+        }
+        None => {
+            bot.send_message(chat_id, text)
+                .reply_markup(keyboard)
+                .await?
+        }
+    };
+    Ok(())
+}
+
+pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
+    let tg_id = tg_id(&q.from)?;
+    let (prefix, payload) = data.split_at(CB_LIST.len());
+    let Some(message) = &q.message else {
+        bot.answer_callback_query(q.id.clone()).await?;
+        return Ok(());
+    };
+    let (chat_id, message_id) = (message.chat().id, message.id());
+    let alert = |text: &'static str| {
+        bot.answer_callback_query(q.id.clone())
+            .text(text)
+            .show_alert(true)
+    };
+
+    if prefix == CB_LIST {
+        let (space_id, offset) = payload
+            .split_once(':')
+            .context("malformed list callback data")?;
+        let Some(space) = db::membership(&app.db, space_id.parse()?, tg_id).await? else {
+            alert(texts::ACCESS_DENIED).await?;
+            return Ok(());
+        };
+        bot.answer_callback_query(q.id.clone()).await?;
+        let (text, keyboard) = list_view(&space, tg_id, offset.parse()?, app).await?;
+        bot.edit_message_text(chat_id, message_id, text)
+            .reply_markup(keyboard)
+            .await?;
+        return Ok(());
+    }
+
+    let page_id: Uuid = payload.parse().context("malformed page id in callback")?;
+    let Some(page) = db::page_by_id(&app.db, page_id).await? else {
+        alert(texts::PAGE_GONE).await?;
+        // A list or a notification keeps its other buttons.
+        if prefix != CB_ASK {
+            bot.edit_message_text(chat_id, message_id, texts::PAGE_GONE)
+                .await
+                .ok();
+        }
+        return Ok(());
+    };
+    let space = db::membership(&app.db, page.space_id, tg_id).await?;
+    let Some(space) = space.filter(|s| can_delete(&page, s, tg_id)) else {
+        alert(texts::CANNOT_DELETE).await?;
+        return Ok(());
+    };
+
+    match prefix {
+        CB_ASK => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            ask_to_confirm(bot, chat_id, &page, &space, None).await?;
+        }
+        CB_CANCEL => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            bot.edit_message_text(chat_id, message_id, texts::delete_cancelled(&page.title))
+                .await?;
+        }
+        CB_CONFIRM => {
+            if !db::claim_page_deletion(&app.db, page.id).await? {
+                alert(texts::ALREADY_DELETING).await?;
+                return Ok(());
+            }
+            // The page is claimed: from here on only `run_delete` may stop, and it
+            // releases the claim. Failing to update the chat must not.
+            bot.answer_callback_query(q.id.clone()).await.ok();
+            bot.edit_message_text(chat_id, message_id, texts::deleting(&page.title))
+                .await
+                .ok();
+            let (bot, app) = (bot.clone(), app.clone());
+            tokio::spawn(async move {
+                run_delete(&bot, &app, page, space, tg_id, chat_id, message_id).await;
+            });
+        }
+        _ => {
+            bot.answer_callback_query(q.id.clone()).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_delete(
+    bot: &Tg,
+    app: &App,
+    page: Page,
+    space: Membership,
+    tg_id: i64,
+    chat_id: ChatId,
+    message_id: MessageId,
+) {
+    let result = match github::client(&app.cfg, &space) {
+        Ok(gh) => delete_page(app, &gh, &page, &space, tg_id).await,
+        Err(e) => Err(e),
+    };
+    let reported = match result {
+        Ok(()) => bot
+            .edit_message_text(chat_id, message_id, texts::deleted(&page.title))
+            .await
+            .map(drop)
+            .map_err(Into::into),
+        Err(e) => {
+            tracing::error!(error = ?e, page = %page.id, path = page.path, "deletion failed");
+            if let Err(e) = db::release_page_deletion(&app.db, page.id).await {
+                tracing::error!(error = ?e, "failed to release page after a failed deletion");
+            }
+            // Give the buttons back so the user can retry.
+            let edit = Some((message_id, texts::DELETE_FAILED));
+            ask_to_confirm(bot, chat_id, &page, &space, edit).await
+        }
+    };
+    if let Err(e) = reported {
+        tracing::warn!(error = ?e, "failed to report the deletion result");
+    }
+}
+
+/// Removes the page's files through a merged PR, then its database row. Files
+/// already gone from the repository (removed by hand) are not an error.
+async fn delete_page(
+    app: &App,
+    gh: &Octocrab,
+    page: &Page,
+    space: &Membership,
+    tg_id: i64,
+) -> Result<()> {
+    let publication_id =
+        db::insert_publication(&app.db, page.space_id, &page.path, tg_id, "delete").await?;
+    let result = async {
+        let files = github::files_under(gh, space, &page.path).await?;
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let tail = page.path.rsplit('/').next().unwrap_or("page");
+        let change = Change {
+            owner: &space.github_owner,
+            repo: &space.github_repo,
+            branch: &format!("delete/{tail}-{}", random_id(6)),
+            title: &format!("Delete: {}", page.title),
+            body: &format!("Deleted via htmldrop\n\nPath: `{}`", page.path),
+            files: files
+                .into_iter()
+                .map(|path| FileChange {
+                    path,
+                    content: None,
+                })
+                .collect(),
+        };
+        github::commit_via_pr(gh, &change).await.map(Some)
+    }
+    .await;
+    let merged = match result {
+        Ok(merged) => merged,
+        Err(e) => {
+            db::fail_publication(&app.db, publication_id, &e).await;
+            return Err(e);
+        }
+    };
+
+    let pr_number = merged
+        .as_ref()
+        .and_then(|m| i32::try_from(m.pr_number).ok());
+    let merge_sha = merged.as_ref().map(|m| m.merge_sha.as_str());
+    db::update_publication(
+        &app.db,
+        publication_id,
+        "merged",
+        pr_number,
+        merge_sha,
+        None,
+    )
+    .await?;
+    db::delete_page(&app.db, page.id).await?;
+    tracing::info!(%publication_id, path = page.path, ?pr_number, "page deleted");
+    Ok(())
+}
+
+/// Tells the space owner that a member published or updated a page.
+pub async fn notify_owner(bot: &Tg, app: &App, space: &Membership, page_id: Uuid, updated: bool) {
+    if let Err(e) = try_notify_owner(bot, app, space, page_id, updated).await {
+        // For example, the owner has never started the bot.
+        tracing::warn!(error = ?e, "failed to notify space owner about a publication");
+    }
+}
+
+async fn try_notify_owner(
+    bot: &Tg,
+    app: &App,
+    space: &Membership,
+    page_id: Uuid,
+    updated: bool,
+) -> Result<()> {
+    // Deleted while the deploy was running: nothing to report.
+    let Some(page) = db::page_by_id(&app.db, page_id).await? else {
+        return Ok(());
+    };
+    let url = page_url(&page, space)?;
+    let name = texts::display_name(
+        &page.author_first_name,
+        page.author_username.as_deref(),
+        page.author_tg_id,
+    );
+    let keyboard = InlineKeyboardMarkup::new(vec![vec![
+        url_button(texts::OPEN_BUTTON.to_string(), &url)?,
+        InlineKeyboardButton::callback(texts::TAKE_DOWN_BUTTON, format!("{CB_ASK}{}", page.id)),
+    ]]);
+    bot.send_message(
+        ChatId(space.owner_tg_id),
+        texts::member_published(&name, updated, &page.title, &url, page.listed),
+    )
+    .reply_markup(keyboard)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Utc;
+    use serde_json::{json, Value};
+    use teloxide::types::ParseMode;
+
+    use crate::config::{BotMode, Config};
+    use crate::db::tests::{bootstrap_cfg, test_pool, unique_id};
+    use crate::github::tests::{body_of, calls, fake_github};
+
+    type Sent = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// Fake Telegram API: records calls as (method, body) and answers with a message.
+    async fn fake_telegram() -> (Tg, Sent) {
+        let sent: Sent = Arc::default();
+        let log = sent.clone();
+        let handler = move |uri: axum::http::Uri, body: String| async move {
+            let method = uri.path().rsplit('/').next().unwrap().to_string();
+            let result = if method == "AnswerCallbackQuery" {
+                json!(true)
+            } else {
+                message(1)
+            };
+            let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+            log.lock().unwrap().push((method, body));
+            axum::Json(json!({ "ok": true, "result": result }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(handler);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let bot = Bot::new("1:TEST")
+            .set_api_url(reqwest::Url::parse(&url).unwrap())
+            .parse_mode(ParseMode::Html);
+        (bot, sent)
+    }
+
+    fn message(chat_id: i64) -> Value {
+        json!({
+            "message_id": 5, "date": 0, "text": "x",
+            "chat": { "id": chat_id, "type": "private", "first_name": "U" },
+        })
+    }
+
+    fn press(tg_id: i64, data: &str) -> CallbackQuery {
+        serde_json::from_value(json!({
+            "id": "1", "chat_instance": "1", "data": data, "message": message(tg_id),
+            "from": { "id": tg_id, "is_bot": false, "first_name": "U" },
+        }))
+        .unwrap()
+    }
+
+    /// Takes everything sent so far.
+    fn take(sent: &Sent) -> Vec<(String, Value)> {
+        std::mem::take(&mut sent.lock().unwrap())
+    }
+
+    fn button_data(body: &Value) -> Vec<String> {
+        // teloxide sends reply_markup as an object in JSON requests.
+        body["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .map(|b| {
+                let value = b.get("callback_data").or(b.get("url")).unwrap();
+                value.as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    struct World {
+        app: App,
+        owner: i64,
+        author: i64,
+        stranger: i64,
+        space_id: Uuid,
+    }
+
+    impl World {
+        /// A space with an owner and two members, or `None` without a test database.
+        async fn new() -> Option<World> {
+            let db = test_pool().await?;
+            let owner = unique_id();
+            let space_id = db::bootstrap(&db, &bootstrap_cfg(owner)).await.unwrap();
+            let (author, stranger) = (unique_id(), unique_id());
+            for (tg_id, name) in [(author, "Author"), (stranger, "Stranger")] {
+                let code = random_id(20);
+                let expires = Utc::now() + chrono::Duration::hours(1);
+                db::create_invite(&db, &code, space_id, owner, expires, 1)
+                    .await
+                    .unwrap();
+                db::accept_invite(&db, &code, tg_id, None, name)
+                    .await
+                    .unwrap();
+            }
+            let cfg = Config {
+                bot_mode: BotMode::Polling,
+                telegram_bot_token: String::new(),
+                telegram_webhook_secret: None,
+                public_base_url: None,
+                database_url: String::new(),
+                port: 0,
+                max_html_bytes: 1,
+                rate_limit_per_hour: 1,
+                bootstrap: None,
+            };
+            let app = App {
+                db,
+                bot_username: "htmldrop_bot".into(),
+                cfg: Arc::new(cfg),
+                http: reqwest::Client::new(),
+            };
+            Some(World {
+                app,
+                owner,
+                author,
+                stranger,
+                space_id,
+            })
+        }
+
+        async fn space(&self, tg_id: i64) -> Membership {
+            db::membership(&self.app.db, self.space_id, tg_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn add_page(&self, path: &str, title: &str) -> Page {
+            let listed = path.starts_with("pages/");
+            let id = db::upsert_page(
+                &self.app.db,
+                self.space_id,
+                path,
+                listed,
+                title,
+                self.author,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            db::page_by_id(&self.app.db, id).await.unwrap().unwrap()
+        }
+
+        async fn last_publication(&self) -> (String, String, Option<i32>, Option<String>) {
+            let r = sqlx::query!(
+                r#"SELECT action, status, pr_number, error FROM publications
+                   WHERE space_id = $1 ORDER BY created_at DESC LIMIT 1"#,
+                self.space_id
+            )
+            .fetch_one(&self.app.db)
+            .await
+            .unwrap();
+            (r.action, r.status, r.pr_number, r.error)
+        }
+    }
+
+    #[test]
+    fn callbacks_fit_telegram_limit_and_are_recognized() {
+        for data in [
+            format!("{CB_LIST}{}:{}", Uuid::new_v4(), 1_000_000),
+            format!("{CB_ASK}{}", Uuid::new_v4()),
+            format!("{CB_CONFIRM}{}", Uuid::new_v4()),
+            format!("{CB_CANCEL}{}", Uuid::new_v4()),
+        ] {
+            assert!(data.len() <= 64, "{} bytes", data.len());
+            assert!(is_manage_callback(&data));
+        }
+        assert!(!is_manage_callback("pub:x"));
+    }
+
+    #[tokio::test]
+    async fn list_shows_own_pages_to_members_and_all_to_the_owner() {
+        let Some(w) = World::new().await else { return };
+        let (bot, sent) = fake_telegram().await;
+        for i in 0..11 {
+            w.add_page(&format!("pages/n{i}"), &format!("Page <{i}>"))
+                .await;
+        }
+        w.add_page("p/abcdefghij", "Hidden").await;
+
+        // A member without pages sees none, not even the count.
+        let space = w.space(w.stranger).await;
+        on_list(&bot, ChatId(1), &space, w.stranger, &w.app)
+            .await
+            .unwrap();
+        let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("You have no pages"), "{text}");
+
+        // The owner sees everything with the author's name, ten per message.
+        let space = w.space(w.owner).await;
+        on_list(&bot, ChatId(1), &space, w.owner, &w.app)
+            .await
+            .unwrap();
+        let (_, body) = take(&sent).remove(0);
+        let text = body["text"].as_str().unwrap();
+        assert!(text.contains("12 total"), "{text}");
+        assert!(text.contains("Hidden</a> (unlisted) — Author"), "{text}");
+        assert!(text.contains("Page &lt;10&gt;"), "{text}");
+        let buttons = button_data(&body);
+        assert_eq!(buttons.len(), 10 * 2 + 1);
+        assert!(buttons[0].ends_with("/p/abcdefghij/"), "{}", buttons[0]);
+
+        // "Next" shows the remaining two and offers only the way back.
+        on_callback(&bot, &press(w.owner, &buttons[20]), &buttons[20], &w.app)
+            .await
+            .unwrap();
+        let calls = take(&sent);
+        assert_eq!(calls[1].0, "EditMessageText");
+        assert!(calls[1].1["text"].as_str().unwrap().contains("\n12. "));
+        assert_eq!(button_data(&calls[1].1).len(), 2 * 2 + 1);
+
+        // The author's own list does not repeat their name.
+        let space = w.space(w.author).await;
+        on_list(&bot, ChatId(1), &space, w.author, &w.app)
+            .await
+            .unwrap();
+        let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
+        assert!(
+            text.contains("Your pages") && !text.contains("— Author"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_author_and_the_owner_can_delete() {
+        let Some(w) = World::new().await else { return };
+        let (bot, sent) = fake_telegram().await;
+        let page = w.add_page("p/abcdefghij", "Hidden").await;
+
+        for (tg_id, allowed) in [(w.stranger, false), (w.author, true), (w.owner, true)] {
+            let space = w.space(tg_id).await;
+            on_delete_command(&bot, ChatId(1), &space, tg_id, "ABCDEFGHIJ", &w.app)
+                .await
+                .unwrap();
+            let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
+            assert_eq!(text.contains("git history"), allowed, "{text}");
+            assert_eq!(text.contains("There is no page"), !allowed, "{text}");
+        }
+
+        // A forged or forwarded button is refused at every step.
+        let outsider = unique_id();
+        for tg_id in [w.stranger, outsider] {
+            for prefix in [CB_ASK, CB_CONFIRM, CB_CANCEL] {
+                let data = format!("{prefix}{}", page.id);
+                on_callback(&bot, &press(tg_id, &data), &data, &w.app)
+                    .await
+                    .unwrap();
+                let calls = take(&sent);
+                assert_eq!(calls.len(), 1, "only the alert: {calls:?}");
+                assert_eq!(calls[0].1["text"], texts::CANNOT_DELETE);
+            }
+        }
+
+        // While a deletion is running, a second press does nothing.
+        assert!(db::claim_page_deletion(&w.app.db, page.id).await.unwrap());
+        let data = format!("{CB_CONFIRM}{}", page.id);
+        on_callback(&bot, &press(w.owner, &data), &data, &w.app)
+            .await
+            .unwrap();
+        let calls = take(&sent);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["text"], texts::ALREADY_DELETING);
+    }
+
+    #[tokio::test]
+    async fn failed_deletion_can_be_retried() {
+        let Some(w) = World::new().await else { return };
+        let (bot, sent) = fake_telegram().await;
+        let page = w.add_page("pages/x", "X").await;
+        // The config has no PAT for this space, so the GitHub client is an error.
+        assert!(db::claim_page_deletion(&w.app.db, page.id).await.unwrap());
+        let (id, space) = (page.id, w.space(w.owner).await);
+        run_delete(&bot, &w.app, page, space, w.owner, ChatId(1), MessageId(5)).await;
+        let (method, body) = take(&sent).remove(0);
+        assert_eq!(method, "EditMessageText");
+        assert!(body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(texts::DELETE_FAILED));
+        assert_eq!(button_data(&body)[0], format!("{CB_CONFIRM}{id}"));
+        assert!(
+            db::claim_page_deletion(&w.app.db, id).await.unwrap(),
+            "released"
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_files_through_a_pull_request() {
+        let Some(w) = World::new().await else { return };
+        let mut space = w.space(w.owner).await;
+        (space.github_owner, space.github_repo) = ("o".into(), "r".into());
+
+        // A failed merge keeps the page and records the error.
+        let page = w.add_page("pages/x", "X").await;
+        let (gh, _) = fake_github(true).await;
+        assert!(delete_page(&w.app, &gh, &page, &space, w.owner)
+            .await
+            .is_err());
+        let (action, status, _, error) = w.last_publication().await;
+        assert_eq!((action.as_str(), status.as_str()), ("delete", "failed"));
+        assert!(error.unwrap().contains("merging pull request"));
+        assert!(db::page_by_id(&w.app.db, page.id).await.unwrap().is_some());
+
+        let (gh, log) = fake_github(false).await;
+        delete_page(&w.app, &gh, &page, &space, w.owner)
+            .await
+            .unwrap();
+        let tree = body_of(&log, "POST /repos/o/r/git/trees");
+        let deleted: Vec<_> = tree["tree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["path"].as_str().unwrap(), e["sha"].is_null()))
+            .collect();
+        assert_eq!(
+            deleted,
+            [
+                ("pages/x/index.html", true),
+                ("pages/x/meta.json", true),
+                ("pages/x/img/a.svg", true),
+            ]
+        );
+        assert_eq!(body_of(&log, "POST /repos/o/r/pulls")["title"], "Delete: X");
+        let (_, status, pr, _) = w.last_publication().await;
+        assert_eq!((status.as_str(), pr), ("merged", Some(42)));
+        assert!(db::page_by_id(&w.app.db, page.id).await.unwrap().is_none());
+
+        // Files removed from the repository by hand: only the row is left to delete.
+        let page = w.add_page("pages/gone", "Gone").await;
+        let (gh, log) = fake_github(false).await;
+        delete_page(&w.app, &gh, &page, &space, w.owner)
+            .await
+            .unwrap();
+        assert_eq!(calls(&log), ["GET /repos/o/r/git/trees/main"]);
+        assert!(db::page_by_id(&w.app.db, page.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn owner_is_notified_with_working_buttons() {
+        let Some(w) = World::new().await else { return };
+        let (bot, sent) = fake_telegram().await;
+        let page = w.add_page("pages/x", "X").await;
+        let space = w.space(w.author).await;
+        notify_owner(&bot, &w.app, &space, page.id, false).await;
+        let (method, body) = take(&sent).remove(0);
+        assert_eq!(method, "SendMessage");
+        assert_eq!(body["chat_id"], w.owner);
+        assert!(body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Author published a page"));
+        let buttons = button_data(&body);
+        assert!(buttons[0].starts_with("https://") && buttons[0].ends_with("/x/"));
+
+        // "Take down" asks first, in a new message.
+        on_callback(&bot, &press(w.owner, &buttons[1]), &buttons[1], &w.app)
+            .await
+            .unwrap();
+        let calls = take(&sent);
+        assert_eq!(calls[1].0, "SendMessage");
+        assert_eq!(
+            button_data(&calls[1].1)[0],
+            format!("{CB_CONFIRM}{}", page.id)
+        );
+    }
+}
