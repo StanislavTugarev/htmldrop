@@ -18,9 +18,9 @@ concurrency:
 env:
   # build-index runs with this repository's token, so it is pinned by version
   # and checksum. To upgrade, change both lines to the values from the release notes.
-  BUILD_INDEX_REPO: StanislavTugarev/pagebot
+  BUILD_INDEX_REPO: StanislavTugarev/htmldrop
   BUILD_INDEX_VERSION: v0.1.0
-  BUILD_INDEX_SHA256: 0000000000000000000000000000000000000000000000000000000000000000
+  BUILD_INDEX_SHA256: REPLACE_WITH_SHA256_FROM_RELEASE_NOTES
 
 jobs:
   deploy:
@@ -37,10 +37,18 @@ jobs:
 
       - name: Download build-index
         run: |
+          releases="https://github.com/${BUILD_INDEX_REPO}/releases"
+          if ! [[ "$BUILD_INDEX_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error title=build-index checksum not set::BUILD_INDEX_SHA256 in .github/workflows/pages.yml is not a SHA-256 ('$BUILD_INDEX_SHA256'). Copy BUILD_INDEX_VERSION and BUILD_INDEX_SHA256 from the release notes: $releases"
+            exit 1
+          fi
           bin="$RUNNER_TEMP/build-index"
           curl -fsSL --retry 3 -o "$bin" \
-            "https://github.com/${BUILD_INDEX_REPO}/releases/download/${BUILD_INDEX_VERSION}/build-index-x86_64-unknown-linux-musl"
-          echo "${BUILD_INDEX_SHA256}  ${bin}" | sha256sum --check --strict
+            "$releases/download/${BUILD_INDEX_VERSION}/build-index-x86_64-unknown-linux-musl"
+          if ! echo "${BUILD_INDEX_SHA256}  ${bin}" | sha256sum --check --strict --status; then
+            echo "::error title=build-index checksum mismatch::build-index ${BUILD_INDEX_VERSION} does not match BUILD_INDEX_SHA256 (actual: $(sha256sum "$bin" | cut -d' ' -f1)). Refusing to run it. Check both values against $releases/tag/${BUILD_INDEX_VERSION}"
+            exit 1
+          fi
           chmod +x "$bin"
 
       - name: Build site
