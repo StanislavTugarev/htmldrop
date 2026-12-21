@@ -1,0 +1,69 @@
+name: Release build-index
+
+# Pushing a tag like v0.1.0 publishes a static Linux build of build-index.
+# Space repositories download it from here, pinned by version and SHA-256.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  ASSET: build-index-x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and the musl target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: Build
+        run: cargo build -p site --bin build-index --release --locked --target "$TARGET"
+
+      - name: Package
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/build-index" "dist/$ASSET"
+          file "dist/$ASSET"
+          cd dist
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          cat "$ASSET.sha256"
+
+      - name: Smoke test
+        run: |
+          mkdir -p "$RUNNER_TEMP/repo/pages/hello"
+          echo '<!doctype html><title>hi</title>' > "$RUNNER_TEMP/repo/pages/hello/index.html"
+          echo '{"title":"Hello","listed":true,"published_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}' \
+            > "$RUNNER_TEMP/repo/pages/hello/meta.json"
+          "dist/$ASSET" --root "$RUNNER_TEMP/repo" --out "$RUNNER_TEMP/site"
+          grep -q './hello/' "$RUNNER_TEMP/site/index.html"
+          test -f "$RUNNER_TEMP/site/hello/index.html"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(cut -d' ' -f1 "dist/$ASSET.sha256")
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "build-index for x86_64 Linux (static, musl).
+
+          To use it in a space repository, set in .github/workflows/pages.yml:
+
+              BUILD_INDEX_VERSION: $GITHUB_REF_NAME
+              BUILD_INDEX_SHA256: $sha"
