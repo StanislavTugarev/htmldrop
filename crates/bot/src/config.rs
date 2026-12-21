@@ -49,6 +49,19 @@ impl Config {
                 .filter(|v| !v.is_empty())
         };
         let required = |key: &str| get(key).with_context(|| format!("{key} is not set"));
+        // A GitHub login or repository name, not a URL: it goes into API paths.
+        let github_name = |key: &str, example: &str| -> Result<String> {
+            let value = required(key)?;
+            let ok = value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if !ok {
+                bail!(
+                    "{key} must be a bare name like '{example}', not a URL or path (got '{value}')"
+                );
+            }
+            Ok(value)
+        };
         let parsed = |key: &str, default: &str| get(key).unwrap_or_else(|| default.to_string());
 
         let bot_mode = match parsed("BOT_MODE", "polling").as_str() {
@@ -81,8 +94,8 @@ impl Config {
                 owner_tg_id: required("BOOTSTRAP_OWNER_TG_ID")?
                     .parse()
                     .context("BOOTSTRAP_OWNER_TG_ID must be a Telegram user id")?,
-                github_owner: required("BOOTSTRAP_GITHUB_OWNER")?,
-                github_repo: required("BOOTSTRAP_GITHUB_REPO")?,
+                github_owner: github_name("BOOTSTRAP_GITHUB_OWNER", "octocat")?,
+                github_repo: github_name("BOOTSTRAP_GITHUB_REPO", "my-pages")?,
                 github_token: required("BOOTSTRAP_GITHUB_TOKEN")?,
                 pages_base_url: required("BOOTSTRAP_PAGES_BASE_URL")?
                     .trim_end_matches('/')
@@ -158,6 +171,25 @@ mod tests {
         let b = cfg(&pairs).unwrap().bootstrap.unwrap();
         assert_eq!(b.owner_tg_id, 42);
         assert_eq!(b.pages_base_url, "https://o.github.io/r");
+    }
+
+    #[test]
+    fn bootstrap_names_must_not_be_urls() {
+        let mut pairs = BASE.to_vec();
+        pairs.extend([
+            ("BOOTSTRAP_OWNER_TG_ID", "42"),
+            ("BOOTSTRAP_GITHUB_OWNER", "https://github.com/o"),
+            ("BOOTSTRAP_GITHUB_REPO", "r"),
+            ("BOOTSTRAP_GITHUB_TOKEN", "pat"),
+            ("BOOTSTRAP_PAGES_BASE_URL", "https://o.github.io/r"),
+        ]);
+        let err = cfg(&pairs).err().unwrap().to_string();
+        assert!(err.contains("BOOTSTRAP_GITHUB_OWNER"), "{err}");
+        pairs[3] = ("BOOTSTRAP_GITHUB_OWNER", "o");
+        pairs[4] = ("BOOTSTRAP_GITHUB_REPO", "o/r");
+        assert!(cfg(&pairs).is_err());
+        pairs[4] = ("BOOTSTRAP_GITHUB_REPO", "my.pages-2_x");
+        assert!(cfg(&pairs).is_ok());
     }
 
     #[test]
