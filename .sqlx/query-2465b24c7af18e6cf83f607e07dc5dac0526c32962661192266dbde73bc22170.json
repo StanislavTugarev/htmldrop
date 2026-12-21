@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.pages_base_url\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.tg_id = $1\n           ORDER BY m.created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "space_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "owner_tg_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "github_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "github_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_repo"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "pages_base_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "pages_base_url"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2465b24c7af18e6cf83f607e07dc5dac0526c32962661192266dbde73bc22170"
+}

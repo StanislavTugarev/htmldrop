@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memberships SET role = 'member' WHERE space_id = $1 AND role = 'owner' AND tg_id <> $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "78e4a9afc05552b50192aa2c0e6338ec0c05e24fbf07e7be6e4ae82f4cb4c098"
+}

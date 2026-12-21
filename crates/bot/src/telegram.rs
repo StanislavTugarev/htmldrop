@@ -1,0 +1,410 @@
+//! Telegram update handling.
+
+use anyhow::{Context, Result};
+use chrono::{Duration, Utc};
+use rand::distr::Alphanumeric;
+use rand::RngExt;
+use site::escape_html;
+use sqlx::PgPool;
+use teloxide::adaptors::DefaultParseMode;
+use teloxide::prelude::*;
+use teloxide::types::{BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User};
+use uuid::Uuid;
+
+use crate::db::{self, InviteOutcome, Membership};
+
+pub type Tg = DefaultParseMode<Bot>;
+
+#[derive(Clone)]
+pub struct App {
+    pub db: PgPool,
+    pub bot_username: String,
+}
+
+const ACCESS_DENIED: &str = "Доступ к боту — по приглашению.";
+const OWNER_ONLY: &str = "Эта команда доступна только владельцу пространства.";
+const SOMETHING_WRONG: &str = "Что-то пошло не так. Попробуйте ещё раз чуть позже.";
+const INVITE_TTL_DAYS: i64 = 7;
+const INVITE_MAX_USES_LIMIT: i32 = 100;
+
+pub async fn set_commands(bot: &Tg) -> Result<()> {
+    bot.set_my_commands(vec![
+        BotCommand::new("start", "Начать"),
+        BotCommand::new("help", "Что умеет бот"),
+        BotCommand::new("invite", "Пригласить участника (владелец)"),
+        BotCommand::new("members", "Участники пространства (владелец)"),
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Runs the update dispatcher until it is stopped (Ctrl-C).
+pub async fn run(bot: Tg, app: App) {
+    let handler = dptree::entry()
+        .branch(Update::filter_message().endpoint(on_message))
+        .branch(Update::filter_callback_query().endpoint(on_callback));
+    Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![app])
+        .enable_ctrlc_handler()
+        .build()
+        .dispatch()
+        .await;
+}
+
+async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {
+    // Only private chats; the bot has nothing to do in groups.
+    if !msg.chat.is_private() {
+        return Ok(());
+    }
+    let Some(user) = msg.from.clone() else {
+        return Ok(());
+    };
+    if let Err(e) = handle_message(&bot, &msg, &user, &app).await {
+        tracing::error!(error = ?e, tg_id = user.id.0, "message handler failed");
+        bot.send_message(msg.chat.id, SOMETHING_WRONG).await.ok();
+    }
+    Ok(())
+}
+
+async fn on_callback(bot: Tg, q: CallbackQuery, app: App) -> Result<()> {
+    if let Err(e) = handle_callback(&bot, &q, &app).await {
+        tracing::error!(error = ?e, tg_id = q.from.id.0, "callback handler failed");
+        bot.answer_callback_query(q.id.clone())
+            .text(SOMETHING_WRONG)
+            .await
+            .ok();
+    }
+    Ok(())
+}
+
+fn tg_id(user: &User) -> Result<i64> {
+    i64::try_from(user.id.0).context("Telegram user id does not fit into i64")
+}
+
+/// A bot command: lowercased name without `/` and the trimmed rest of the text.
+#[derive(Debug, PartialEq)]
+struct Command<'a> {
+    name: String,
+    arg: &'a str,
+}
+
+/// Parses `/cmd[@bot] [arg]`. Commands addressed to another bot are ignored.
+fn parse_command<'a>(text: &'a str, bot_username: &str) -> Option<Command<'a>> {
+    let rest = text.strip_prefix('/')?;
+    let (head, arg) = match rest.split_once(char::is_whitespace) {
+        Some((head, arg)) => (head, arg.trim()),
+        None => (rest, ""),
+    };
+    let name = match head.split_once('@') {
+        Some((name, target)) if target.eq_ignore_ascii_case(bot_username) => name,
+        Some(_) => return None,
+        None => head,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(Command {
+        name: name.to_lowercase(),
+        arg,
+    })
+}
+
+async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Result<()> {
+    let tg_id = tg_id(user)?;
+    let cmd = msg.text().and_then(|t| parse_command(t, &app.bot_username));
+
+    // Accepting an invite is the only thing a non-member can do.
+    if let Some(Command { name, arg }) = &cmd {
+        if name == "start" {
+            if let Some(code) = arg.strip_prefix("inv_") {
+                return accept_invite(bot, msg, user, tg_id, code, app).await;
+            }
+        }
+    }
+
+    let memberships = db::memberships(&app.db, tg_id).await?;
+    let Some(current) = memberships.first() else {
+        bot.send_message(msg.chat.id, ACCESS_DENIED).await?;
+        return Ok(());
+    };
+    db::refresh_user(&app.db, tg_id, user.username.as_deref(), &user.first_name).await?;
+    // Phase 1 has a single space; phase 2 will ask which one to use.
+    let owned = memberships.iter().find(|m| m.is_owner());
+
+    let reply = match cmd.as_ref().map(|c| (c.name.as_str(), c.arg)) {
+        Some(("start", _)) => format!(
+            "Привет! Вы в пространстве <b>{}</b>.\nСайт: {}\n\n{}",
+            escape_html(&current.name()),
+            escape_html(&current.pages_base_url),
+            help_text(current)
+        ),
+        Some(("help", _)) => help_text(current),
+        Some(("invite", arg)) => match owned {
+            Some(space) => create_invite(space, tg_id, arg, app).await?,
+            None => OWNER_ONLY.to_string(),
+        },
+        Some(("members", _)) => match owned {
+            Some(space) => {
+                let (text, keyboard) = members_view(space, app).await?;
+                bot.send_message(msg.chat.id, text)
+                    .reply_markup(keyboard)
+                    .await?;
+                return Ok(());
+            }
+            None => OWNER_ONLY.to_string(),
+        },
+        Some(_) => "Не знаю такую команду. Список команд — /help.".to_string(),
+        None => help_text(current),
+    };
+    bot.send_message(msg.chat.id, reply).await?;
+    Ok(())
+}
+
+fn help_text(space: &Membership) -> String {
+    let mut text = String::from(
+        "Я публикую HTML-страницы на GitHub Pages.\n\n\
+         Публикация файлов появится в следующей версии.\n\n\
+         /help — эта справка",
+    );
+    if space.is_owner() {
+        text.push_str(
+            "\n/invite — пригласить участника (одноразовая ссылка на 7 дней)\
+             \n/invite 5 — ссылка на 5 использований\
+             \n/members — участники пространства",
+        );
+    }
+    text
+}
+
+fn display_name(first_name: &str, username: Option<&str>, tg_id: i64) -> String {
+    let base = if first_name.is_empty() {
+        format!("id{tg_id}")
+    } else {
+        first_name.to_string()
+    };
+    match username {
+        Some(u) => format!("{base} (@{u})"),
+        None => base,
+    }
+}
+
+async fn accept_invite(
+    bot: &Tg,
+    msg: &Message,
+    user: &User,
+    tg_id: i64,
+    code: &str,
+    app: &App,
+) -> Result<()> {
+    let outcome = db::accept_invite(
+        &app.db,
+        code,
+        tg_id,
+        user.username.as_deref(),
+        &user.first_name,
+    )
+    .await?;
+    let reply = match &outcome {
+        InviteOutcome::Invalid => {
+            "Приглашение недействительно: истёк срок или закончились использования. \
+             Попросите владельца пространства прислать новое."
+                .to_string()
+        }
+        InviteOutcome::AlreadyMember(m) => format!(
+            "Вы уже участник пространства <b>{}</b>. Справка — /help.",
+            escape_html(&m.name())
+        ),
+        InviteOutcome::Joined(m) => format!(
+            "Готово! Вы добавлены в пространство <b>{}</b>.\nСайт: {}\n\n{}",
+            escape_html(&m.name()),
+            escape_html(&m.pages_base_url),
+            help_text(m)
+        ),
+    };
+    bot.send_message(msg.chat.id, reply).await?;
+
+    if let InviteOutcome::Joined(m) = outcome {
+        tracing::info!(tg_id, space_id = %m.space_id, "user joined space via invite");
+        let name = display_name(&user.first_name, user.username.as_deref(), tg_id);
+        let note = format!(
+            "{} присоединился к пространству <b>{}</b>.",
+            escape_html(&name),
+            escape_html(&m.name())
+        );
+        // The owner may have never started the bot; that is not the joiner's problem.
+        if let Err(e) = bot.send_message(ChatId(m.owner_tg_id), note).await {
+            tracing::warn!(error = ?e, "failed to notify space owner about a new member");
+        }
+    }
+    Ok(())
+}
+
+fn random_code(len: usize) -> String {
+    rand::rng()
+        .sample_iter(Alphanumeric)
+        .take(len)
+        .map(char::from)
+        .collect()
+}
+
+async fn create_invite(space: &Membership, tg_id: i64, arg: &str, app: &App) -> Result<String> {
+    let max_uses = if arg.is_empty() {
+        1
+    } else {
+        match arg.parse::<i32>() {
+            Ok(n) if (1..=INVITE_MAX_USES_LIMIT).contains(&n) => n,
+            _ => {
+                return Ok(format!(
+                    "Использование: /invite или /invite N, где N — число использований от 1 до {INVITE_MAX_USES_LIMIT}."
+                ))
+            }
+        }
+    };
+    let code = random_code(20);
+    let expires_at = Utc::now() + Duration::days(INVITE_TTL_DAYS);
+    db::create_invite(&app.db, &code, space.space_id, tg_id, expires_at, max_uses).await?;
+    tracing::info!(space_id = %space.space_id, max_uses, "invite created");
+
+    let link = format!("https://t.me/{}?start=inv_{}", app.bot_username, code);
+    Ok(format!(
+        "Приглашение в <b>{}</b>\nИспользований: {}\nДействует до: {}\n\n{}",
+        escape_html(&space.name()),
+        max_uses,
+        expires_at.format("%d.%m.%Y %H:%M UTC"),
+        escape_html(&link)
+    ))
+}
+
+const CB_REMOVE_MEMBER: &str = "mrm:";
+
+async fn members_view(space: &Membership, app: &App) -> Result<(String, InlineKeyboardMarkup)> {
+    let members = db::members(&app.db, space.space_id).await?;
+    let mut text = format!("Участники <b>{}</b>:\n", escape_html(&space.name()));
+    let mut rows = Vec::new();
+    for m in &members {
+        let name = display_name(&m.first_name, m.username.as_deref(), m.tg_id);
+        let role = if m.role == "owner" {
+            " — владелец"
+        } else {
+            ""
+        };
+        text.push_str(&format!("\n• {}{}", escape_html(&name), role));
+        if m.role == "member" {
+            rows.push(vec![InlineKeyboardButton::callback(
+                format!("Удалить {name}"),
+                format!("{CB_REMOVE_MEMBER}{}:{}", space.space_id, m.tg_id),
+            )]);
+        }
+    }
+    Ok((text, InlineKeyboardMarkup::new(rows)))
+}
+
+async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
+    let tg_id = tg_id(&q.from)?;
+    let data = q.data.as_deref().unwrap_or_default();
+
+    if let Some(rest) = data.strip_prefix(CB_REMOVE_MEMBER) {
+        let (space_id, target) = rest.split_once(':').context("malformed callback data")?;
+        let space_id: Uuid = space_id.parse()?;
+        let target: i64 = target.parse()?;
+
+        // Re-check the role on every press: the button may be stale.
+        let space = db::membership(&app.db, space_id, tg_id).await?;
+        let Some(space) = space.filter(|s| s.is_owner()) else {
+            bot.answer_callback_query(q.id.clone())
+                .text(OWNER_ONLY)
+                .await?;
+            return Ok(());
+        };
+        let removed = db::remove_member(&app.db, space_id, target).await?;
+        if removed {
+            tracing::info!(%space_id, target, "member removed");
+        }
+        bot.answer_callback_query(q.id.clone())
+            .text(if removed {
+                "Участник удалён."
+            } else {
+                "Этот пользователь уже не участник."
+            })
+            .await?;
+        if let Some(message) = &q.message {
+            refresh_members_message(bot, message.chat().id, message.id(), &space, app).await?;
+        }
+        return Ok(());
+    }
+
+    bot.answer_callback_query(q.id.clone()).await?;
+    Ok(())
+}
+
+async fn refresh_members_message(
+    bot: &Tg,
+    chat_id: ChatId,
+    message_id: MessageId,
+    space: &Membership,
+    app: &App,
+) -> Result<()> {
+    let (text, keyboard) = members_view(space, app).await?;
+    bot.edit_message_text(chat_id, message_id, text)
+        .reply_markup(keyboard)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd<'a>(name: &str, arg: &'a str) -> Option<Command<'a>> {
+        Some(Command {
+            name: name.to_string(),
+            arg,
+        })
+    }
+
+    #[test]
+    fn parses_plain_command() {
+        assert_eq!(parse_command("/help", "pagebot"), cmd("help", ""));
+    }
+
+    #[test]
+    fn parses_argument_and_trims() {
+        assert_eq!(parse_command("/invite   5 ", "pagebot"), cmd("invite", "5"));
+        assert_eq!(
+            parse_command("/start inv_AbC123", "pagebot"),
+            cmd("start", "inv_AbC123")
+        );
+    }
+
+    #[test]
+    fn handles_bot_mention() {
+        assert_eq!(parse_command("/Help@PageBot", "pagebot"), cmd("help", ""));
+        assert_eq!(parse_command("/help@otherbot", "pagebot"), None);
+    }
+
+    #[test]
+    fn ignores_non_commands() {
+        assert_eq!(parse_command("hello", "pagebot"), None);
+        assert_eq!(parse_command("/", "pagebot"), None);
+        assert_eq!(parse_command("", "pagebot"), None);
+    }
+
+    #[test]
+    fn random_code_shape() {
+        let code = random_code(20);
+        assert_eq!(code.len(), 20);
+        assert!(code.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn display_name_variants() {
+        assert_eq!(display_name("Аня", Some("anya"), 1), "Аня (@anya)");
+        assert_eq!(display_name("", None, 7), "id7");
+    }
+
+    #[test]
+    fn remove_member_callback_fits_telegram_limit() {
+        let data = format!("{CB_REMOVE_MEMBER}{}:{}", Uuid::new_v4(), i64::MAX);
+        assert!(data.len() <= 64, "{} bytes", data.len());
+    }
+}

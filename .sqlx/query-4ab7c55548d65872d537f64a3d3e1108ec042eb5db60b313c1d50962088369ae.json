@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET username = $2, first_name = $3\n           WHERE tg_id = $1 AND (username IS DISTINCT FROM $2 OR first_name <> $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ab7c55548d65872d537f64a3d3e1108ec042eb5db60b313c1d50962088369ae"
+}

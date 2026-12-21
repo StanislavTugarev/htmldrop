@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO memberships (space_id, tg_id, role) VALUES ($1, $2, 'member')\n           ON CONFLICT (space_id, tg_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "00c6401f9451d44bd8b08094662644c0022f6e82e0d5c2c343aa07ce32bfae6c"
+}

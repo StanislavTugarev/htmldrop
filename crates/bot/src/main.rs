@@ -1,0 +1,65 @@
+mod config;
+mod db;
+mod telegram;
+
+use anyhow::{bail, Context, Result};
+use axum::{routing::get, Router};
+use teloxide::prelude::*;
+use teloxide::types::ParseMode;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::{BotMode, Config};
+use crate::telegram::App;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cfg = Config::from_env()?;
+    init_logging(cfg.bot_mode);
+
+    let db = db::connect(&cfg.database_url).await?;
+    tracing::info!("database ready, migrations applied");
+
+    match &cfg.bootstrap {
+        Some(b) => {
+            let space_id = db::bootstrap(&db, b).await?;
+            tracing::info!(%space_id, owner = %b.github_owner, repo = %b.github_repo, "bootstrap space ready");
+        }
+        None => tracing::warn!("BOOTSTRAP_* not set: no space exists, nobody can use the bot"),
+    }
+
+    if cfg.bot_mode == BotMode::Webhook {
+        bail!("BOT_MODE=webhook is not implemented yet (stage M4); use BOT_MODE=polling");
+    }
+
+    let router = Router::new().route("/healthz", get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port))
+        .await
+        .with_context(|| format!("binding 0.0.0.0:{}", cfg.port))?;
+    tracing::info!(port = cfg.port, "http port bound");
+
+    let bot = Bot::new(&cfg.telegram_bot_token).parse_mode(ParseMode::Html);
+    let me = bot.get_me().await.context("calling Telegram getMe")?;
+    let bot_username = me.username().to_string();
+    tracing::info!(bot = %bot_username, "connected to Telegram");
+    if let Err(e) = telegram::set_commands(&bot).await {
+        tracing::warn!(error = ?e, "failed to set bot command list");
+    }
+
+    let app = App { db, bot_username };
+    tokio::select! {
+        res = axum::serve(listener, router) => res.context("http server failed")?,
+        () = telegram::run(bot, app) => tracing::info!("dispatcher stopped"),
+    }
+    Ok(())
+}
+
+/// JSON logs in webhook (production) mode, human-readable text locally.
+fn init_logging(mode: BotMode) {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn"));
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    match mode {
+        BotMode::Webhook => builder.json().init(),
+        BotMode::Polling => builder.init(),
+    }
+}
