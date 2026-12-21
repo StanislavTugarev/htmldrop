@@ -1,5 +1,6 @@
 //! Pure functions over an uploaded HTML page: validation, metadata, slugs and
 //! the robots meta tag. No I/O here, so everything is unit-tested.
+//! Problems are returned as enums; their wording lives in `texts`.
 
 use rand::RngExt;
 
@@ -19,44 +20,49 @@ pub fn is_html_file(file_name: Option<&str>, mime: Option<&str>) -> bool {
     by_name || mime.is_some_and(|m| m.eq_ignore_ascii_case("text/html"))
 }
 
+/// Why an uploaded file cannot be published.
+#[derive(Debug, PartialEq)]
+pub enum FileProblem {
+    TooLarge { max_bytes: usize },
+    NotUtf8,
+    NotHtml,
+}
+
+/// Non-blocking problems worth telling the user about.
+#[derive(Debug, PartialEq)]
+pub enum Warning {
+    /// Unguarded `window.claude.` usage: depends on the Claude runtime.
+    WindowClaude,
+}
+
+/// Why a typed slug is rejected.
+#[derive(Debug, PartialEq)]
+pub enum SlugProblem {
+    Empty,
+    Reserved(String),
+}
+
 /// Checks size, encoding and that the content looks like HTML.
-/// The error is a user-facing message in Russian.
-pub fn validate(bytes: Vec<u8>, max_bytes: usize) -> Result<String, String> {
+pub fn validate(bytes: Vec<u8>, max_bytes: usize) -> Result<String, FileProblem> {
     if bytes.len() > max_bytes {
-        return Err(too_large_message(max_bytes));
+        return Err(FileProblem::TooLarge { max_bytes });
     }
-    let text = String::from_utf8(bytes).map_err(|_| {
-        "Файл не в кодировке UTF-8. Сохраните его в UTF-8 и пришлите снова.".to_string()
-    })?;
+    let text = String::from_utf8(bytes).map_err(|_| FileProblem::NotUtf8)?;
     let lower = text.to_ascii_lowercase();
     if !lower.contains("<!doctype html") && !lower.contains("<html") {
-        return Err(
-            "Это не похоже на HTML-страницу: нет ни <!doctype html>, ни <html>.".to_string(),
-        );
+        return Err(FileProblem::NotHtml);
     }
     Ok(text)
 }
 
-pub fn too_large_message(max_bytes: usize) -> String {
-    format!(
-        "Файл слишком большой: максимум {} МБ.",
-        (max_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0
-    )
-}
-
-/// Non-blocking problems worth telling the user about.
-pub fn warnings(html: &str) -> Vec<&'static str> {
+pub fn warnings(html: &str) -> Vec<Warning> {
     let mut out = Vec::new();
     // `window.claude?.x` is a guarded call and works without the Claude runtime.
     if html.contains("window.claude.") {
-        out.push(
-            "Страница обращается к window.claude — это API есть только внутри Claude. \
-             На GitHub Pages эта часть страницы может не работать.",
-        );
+        out.push(Warning::WindowClaude);
     }
     out
 }
-
 /// Text of the first `<title>`, entity-decoded and with whitespace collapsed.
 pub fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
@@ -84,17 +90,13 @@ pub fn extract_description(html: &str) -> Option<String> {
 }
 
 /// File name without its extension, for pages without a `<title>`.
-pub fn file_stem(file_name: &str) -> String {
+pub fn file_stem(file_name: &str) -> Option<String> {
     let stem = match file_name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
         _ => file_name,
     };
     let stem = clean_text(stem);
-    if stem.is_empty() {
-        "Без названия".to_string()
-    } else {
-        truncate_words(&stem, TITLE_MAX_CHARS)
-    }
+    (!stem.is_empty()).then(|| truncate_words(&stem, TITLE_MAX_CHARS))
 }
 
 /// Transliterates to lowercase `[a-z0-9-]`, collapsing separators and capping
@@ -150,16 +152,13 @@ pub fn suggest_slug(title: &str) -> String {
 }
 
 /// Normalizes a slug typed by the user with the same rule as [`slugify`].
-/// The error is a user-facing message in Russian.
-pub fn normalize_manual_slug(input: &str) -> Result<String, String> {
+pub fn normalize_manual_slug(input: &str) -> Result<String, SlugProblem> {
     let slug = slugify(input);
     if slug.is_empty() {
-        return Err("В адресе должны быть буквы или цифры. Пришлите другой вариант.".to_string());
+        return Err(SlugProblem::Empty);
     }
     if site::RESERVED_SLUGS.contains(&slug.as_str()) {
-        return Err(format!(
-            "Адрес «{slug}» зарезервирован: под ним лежат страницы без навигатора. Пришлите другой вариант."
-        ));
+        return Err(SlugProblem::Reserved(slug));
     }
     Ok(slug)
 }
@@ -402,22 +401,23 @@ mod tests {
         let ok = "<!DOCTYPE html><title>x</title>".as_bytes().to_vec();
         assert!(validate(ok.clone(), 1000).is_ok());
         assert!(validate("<HTML lang=ru>".into(), 1000).is_ok());
-        assert!(validate(ok, 5).unwrap_err().contains("слишком большой"));
-        assert!(validate(vec![0xff, 0xfe, b'<'], 1000)
-            .unwrap_err()
-            .contains("UTF-8"));
-        assert!(validate("just text".into(), 1000)
-            .unwrap_err()
-            .contains("не похоже"));
+        assert_eq!(validate(ok, 5), Err(FileProblem::TooLarge { max_bytes: 5 }));
         assert_eq!(
-            too_large_message(5 * 1024 * 1024),
-            "Файл слишком большой: максимум 5 МБ."
+            validate(vec![0xff, 0xfe, b'<'], 1000),
+            Err(FileProblem::NotUtf8)
+        );
+        assert_eq!(
+            validate("just text".into(), 1000),
+            Err(FileProblem::NotHtml)
         );
     }
 
     #[test]
     fn detects_unguarded_window_claude() {
-        assert_eq!(warnings("await window.claude.complete(p)").len(), 1);
+        assert_eq!(
+            warnings("await window.claude.complete(p)"),
+            [Warning::WindowClaude]
+        );
         assert!(warnings("await window.claude?.complete(p)").is_empty());
         assert!(warnings("<p>no claude here</p>").is_empty());
     }
@@ -460,10 +460,13 @@ mod tests {
 
     #[test]
     fn file_stem_fallback() {
-        assert_eq!(file_stem("my report.html"), "my report");
-        assert_eq!(file_stem("archive.tar.html"), "archive.tar");
-        assert_eq!(file_stem(".html"), ".html");
-        assert_eq!(file_stem("  "), "Без названия");
+        assert_eq!(file_stem("my report.html").as_deref(), Some("my report"));
+        assert_eq!(
+            file_stem("archive.tar.html").as_deref(),
+            Some("archive.tar")
+        );
+        assert_eq!(file_stem(".html").as_deref(), Some(".html"));
+        assert_eq!(file_stem("  "), None);
     }
 
     #[test]
@@ -504,10 +507,11 @@ mod tests {
     #[test]
     fn manual_slug_rules() {
         assert_eq!(normalize_manual_slug(" My Page ").unwrap(), "my-page");
-        assert!(normalize_manual_slug("p")
-            .unwrap_err()
-            .contains("зарезервирован"));
-        assert!(normalize_manual_slug("!!!").is_err());
+        assert_eq!(
+            normalize_manual_slug("P"),
+            Err(SlugProblem::Reserved("p".into()))
+        );
+        assert_eq!(normalize_manual_slug("!!!"), Err(SlugProblem::Empty));
     }
 
     #[test]

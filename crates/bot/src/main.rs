@@ -3,6 +3,7 @@ mod db;
 mod github;
 mod page;
 mod telegram;
+mod texts;
 mod upload;
 
 use std::sync::Arc;

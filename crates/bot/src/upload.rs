@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use site::escape_html;
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
@@ -16,7 +15,8 @@ use uuid::Uuid;
 use crate::db::{self, Membership, NewPending, Pending};
 use crate::github::{self, Change, FileChange};
 use crate::page;
-use crate::telegram::{tg_id, App, Tg, ACCESS_DENIED};
+use crate::telegram::{tg_id, App, Tg};
+use crate::texts;
 
 // Callback data: prefix + draft id. Every handler re-reads the draft and the
 // sender's membership, so a stale or forwarded button cannot do harm.
@@ -28,10 +28,6 @@ const CB_CANCEL: &str = "cnl:";
 const DEPLOY_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const DEPLOY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-const STALE_DRAFT: &str = "Черновик устарел или уже опубликован. Пришлите файл заново.";
-const PUBLISH_FAILED: &str =
-    "❌ Не удалось опубликовать: GitHub ответил ошибкой. Попробуйте ещё раз чуть позже.";
-
 pub fn is_upload_callback(data: &str) -> bool {
     [CB_PUBLISH, CB_SLUG, CB_VISIBILITY, CB_CANCEL]
         .iter()
@@ -40,7 +36,7 @@ pub fn is_upload_callback(data: &str) -> bool {
 
 /// What publishing the draft at its current path would do.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Target {
+pub enum Target {
     New,
     /// The sender's own page is already there.
     Update,
@@ -77,17 +73,16 @@ pub async fn on_document(
     let file_name = doc.file_name.as_deref();
     let mime = doc.mime_type.as_ref().map(|m| m.essence_str());
     if !page::is_html_file(file_name, mime) {
-        bot.send_message(
-            msg.chat.id,
-            "Я публикую только HTML-файлы (.html или .htm). Пришлите страницу документом.",
-        )
-        .await?;
+        bot.send_message(msg.chat.id, texts::NOT_HTML_FILE).await?;
         return Ok(());
     }
     let max = app.cfg.max_html_bytes;
     if doc.file.size as usize > max {
-        bot.send_message(msg.chat.id, page::too_large_message(max))
-            .await?;
+        bot.send_message(
+            msg.chat.id,
+            texts::file_problem(&page::FileProblem::TooLarge { max_bytes: max }),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -98,14 +93,17 @@ pub async fn on_document(
         .context("downloading file from Telegram")?;
     let html = match page::validate(bytes, max) {
         Ok(html) => html,
-        Err(reason) => {
-            bot.send_message(msg.chat.id, escape_html(&reason)).await?;
+        Err(problem) => {
+            bot.send_message(msg.chat.id, texts::file_problem(&problem))
+                .await?;
             return Ok(());
         }
     };
 
     let file_name = file_name.unwrap_or("page.html");
-    let title = page::extract_title(&html).unwrap_or_else(|| page::file_stem(file_name));
+    let title = page::extract_title(&html)
+        .or_else(|| page::file_stem(file_name))
+        .unwrap_or_else(|| texts::UNTITLED.to_string());
     let description = page::extract_description(&html);
     let slug = page::suggest_slug(&title);
     let unlisted_id = page::random_id(page::UNLISTED_ID_LEN);
@@ -139,13 +137,14 @@ pub async fn on_text(bot: &Tg, msg: &Message, tg_id: i64, text: &str, app: &App)
     };
     let Some(space) = db::membership(&app.db, pending.space_id, tg_id).await? else {
         db::delete_pending(&app.db, pending.id).await?;
-        bot.send_message(msg.chat.id, ACCESS_DENIED).await?;
+        bot.send_message(msg.chat.id, texts::ACCESS_DENIED).await?;
         return Ok(true);
     };
     let slug = match page::normalize_manual_slug(text) {
         Ok(slug) => slug,
-        Err(reason) => {
-            bot.send_message(msg.chat.id, escape_html(&reason)).await?;
+        Err(problem) => {
+            bot.send_message(msg.chat.id, texts::slug_problem(&problem))
+                .await?;
             return Ok(true);
         }
     };
@@ -191,52 +190,21 @@ async fn preview(
     let url = site::public_url(&space.pages_base_url, &path)
         .with_context(|| format!("no public URL for {path}"))?;
     let target = target(app, p, space).await?;
-
-    let mut text = String::new();
-    if let Some(notice) = notice {
-        text.push_str(notice);
-        text.push_str("\n\n");
-    }
-    text.push_str(&format!("📄 <b>{}</b>\n", escape_html(&p.title)));
-    match &p.description {
-        Some(d) => text.push_str(&format!("{}\n", escape_html(d))),
-        None => text.push_str("<i>Без описания</i>\n"),
-    }
-    text.push_str(&format!(
-        "\nАдрес: {}\nВидимость: {}\nФайл: {}, {} КБ\n",
-        escape_html(&url),
-        if p.listed {
-            "в навигаторе"
-        } else {
-            "только по ссылке (в навигаторе не показывается)"
-        },
-        escape_html(&p.file_name),
-        p.html.len().div_ceil(1024)
-    ));
-    for w in page::warnings(&String::from_utf8_lossy(&p.html)) {
-        text.push_str(&format!("\n⚠️ {}", escape_html(w)));
-    }
-    match target {
-        Target::New => {}
-        Target::Update => {
-            text.push_str("\nℹ️ По этому адресу уже есть ваша страница — она будет обновлена.")
-        }
-        Target::Overwrite => text.push_str(
-            "\n⚠️ По этому адресу опубликована чужая страница. Как владелец пространства вы можете её перезаписать.",
-        ),
-        Target::Blocked => text.push_str(
-            "\n⛔ Этот адрес занят чужой страницей. Нажмите «Изменить slug» и выберите другой.",
-        ),
-    }
+    let text = texts::preview(&texts::Preview {
+        notice,
+        title: &p.title,
+        description: p.description.as_deref(),
+        url: &url,
+        listed: p.listed,
+        file_name: &p.file_name,
+        size_bytes: p.html.len(),
+        warnings: &page::warnings(&String::from_utf8_lossy(&p.html)),
+        target,
+    });
 
     let id = p.id;
     let mut rows = Vec::new();
-    let publish_label = match target {
-        Target::New => Some("Опубликовать"),
-        Target::Update => Some("Обновить существующую"),
-        Target::Overwrite => Some("Перезаписать"),
-        Target::Blocked => None,
-    };
+    let publish_label = texts::publish_button(target);
     if let Some(label) = publish_label {
         rows.push(vec![InlineKeyboardButton::callback(
             label,
@@ -246,21 +214,17 @@ async fn preview(
     let mut second = Vec::new();
     if p.listed {
         second.push(InlineKeyboardButton::callback(
-            "Изменить slug",
+            texts::CHANGE_SLUG_BUTTON,
             format!("{CB_SLUG}{id}"),
         ));
     }
     second.push(InlineKeyboardButton::callback(
-        if p.listed {
-            "Сделать unlisted"
-        } else {
-            "Сделать listed"
-        },
+        texts::visibility_button(p.listed),
         format!("{CB_VISIBILITY}{id}"),
     ));
     rows.push(second);
     rows.push(vec![InlineKeyboardButton::callback(
-        "Отмена",
+        texts::CANCEL_BUTTON,
         format!("{CB_CANCEL}{id}"),
     )]);
     Ok((text, InlineKeyboardMarkup::new(rows)))
@@ -278,7 +242,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
 
     let Some(pending) = db::pending(&app.db, id, tg_id).await? else {
         bot.answer_callback_query(q.id.clone())
-            .text(STALE_DRAFT)
+            .text(texts::STALE_DRAFT)
             .show_alert(true)
             .await?;
         bot.edit_message_reply_markup(chat_id, message_id)
@@ -288,7 +252,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     };
     let Some(space) = db::membership(&app.db, pending.space_id, tg_id).await? else {
         bot.answer_callback_query(q.id.clone())
-            .text(ACCESS_DENIED)
+            .text(texts::ACCESS_DENIED)
             .await?;
         return Ok(());
     };
@@ -300,7 +264,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             bot.edit_message_text(
                 chat_id,
                 message_id,
-                format!("Публикация «{}» отменена.", escape_html(&pending.title)),
+                texts::publish_cancelled(&pending.title),
             )
             .await?;
         }
@@ -318,16 +282,8 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         CB_SLUG => {
             db::set_awaiting_slug(&app.db, id, tg_id).await?;
             bot.answer_callback_query(q.id.clone()).await?;
-            bot.send_message(
-                chat_id,
-                format!(
-                    "Пришлите новый адрес страницы (slug): латиница, цифры и дефисы, до {} символов. \
-                     Русский текст я транслитерирую сам.\nСейчас: <code>{}</code>",
-                    page::SLUG_MAX_LEN,
-                    escape_html(&pending.slug)
-                ),
-            )
-            .await?;
+            bot.send_message(chat_id, texts::ask_slug(page::SLUG_MAX_LEN, &pending.slug))
+                .await?;
         }
         CB_PUBLISH => start_publish(bot, q, pending, space, chat_id, message_id, app).await?,
         _ => {
@@ -349,9 +305,7 @@ async fn start_publish(
     let limit = app.cfg.rate_limit_per_hour;
     if db::publications_last_hour(&app.db, pending.tg_id).await? >= i64::from(limit) {
         bot.answer_callback_query(q.id.clone())
-            .text(format!(
-                "Не больше {limit} публикаций в час. Попробуйте чуть позже."
-            ))
+            .text(texts::rate_limited(limit))
             .show_alert(true)
             .await?;
         return Ok(());
@@ -361,7 +315,7 @@ async fn start_publish(
     let target = target(app, &pending, &space).await?;
     if target == Target::Blocked {
         bot.answer_callback_query(q.id.clone())
-            .text("Этот адрес занят чужой страницей. Смените slug.")
+            .text(texts::SLUG_TAKEN)
             .show_alert(true)
             .await?;
         let (text, keyboard) = preview(&pending, &space, app, None).await?;
@@ -373,18 +327,14 @@ async fn start_publish(
     }
     if !db::claim_pending(&app.db, pending.id, pending.tg_id).await? {
         bot.answer_callback_query(q.id.clone())
-            .text("Уже публикую.")
+            .text(texts::ALREADY_PUBLISHING)
             .await?;
         return Ok(());
     }
     bot.answer_callback_query(q.id.clone()).await?;
     // Editing without reply_markup also removes the buttons.
-    bot.edit_message_text(
-        chat_id,
-        message_id,
-        format!("⏳ Публикую «{}»…", escape_html(&pending.title)),
-    )
-    .await?;
+    bot.edit_message_text(chat_id, message_id, texts::publishing(&pending.title))
+        .await?;
 
     // GitHub calls and deploy polling take minutes: never block the update handler.
     let (bot, app) = (bot.clone(), app.clone());
@@ -419,7 +369,7 @@ async fn run_publish(
                 tracing::error!(error = ?e, "failed to release draft");
             }
             // Give the buttons back so the user can retry.
-            let edited = match preview(&pending, &space, app, Some(PUBLISH_FAILED)).await {
+            let edited = match preview(&pending, &space, app, Some(texts::PUBLISH_FAILED)).await {
                 Ok((text, keyboard)) => bot
                     .edit_message_text(chat_id, message_id, text)
                     .reply_markup(keyboard)
@@ -427,7 +377,7 @@ async fn run_publish(
                     .map(drop),
                 Err(e) => {
                     tracing::error!(error = ?e, "failed to render preview after error");
-                    bot.edit_message_text(chat_id, message_id, PUBLISH_FAILED)
+                    bot.edit_message_text(chat_id, message_id, texts::PUBLISH_FAILED)
                         .await
                         .map(drop)
                 }
@@ -439,13 +389,11 @@ async fn run_publish(
         }
     };
 
-    let title = escape_html(&pending.title);
-    let url = escape_html(&published.url);
     edit_text(
         bot,
         chat_id,
         message_id,
-        format!("✅ «{title}» опубликована, жду деплой GitHub Pages…\n{url}"),
+        texts::waiting_for_deploy(&pending.title, &published.url),
     )
     .await;
 
@@ -463,23 +411,18 @@ async fn run_publish(
     tracing::info!(publication = %published.publication_id, status, "deploy finished");
 
     let text = if deployed {
-        let navigator = if pending.listed {
-            format!(
-                "Навигатор: {}/",
-                escape_html(space.pages_base_url.trim_end_matches('/'))
-            )
-        } else {
-            "Страница не показывается в навигаторе: она доступна только по ссылке.".to_string()
-        };
-        format!("🎉 Готово: <a href=\"{url}\">{title}</a>\n{url}\n\n{navigator}")
-    } else {
-        format!(
-            "⚠️ PR #{} смержен, но деплой не подтвердился за 10 минут. \
-             Проверьте вкладку Actions: https://github.com/{}/{}/actions\n\nАдрес страницы: {url}",
-            published.pr_number,
-            escape_html(&space.github_owner),
-            escape_html(&space.github_repo),
+        let navigator = format!("{}/", space.pages_base_url.trim_end_matches('/'));
+        texts::deployed(
+            &pending.title,
+            &published.url,
+            pending.listed.then_some(navigator.as_str()),
         )
+    } else {
+        let actions = format!(
+            "https://github.com/{}/{}/actions",
+            space.github_owner, space.github_repo
+        );
+        texts::deploy_timeout(published.pr_number, &actions, &published.url)
     };
     edit_text(bot, chat_id, message_id, text).await;
 }
