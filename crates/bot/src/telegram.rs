@@ -364,29 +364,35 @@ mod tests {
 
     #[test]
     fn parses_plain_command() {
-        assert_eq!(parse_command("/help", "pagebot"), cmd("help", ""));
+        assert_eq!(parse_command("/help", "htmldrop_bot"), cmd("help", ""));
     }
 
     #[test]
     fn parses_argument_and_trims() {
-        assert_eq!(parse_command("/invite   5 ", "pagebot"), cmd("invite", "5"));
         assert_eq!(
-            parse_command("/start inv_AbC123", "pagebot"),
+            parse_command("/invite   5 ", "htmldrop_bot"),
+            cmd("invite", "5")
+        );
+        assert_eq!(
+            parse_command("/start inv_AbC123", "htmldrop_bot"),
             cmd("start", "inv_AbC123")
         );
     }
 
     #[test]
     fn handles_bot_mention() {
-        assert_eq!(parse_command("/Help@PageBot", "pagebot"), cmd("help", ""));
-        assert_eq!(parse_command("/help@otherbot", "pagebot"), None);
+        assert_eq!(
+            parse_command("/Help@HtmlDrop_Bot", "htmldrop_bot"),
+            cmd("help", "")
+        );
+        assert_eq!(parse_command("/help@otherbot", "htmldrop_bot"), None);
     }
 
     #[test]
     fn ignores_non_commands() {
-        assert_eq!(parse_command("hello", "pagebot"), None);
-        assert_eq!(parse_command("/", "pagebot"), None);
-        assert_eq!(parse_command("", "pagebot"), None);
+        assert_eq!(parse_command("hello", "htmldrop_bot"), None);
+        assert_eq!(parse_command("/", "htmldrop_bot"), None);
+        assert_eq!(parse_command("", "htmldrop_bot"), None);
     }
 
     #[test]

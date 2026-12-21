@@ -1,4 +1,4 @@
-# pagebot — ТЗ
+# htmldrop — ТЗ
 
 ## 1. Что строим
 
@@ -148,7 +148,7 @@ Cargo workspace из двух крейтов. Разделение нужно, �
 9. Перед коммитом: если в `<head>` нет `<meta name="robots"`, вставить `<meta name="robots" content="noindex, nofollow">` сразу после открывающего `<head>` (если `<head>` нет — после `<html…>`; если нет и его — в начало). Больше HTML не трогаем никак. Зачем: `robots.txt` у project pages (`user.github.io/repo/`) не работает, поисковик ищет его только в корне домена, так что запрет индексации возможен только через meta в каждой странице.
 10. Git (один атомарный коммит через Git Data API):
     - взять sha `main` → создать blobs (`index.html`, `meta.json`) → tree с `base_tree` → commit → ref `refs/heads/publish/<slug>-<6 random>`;
-    - открыть PR «Publish: <title>» (для обновления — «Update: <title>»), в теле — «Published via pagebot» и path;
+    - открыть PR «Publish: <title>» (для обновления — «Update: <title>»), в теле — «Published via htmldrop» и path;
     - сразу смержить (squash), удалить ветку;
     - записать `publications` (pr_number, merge_sha, status) и upsert в `pages`.
 11. Ответить «Опубликовано, жду деплой…», затем в фоне поллить URL страницы (GET с cache-busting query `?v=<merge_sha>`, каждые 10 с, таймаут 10 мин), пока не придёт 200 и SHA-256 тела не совпадёт с SHA-256 того, что мы закоммитили (Pages отдаёт файл как есть). Тогда отредактировать сообщение: ссылка на страницу + ссылка на навигатор. Таймаут — сообщение «PR смержен, но деплой не подтвердился за 10 минут» + ссылка на Actions репо.

@@ -1,4 +1,4 @@
-//! Shared types of a pagebot space and the navigator generator.
+//! Shared types of a htmldrop space and the navigator generator.
 //!
 //! Used by the bot (writing `meta.json`, building URLs, escaping) and by the
 //! `build-index` CLI that runs in the space repository's Pages workflow.
