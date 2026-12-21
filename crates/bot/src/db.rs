@@ -474,7 +474,8 @@ pub async fn page(pool: &PgPool, space_id: Uuid, path: &str) -> Result<Option<Pa
     Ok(row)
 }
 
-/// Records a published page. The last publisher becomes its author.
+/// Records a published page. `author_tg_id` only applies to a new page: the
+/// author never changes, so an owner's overwrite keeps the author's access.
 pub async fn upsert_page(
     pool: &PgPool,
     space_id: Uuid,
@@ -488,8 +489,7 @@ pub async fn upsert_page(
         r#"INSERT INTO pages (space_id, path, listed, title, author_tg_id, created_at, updated_at)
            VALUES ($1, $2, $3, $4, $5, $6, $6)
            ON CONFLICT (space_id, path) DO UPDATE
-           SET listed = EXCLUDED.listed, title = EXCLUDED.title,
-               author_tg_id = EXCLUDED.author_tg_id, updated_at = EXCLUDED.updated_at"#,
+           SET listed = EXCLUDED.listed, title = EXCLUDED.title, updated_at = EXCLUDED.updated_at"#,
         space_id,
         path,
         listed,
@@ -781,6 +781,21 @@ mod tests {
         upsert_page(&pool, space, "pages/first", true, "A", owner, t1)
             .await
             .unwrap();
+        // An overwrite by someone else (the owner) keeps the original author.
+        let author = unique_id();
+        sqlx::query!("INSERT INTO users (tg_id) VALUES ($1)", author)
+            .execute(&pool)
+            .await
+            .unwrap();
+        upsert_page(&pool, space, "pages/theirs", true, "A", author, t1)
+            .await
+            .unwrap();
+        upsert_page(&pool, space, "pages/theirs", true, "B", owner, Utc::now())
+            .await
+            .unwrap();
+        let theirs = page(&pool, space, "pages/theirs").await.unwrap().unwrap();
+        assert_eq!(theirs.author_tg_id, author, "overwrite keeps the author");
+
         upsert_page(&pool, space, "pages/first", true, "B", owner, Utc::now())
             .await
             .unwrap();
