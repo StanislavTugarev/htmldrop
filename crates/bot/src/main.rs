@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod deploy;
 mod github;
 mod manage;
 mod page;

@@ -106,6 +106,14 @@ impl Membership {
         self.role == "owner"
     }
 
+    /// Where to look when a deploy does not finish.
+    pub fn actions_url(&self) -> String {
+        format!(
+            "https://github.com/{}/{}/actions",
+            self.github_owner, self.github_repo
+        )
+    }
+
     pub fn name(&self) -> String {
         format!("{}/{}", self.github_owner, self.github_repo)
     }

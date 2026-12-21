@@ -83,6 +83,7 @@ The "repo path → URL" mapping is implemented by **one function in the `site` c
 - Trigger: push to `main`, plus `workflow_dispatch`.
 - Deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages` (Pages source = "GitHub Actions").
 - `concurrency: { group: pages, cancel-in-progress: false }`.
+- A failed deploy step is repeated once after 10 seconds: GitHub sometimes does not see the artifact uploaded a moment earlier.
 - Steps: checkout → download `build-index` from the bot repo's release → verify SHA-256 → `./build-index --root . --out _site` → upload → deploy.
 - The binary's version and checksum are pinned in the workflow (`env: BUILD_INDEX_VERSION`, `BUILD_INDEX_SHA256`). Not `latest`: the binary runs in other people's repos with their `GITHUB_TOKEN`, so the version is pinned and verified. Upgrading is a deliberate two-line change.
 - A checksum that is not set or does not match fails the step with a clear message.
@@ -166,6 +167,7 @@ GitHub errors at any step: the user gets a clear message without technical detai
 
 - The same PR flow: a tree with `base_tree` in which the page's files are removed (`sha: null`), PR "Delete: <title>", merge, delete the row from `pages`, write `publications`.
 - The page's author or the space owner can delete it. The "Take down" button in the notification is for the owner only (check the role when handling the callback, not only when showing the button).
+- After the merge the bot polls the page address (same interval and timeout as for publishing) and says "deleted" only when it returns 404. On timeout it says that the site still shows the page and links to Actions.
 - Every deletion asks for confirmation. The bot says that the page stays in the repo's git history, in any repo.
 
 ### Commands
@@ -182,7 +184,7 @@ GitHub errors at any step: the user gets a clear message without technical detai
 - Messages use `ParseMode::Html`; all text from users and files is escaped.
 - `callback_data` ≤ 64 bytes: a short action prefix + a UUID (`pub:<uuid>`), not data.
 - Every callback re-checks permissions and freshness (the draft has not expired, the user is its author).
-- All user-facing bot texts are in English and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
+- All user-facing bot texts are in English for now (other languages are in the backlog) and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
 
 ## 7. Run modes and deployment
 
@@ -260,7 +262,7 @@ After each stage — stop and report.
 - **M1. Space template.** The `site` crate (types, rendering, `build-index`), `release.yml`, `ci.yml`, the whole `template/`: workflow, `site.json`, README. Verified by hand: tag `v0.1.0` → release with the binary → repo from the template with that release's version and SHA-256 → manual commit of a page → the navigator and the page open.
 - **M2. Publishing.** The full flow from section 6 with a PAT: receiving a file, validation, metadata, slug, preview with buttons, robots meta, commit through the Git Data API, PR, merge, deploy polling, updating an existing page, conflicts, rate limit.
 - **M3. Management.** `/list`, `/delete`, deletion through a PR, owner notifications with "Take down". Plus repo visibility: the bot asks the API whether the space's repo is private. If it is public, choosing unlisted warns that the page is visible in the repo's file list. On deletion (in any repo) it says that the page stays in the git history. The same goes into the template README.
-- **M4. Production.** Webhook mode, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Plus resuming deploy polling after a restart: the `chat_id`/`message_id` of the status message are stored in `publications`; at startup, unfinished records younger than 10 minutes are picked up and polling continues.
+- **M4. Production.** Webhook mode, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Plus resuming deploy polling after a restart: the `chat_id`/`message_id` of the status message are stored in `publications`; at startup, unfinished records younger than 10 minutes, publications and deletions alike, are picked up and polling continues.
 - **M5. Phase 2.** GitHub App, `/connect`, `/spaces`, multi-tenancy, a separate template repo.
 
 ## 11. Backlog (after M5, not now)

@@ -411,11 +411,29 @@ pub fn deleting(title: &str) -> String {
     format!("⏳ Deleting “{}”…", esc(title))
 }
 
+pub fn waiting_for_removal(title: &str, url: &str) -> String {
+    format!(
+        "⏳ “{}” is removed from the repository, waiting for it to disappear from the site…\n{}",
+        esc(title),
+        esc(url)
+    )
+}
+
 pub fn deleted(title: &str) -> String {
     format!(
-        "🗑 “{}” is deleted. It will disappear from the site after the next deploy, \
-         usually within a minute.\n\nThe page stays in the repository's git history.",
+        "🗑 “{}” is deleted and no longer opens on the site.\n\n\
+         The page stays in the repository's git history.",
         esc(title)
+    )
+}
+
+pub fn removal_timeout(title: &str, actions_url: &str, url: &str) -> String {
+    format!(
+        "⚠️ “{}” is removed from the repository, but after 10 minutes the site still shows it: {}\n\n\
+         The deploy has probably failed. Open the Actions tab and re-run the last “Deploy Pages” run: {}",
+        esc(title),
+        esc(url),
+        esc(actions_url)
     )
 }
 
@@ -452,6 +470,8 @@ mod tests {
             delete_cancelled(evil),
             deleting(evil),
             deleted(evil),
+            waiting_for_removal(evil, evil),
+            removal_timeout(evil, evil, evil),
             pages_line(1, evil, evil, true, None),
             member_published(evil, true, evil, evil, false),
             slug_problem(&SlugProblem::Reserved(evil.into())),

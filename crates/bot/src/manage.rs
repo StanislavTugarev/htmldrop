@@ -8,6 +8,7 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use uuid::Uuid;
 
 use crate::db::{self, Membership, Page};
+use crate::deploy;
 use crate::github::{self, Change, FileChange};
 use crate::page::random_id;
 use crate::telegram::{tg_id, App, Tg};
@@ -281,11 +282,9 @@ async fn run_delete(
         Err(e) => Err(e),
     };
     let reported = match result {
-        Ok(()) => bot
-            .edit_message_text(chat_id, message_id, texts::deleted(&page.title))
-            .await
-            .map(drop)
-            .map_err(Into::into),
+        Ok(publication_id) => {
+            report_deleted(bot, app, &page, &space, publication_id, chat_id, message_id).await
+        }
         Err(e) => {
             tracing::error!(error = ?e, page = %page.id, path = page.path, "deletion failed");
             if let Err(e) = db::release_page_deletion(&app.db, page.id).await {
@@ -301,15 +300,55 @@ async fn run_delete(
     }
 }
 
+/// Waits until the page is really gone from the site and reports the result. The
+/// files are already removed by now, but a failed deploy keeps the page online.
+async fn report_deleted(
+    bot: &Tg,
+    app: &App,
+    page: &Page,
+    space: &Membership,
+    publication_id: Uuid,
+    chat_id: ChatId,
+    message_id: MessageId,
+) -> Result<()> {
+    let url = page_url(page, space)?;
+    let waiting = texts::waiting_for_removal(&page.title, &url);
+    if let Err(e) = bot.edit_message_text(chat_id, message_id, waiting).await {
+        tracing::warn!(error = ?e, "failed to edit deletion status message");
+    }
+
+    let gone = deploy::wait(
+        &app.http,
+        &url,
+        &publication_id.to_string(),
+        &deploy::Expected::Gone,
+    )
+    .await;
+    let status = if gone { "deployed" } else { "deploy_timeout" };
+    tracing::info!(%publication_id, status, "deletion deploy finished");
+    if let Err(e) = db::update_publication(&app.db, publication_id, status, None, None, None).await
+    {
+        tracing::error!(error = ?e, "failed to record deploy status");
+    }
+    let text = if gone {
+        texts::deleted(&page.title)
+    } else {
+        texts::removal_timeout(&page.title, &space.actions_url(), &url)
+    };
+    bot.edit_message_text(chat_id, message_id, text).await?;
+    Ok(())
+}
+
 /// Removes the page's files through a merged PR, then its database row. Files
 /// already gone from the repository (removed by hand) are not an error.
+/// Returns the publication id.
 async fn delete_page(
     app: &App,
     gh: &Octocrab,
     page: &Page,
     space: &Membership,
     tg_id: i64,
-) -> Result<()> {
+) -> Result<Uuid> {
     let publication_id =
         db::insert_publication(&app.db, page.space_id, &page.path, tg_id, "delete").await?;
     let result = async {
@@ -357,8 +396,8 @@ async fn delete_page(
     )
     .await?;
     db::delete_page(&app.db, page.id).await?;
-    tracing::info!(%publication_id, path = page.path, ?pr_number, "page deleted");
-    Ok(())
+    tracing::info!(%publication_id, path = page.path, ?pr_number, "page removed from the repository");
+    Ok(publication_id)
 }
 
 /// Tells the space owner that a member published or updated a page.

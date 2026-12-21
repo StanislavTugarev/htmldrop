@@ -1,18 +1,16 @@
 //! Publishing flow: receive an HTML file, show a preview with buttons, commit it
 //! through a pull request and wait until GitHub Pages serves it.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
-use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::db::{self, Membership, NewPending, Pending};
+use crate::deploy;
 use crate::github::{self, Change, FileChange, RepoVisibility};
 use crate::manage;
 use crate::page;
@@ -25,9 +23,6 @@ const CB_PUBLISH: &str = "pub:";
 const CB_SLUG: &str = "slg:";
 const CB_VISIBILITY: &str = "vis:";
 const CB_CANCEL: &str = "cnl:";
-
-const DEPLOY_POLL_INTERVAL: Duration = Duration::from_secs(10);
-const DEPLOY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub fn is_upload_callback(data: &str) -> bool {
     [CB_PUBLISH, CB_SLUG, CB_VISIBILITY, CB_CANCEL]
@@ -412,7 +407,13 @@ async fn run_publish(
     )
     .await;
 
-    let deployed = wait_for_deploy(app, &published).await;
+    let deployed = deploy::wait(
+        &app.http,
+        &published.url,
+        &published.merge_sha,
+        &deploy::Expected::Content(published.sha256),
+    )
+    .await;
     let status = if deployed {
         "deployed"
     } else {
@@ -433,11 +434,7 @@ async fn run_publish(
             pending.listed.then_some(navigator.as_str()),
         )
     } else {
-        let actions = format!(
-            "https://github.com/{}/{}/actions",
-            space.github_owner, space.github_repo
-        );
-        texts::deploy_timeout(published.pr_number, &actions, &published.url)
+        texts::deploy_timeout(published.pr_number, &space.actions_url(), &published.url)
     };
     edit_text(bot, chat_id, message_id, text).await;
 
@@ -548,26 +545,6 @@ async fn publish(app: &App, p: &Pending, space: &Membership, target: Target) -> 
         merge_sha: merged.merge_sha,
         sha256,
     })
-}
-
-/// Polls the page until Pages serves exactly the committed bytes. The query
-/// string bypasses the Pages CDN cache.
-async fn wait_for_deploy(app: &App, p: &Published) -> bool {
-    let url = format!("{}?v={}", p.url, p.merge_sha);
-    let deadline = Instant::now() + DEPLOY_TIMEOUT;
-    while Instant::now() < deadline {
-        tokio::time::sleep(DEPLOY_POLL_INTERVAL).await;
-        match app.http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => match r.bytes().await {
-                Ok(body) if Sha256::digest(&body).as_slice() == p.sha256.as_slice() => return true,
-                Ok(_) => tracing::debug!(url, "page served but content is not new yet"),
-                Err(e) => tracing::debug!(error = ?e, "failed to read page body"),
-            },
-            Ok(r) => tracing::debug!(url, status = %r.status(), "page not deployed yet"),
-            Err(e) => tracing::debug!(error = ?e, "deploy poll request failed"),
-        }
-    }
-    false
 }
 
 #[cfg(test)]
