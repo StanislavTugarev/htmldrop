@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM pending_uploads WHERE created_at <= now() - $1::text::interval",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a87b3387dc2c2617a20d0910cc9302102744f202119208c852bfe864b9294c0b"
+}

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO publications (id, space_id, path, tg_id, action, status)\n           VALUES ($1, $2, $3, $4, $5, 'started')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ae36b3e17571d81da1be42c8488ba2150a411976789c41d65346592b7e1b5f67"
+}

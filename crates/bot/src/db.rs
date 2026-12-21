@@ -97,6 +97,7 @@ pub struct Membership {
     pub owner_tg_id: i64,
     pub github_owner: String,
     pub github_repo: String,
+    pub auth_kind: String,
     pub pages_base_url: String,
 }
 
@@ -113,7 +114,7 @@ impl Membership {
 pub async fn memberships(pool: &PgPool, tg_id: i64) -> Result<Vec<Membership>> {
     let rows = sqlx::query_as!(
         Membership,
-        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.pages_base_url
+        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.auth_kind, s.pages_base_url
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.tg_id = $1
            ORDER BY m.created_at"#,
@@ -127,7 +128,7 @@ pub async fn memberships(pool: &PgPool, tg_id: i64) -> Result<Vec<Membership>> {
 pub async fn membership(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Option<Membership>> {
     let row = sqlx::query_as!(
         Membership,
-        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.pages_base_url
+        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.auth_kind, s.pages_base_url
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.space_id = $1 AND m.tg_id = $2"#,
         space_id,
@@ -263,6 +264,304 @@ pub async fn remove_member(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<
     Ok(res.rows_affected() == 1)
 }
 
+/// Interval after which an upload draft is considered stale.
+const PENDING_TTL: &str = "1 hour";
+
+/// Upload draft: the dialog state between receiving a file and publishing it.
+pub struct Pending {
+    pub id: Uuid,
+    pub tg_id: i64,
+    pub space_id: Uuid,
+    pub html: Vec<u8>,
+    pub file_name: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub slug: String,
+    pub unlisted_id: String,
+    pub listed: bool,
+    pub chat_id: Option<i64>,
+    pub message_id: Option<i32>,
+}
+
+impl Pending {
+    /// Repository path the page would be published at.
+    pub fn repo_path(&self) -> String {
+        if self.listed {
+            format!("pages/{}", self.slug)
+        } else {
+            format!("p/{}", self.unlisted_id)
+        }
+    }
+}
+
+pub struct NewPending<'a> {
+    pub tg_id: i64,
+    pub space_id: Uuid,
+    pub html: &'a [u8],
+    pub file_name: &'a str,
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub slug: &'a str,
+    pub unlisted_id: &'a str,
+}
+
+pub async fn insert_pending(pool: &PgPool, p: &NewPending<'_>) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query!(
+        r#"INSERT INTO pending_uploads
+             (id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
+        id,
+        p.tg_id,
+        p.space_id,
+        p.html,
+        p.file_name,
+        p.title,
+        p.description,
+        p.slug,
+        p.unlisted_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+pub async fn set_pending_message(
+    pool: &PgPool,
+    id: Uuid,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE pending_uploads SET chat_id = $2, message_id = $3 WHERE id = $1",
+        id,
+        chat_id,
+        message_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A fresh draft owned by `tg_id`. Stale and foreign drafts are `None`.
+pub async fn pending(pool: &PgPool, id: Uuid, tg_id: i64) -> Result<Option<Pending>> {
+    let row = sqlx::query_as!(
+        Pending,
+        r#"SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,
+                  listed, chat_id, message_id
+           FROM pending_uploads
+           WHERE id = $1 AND tg_id = $2 AND created_at > now() - $3::text::interval"#,
+        id,
+        tg_id,
+        PENDING_TTL
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// The draft waiting for a typed slug, if any.
+pub async fn pending_awaiting_slug(pool: &PgPool, tg_id: i64) -> Result<Option<Pending>> {
+    let row = sqlx::query_as!(
+        Pending,
+        r#"SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,
+                  listed, chat_id, message_id
+           FROM pending_uploads
+           WHERE tg_id = $1 AND awaiting_slug AND NOT publishing
+             AND created_at > now() - $2::text::interval
+           ORDER BY created_at DESC
+           LIMIT 1"#,
+        tg_id,
+        PENDING_TTL
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Marks one draft as waiting for a slug; any other draft of the user stops waiting.
+pub async fn set_awaiting_slug(pool: &PgPool, id: Uuid, tg_id: i64) -> Result<()> {
+    sqlx::query!(
+        "UPDATE pending_uploads SET awaiting_slug = (id = $1) WHERE tg_id = $2",
+        id,
+        tg_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_pending_slug(pool: &PgPool, id: Uuid, slug: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE pending_uploads SET slug = $2, listed = true, awaiting_slug = false WHERE id = $1",
+        id,
+        slug
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_pending_listed(pool: &PgPool, id: Uuid, listed: bool) -> Result<()> {
+    sqlx::query!(
+        "UPDATE pending_uploads SET listed = $2, awaiting_slug = false WHERE id = $1",
+        id,
+        listed
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Takes the draft for publishing; false if it is already being published or gone.
+pub async fn claim_pending(pool: &PgPool, id: Uuid, tg_id: i64) -> Result<bool> {
+    let res = sqlx::query!(
+        r#"UPDATE pending_uploads SET publishing = true, awaiting_slug = false
+           WHERE id = $1 AND tg_id = $2 AND NOT publishing
+             AND created_at > now() - $3::text::interval"#,
+        id,
+        tg_id,
+        PENDING_TTL
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Returns a draft to the editable state after a failed publish.
+pub async fn release_pending(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query!(
+        "UPDATE pending_uploads SET publishing = false WHERE id = $1",
+        id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_pending(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query!("DELETE FROM pending_uploads WHERE id = $1", id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Deletes stale drafts; returns how many.
+pub async fn cleanup_pending(pool: &PgPool) -> Result<u64> {
+    let res = sqlx::query!(
+        "DELETE FROM pending_uploads WHERE created_at <= now() - $1::text::interval",
+        PENDING_TTL
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub struct Page {
+    pub author_tg_id: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+pub async fn page(pool: &PgPool, space_id: Uuid, path: &str) -> Result<Option<Page>> {
+    let row = sqlx::query_as!(
+        Page,
+        "SELECT author_tg_id, created_at FROM pages WHERE space_id = $1 AND path = $2",
+        space_id,
+        path
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Records a published page. The last publisher becomes its author.
+pub async fn upsert_page(
+    pool: &PgPool,
+    space_id: Uuid,
+    path: &str,
+    listed: bool,
+    title: &str,
+    author_tg_id: i64,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query!(
+        r#"INSERT INTO pages (space_id, path, listed, title, author_tg_id, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $6)
+           ON CONFLICT (space_id, path) DO UPDATE
+           SET listed = EXCLUDED.listed, title = EXCLUDED.title,
+               author_tg_id = EXCLUDED.author_tg_id, updated_at = EXCLUDED.updated_at"#,
+        space_id,
+        path,
+        listed,
+        title,
+        author_tg_id,
+        at
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn publications_last_hour(pool: &PgPool, tg_id: i64) -> Result<i64> {
+    let n = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM publications
+           WHERE tg_id = $1 AND created_at > now() - interval '1 hour'"#,
+        tg_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(n)
+}
+
+pub async fn insert_publication(
+    pool: &PgPool,
+    space_id: Uuid,
+    path: &str,
+    tg_id: i64,
+    action: &str,
+) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query!(
+        r#"INSERT INTO publications (id, space_id, path, tg_id, action, status)
+           VALUES ($1, $2, $3, $4, $5, 'started')"#,
+        id,
+        space_id,
+        path,
+        tg_id,
+        action
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Updates a publication's status; `None` fields keep their current value.
+pub async fn update_publication(
+    pool: &PgPool,
+    id: Uuid,
+    status: &str,
+    pr_number: Option<i32>,
+    merge_sha: Option<&str>,
+    error: Option<&str>,
+) -> Result<()> {
+    sqlx::query!(
+        r#"UPDATE publications
+           SET status = $2,
+               pr_number = COALESCE($3, pr_number),
+               merge_sha = COALESCE($4, merge_sha),
+               error = COALESCE($5, error)
+           WHERE id = $1"#,
+        id,
+        status,
+        pr_number,
+        merge_sha,
+        error
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Database tests. They run only when `TEST_DATABASE_URL` points at a disposable
 /// Postgres (migrations are applied); otherwise they pass without doing anything.
 #[cfg(test)]
@@ -388,5 +687,109 @@ mod tests {
                 .unwrap(),
             InviteOutcome::Invalid
         ));
+    }
+
+    #[tokio::test]
+    async fn draft_lifecycle_and_publication_records() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let owner = unique_id();
+        let space = bootstrap(&pool, &bootstrap_cfg(owner)).await.unwrap();
+        let new = |slug: &'static str| NewPending {
+            tg_id: owner,
+            space_id: space,
+            html: b"<!doctype html>",
+            file_name: "a.html",
+            title: "A",
+            description: None,
+            slug,
+            unlisted_id: "abcdefghij",
+        };
+        let id = insert_pending(&pool, &new("first")).await.unwrap();
+        let other = insert_pending(&pool, &new("second")).await.unwrap();
+        let p = pending(&pool, id, owner).await.unwrap().unwrap();
+        assert_eq!(p.repo_path(), "pages/first");
+        assert!(
+            pending(&pool, id, owner + 1).await.unwrap().is_none(),
+            "foreign draft"
+        );
+
+        // Only one draft at a time waits for a typed slug.
+        set_awaiting_slug(&pool, id, owner).await.unwrap();
+        set_awaiting_slug(&pool, other, owner).await.unwrap();
+        assert_eq!(
+            pending_awaiting_slug(&pool, owner)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            other
+        );
+        set_pending_slug(&pool, other, "renamed").await.unwrap();
+        assert!(pending_awaiting_slug(&pool, owner).await.unwrap().is_none());
+
+        set_pending_listed(&pool, id, false).await.unwrap();
+        let p = pending(&pool, id, owner).await.unwrap().unwrap();
+        assert_eq!(p.repo_path(), "p/abcdefghij");
+
+        // A draft can be claimed once until released.
+        assert!(claim_pending(&pool, id, owner).await.unwrap());
+        assert!(!claim_pending(&pool, id, owner).await.unwrap());
+        release_pending(&pool, id).await.unwrap();
+        assert!(claim_pending(&pool, id, owner).await.unwrap());
+
+        // Stale drafts are invisible and get cleaned up.
+        sqlx::query!(
+            "UPDATE pending_uploads SET created_at = now() - interval '2 hours' WHERE id = $1",
+            other
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(pending(&pool, other, owner).await.unwrap().is_none());
+        assert!(cleanup_pending(&pool).await.unwrap() >= 1);
+        delete_pending(&pool, id).await.unwrap();
+
+        let before = publications_last_hour(&pool, owner).await.unwrap();
+        let pub_id = insert_publication(&pool, space, "pages/first", owner, "publish")
+            .await
+            .unwrap();
+        update_publication(&pool, pub_id, "merged", Some(7), Some("abc"), None)
+            .await
+            .unwrap();
+        update_publication(&pool, pub_id, "deployed", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            publications_last_hour(&pool, owner).await.unwrap(),
+            before + 1
+        );
+        let row = sqlx::query!(
+            "SELECT status, pr_number, merge_sha FROM publications WHERE id = $1",
+            pub_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.pr_number, row.merge_sha.as_deref()),
+            ("deployed", Some(7), Some("abc"))
+        );
+
+        let t1 = Utc::now() - chrono::Duration::days(1);
+        upsert_page(&pool, space, "pages/first", true, "A", owner, t1)
+            .await
+            .unwrap();
+        upsert_page(&pool, space, "pages/first", true, "B", owner, Utc::now())
+            .await
+            .unwrap();
+        let page = page(&pool, space, "pages/first").await.unwrap().unwrap();
+        assert_eq!(page.author_tg_id, owner);
+        assert_eq!(
+            page.created_at.timestamp(),
+            t1.timestamp(),
+            "created_at survives updates"
+        );
     }
 }

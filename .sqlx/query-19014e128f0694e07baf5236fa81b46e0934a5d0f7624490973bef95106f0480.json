@@ -1,0 +1,161 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,\n                  listed, chat_id, message_id\n           FROM pending_uploads\n           WHERE tg_id = $1 AND awaiting_slug AND NOT publishing\n             AND created_at > now() - $2::text::interval\n           ORDER BY created_at DESC\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "tg_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "space_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "space_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "html",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "html"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "file_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "file_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "unlisted_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "unlisted_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "listed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "listed"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "chat_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "chat_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "message_id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "message_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "19014e128f0694e07baf5236fa81b46e0934a5d0f7624490973bef95106f0480"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.pages_base_url\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.space_id = $1 AND m.tg_id = $2",
+  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.auth_kind, s.pages_base_url\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.space_id = $1 AND m.tg_id = $2",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "auth_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "auth_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "pages_base_url",
         "type_info": "Text",
         "origin": {
@@ -82,8 +93,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "3a58ea591b3c953d5f83ca021c6f360fe6b1047027086ac89746780e816f9b9a"
+  "hash": "1f1139237fb1baaf610d55229b49dcec6d49e8e19d659afb15515abda88f0339"
 }

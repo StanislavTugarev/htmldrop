@@ -1,6 +1,12 @@
 mod config;
 mod db;
+mod github;
+mod page;
 mod telegram;
+mod upload;
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::{routing::get, Router};
@@ -52,7 +58,17 @@ async fn main() -> Result<()> {
         tracing::warn!(error = ?e, "failed to set bot command list");
     }
 
-    let app = App { db, bot_username };
+    tokio::spawn(cleanup_drafts(db.clone()));
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context("building HTTP client")?;
+    let app = App {
+        db,
+        bot_username,
+        cfg: Arc::new(cfg),
+        http,
+    };
     tokio::select! {
         res = axum::serve(listener, router) => res.context("http server failed")?,
         () = telegram::run(bot, app) => tracing::info!("dispatcher stopped"),
@@ -68,5 +84,18 @@ fn init_logging(mode: BotMode) {
     match mode {
         BotMode::Webhook => builder.json().init(),
         BotMode::Polling => builder.init(),
+    }
+}
+
+/// Deletes upload drafts older than an hour: at startup and every 10 minutes.
+async fn cleanup_drafts(db: sqlx::PgPool) {
+    let mut tick = tokio::time::interval(Duration::from_secs(10 * 60));
+    loop {
+        tick.tick().await;
+        match db::cleanup_pending(&db).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(n, "stale upload drafts deleted"),
+            Err(e) => tracing::warn!(error = ?e, "failed to delete stale drafts"),
+        }
     }
 }

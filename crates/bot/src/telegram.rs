@@ -1,5 +1,7 @@
 //! Telegram update handling.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use rand::distr::Alphanumeric;
@@ -11,7 +13,9 @@ use teloxide::prelude::*;
 use teloxide::types::{BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User};
 use uuid::Uuid;
 
+use crate::config::Config;
 use crate::db::{self, InviteOutcome, Membership};
+use crate::upload;
 
 pub type Tg = DefaultParseMode<Bot>;
 
@@ -19,9 +23,12 @@ pub type Tg = DefaultParseMode<Bot>;
 pub struct App {
     pub db: PgPool,
     pub bot_username: String,
+    pub cfg: Arc<Config>,
+    /// For polling published pages only.
+    pub http: reqwest::Client,
 }
 
-const ACCESS_DENIED: &str = "Доступ к боту — по приглашению.";
+pub const ACCESS_DENIED: &str = "Доступ к боту — по приглашению.";
 const OWNER_ONLY: &str = "Эта команда доступна только владельцу пространства.";
 const SOMETHING_WRONG: &str = "Что-то пошло не так. Попробуйте ещё раз чуть позже.";
 const INVITE_TTL_DAYS: i64 = 7;
@@ -77,7 +84,7 @@ async fn on_callback(bot: Tg, q: CallbackQuery, app: App) -> Result<()> {
     Ok(())
 }
 
-fn tg_id(user: &User) -> Result<i64> {
+pub fn tg_id(user: &User) -> Result<i64> {
     i64::try_from(user.id.0).context("Telegram user id does not fit into i64")
 }
 
@@ -131,6 +138,15 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     // Phase 1 has a single space; phase 2 will ask which one to use.
     let owned = memberships.iter().find(|m| m.is_owner());
 
+    if let Some(doc) = msg.document() {
+        return upload::on_document(bot, msg, doc, tg_id, current, app).await;
+    }
+    if let (None, Some(text)) = (&cmd, msg.text()) {
+        if upload::on_text(bot, msg, tg_id, text, app).await? {
+            return Ok(());
+        }
+    }
+
     let reply = match cmd.as_ref().map(|c| (c.name.as_str(), c.arg)) {
         Some(("start", _)) => format!(
             "Привет! Вы в пространстве <b>{}</b>.\nСайт: {}\n\n{}",
@@ -163,7 +179,8 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
 fn help_text(space: &Membership) -> String {
     let mut text = String::from(
         "Я публикую HTML-страницы на GitHub Pages.\n\n\
-         Публикация файлов появится в следующей версии.\n\n\
+         Пришлите .html-файл документом — я покажу превью, а после «Опубликовать» \
+         выложу страницу и пришлю ссылку, когда она откроется.\n\n\
          /help — эта справка",
     );
     if space.is_owner() {
@@ -310,6 +327,9 @@ fn parse_space_member(payload: &str) -> Result<(Uuid, i64)> {
 
 async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
     let data = q.data.as_deref().unwrap_or_default();
+    if upload::is_upload_callback(data) {
+        return upload::on_callback(bot, q, data, app).await;
+    }
     if let Some(payload) = data.strip_prefix(CB_MEMBERS) {
         return member_callback(bot, q, app, payload.parse()?, None, false).await;
     }

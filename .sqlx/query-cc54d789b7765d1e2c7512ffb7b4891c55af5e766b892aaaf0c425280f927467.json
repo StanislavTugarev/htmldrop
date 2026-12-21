@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE pending_uploads SET listed = $2, awaiting_slug = false WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc54d789b7765d1e2c7512ffb7b4891c55af5e766b892aaaf0c425280f927467"
+}

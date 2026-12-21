@@ -13,17 +13,15 @@ pub enum BotMode {
 pub struct Config {
     pub bot_mode: BotMode,
     pub telegram_bot_token: String,
-    // The fields below are read from M2 (publishing) and M4 (webhook) on;
-    // they are parsed now so that a bad env fails at startup.
+    // The two fields below are used from M4 (webhook) on; they are parsed now
+    // so that a bad env fails at startup.
     #[allow(dead_code)]
     pub telegram_webhook_secret: Option<String>,
     #[allow(dead_code)]
     pub public_base_url: Option<String>,
     pub database_url: String,
     pub port: u16,
-    #[allow(dead_code)]
     pub max_html_bytes: usize,
-    #[allow(dead_code)]
     pub rate_limit_per_hour: u32,
     pub bootstrap: Option<Bootstrap>,
 }
@@ -33,8 +31,7 @@ pub struct Bootstrap {
     pub owner_tg_id: i64,
     pub github_owner: String,
     pub github_repo: String,
-    /// Used for GitHub calls from M2 on. Never logged.
-    #[allow(dead_code)]
+    /// Never logged.
     pub github_token: String,
     pub pages_base_url: String,
 }
