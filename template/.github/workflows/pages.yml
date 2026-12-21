@@ -1,0 +1,54 @@
+name: Deploy Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; queued runs wait instead of cancelling a deploy.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  # build-index runs with this repository's token, so it is pinned by version
+  # and checksum. To upgrade, change both lines to the values from the release notes.
+  BUILD_INDEX_REPO: StanislavTugarev/pagebot
+  BUILD_INDEX_VERSION: v0.1.0
+  BUILD_INDEX_SHA256: 0000000000000000000000000000000000000000000000000000000000000000
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/configure-pages@v6
+
+      - name: Download build-index
+        run: |
+          bin="$RUNNER_TEMP/build-index"
+          curl -fsSL --retry 3 -o "$bin" \
+            "https://github.com/${BUILD_INDEX_REPO}/releases/download/${BUILD_INDEX_VERSION}/build-index-x86_64-unknown-linux-musl"
+          echo "${BUILD_INDEX_SHA256}  ${bin}" | sha256sum --check --strict
+          chmod +x "$bin"
+
+      - name: Build site
+        run: '"$RUNNER_TEMP/build-index" --root . --out _site'
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v5
