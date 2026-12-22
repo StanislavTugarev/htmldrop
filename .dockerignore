@@ -1,0 +1,6 @@
+# Only what the build needs; in particular, never .env.
+*
+!Cargo.toml
+!Cargo.lock
+!.sqlx
+!crates
