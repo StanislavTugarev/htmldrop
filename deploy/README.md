@@ -72,6 +72,32 @@ echo "GitHub PAT (Contents RW, Pull requests RW, the space repository only):"; r
 
 > **Write down when the PAT expires.** Fine-grained tokens usually have an expiry date, and from that day the bot can neither publish nor delete: every attempt ends with "GitHub returned an error". Put a reminder in your calendar a week earlier; [Updating](#updating) shows how to check the date and replace the token.
 
+### GitHub App (for `/connect`)
+
+Skip this part if the bot serves only your own repository with a PAT. Without the App `/connect` is switched off.
+
+1. Open [github.com/settings/apps/new](https://github.com/settings/apps/new) and fill in, with the address from [Settings](#4-settings) instead of `<PUBLIC_BASE_URL>`:
+   - **GitHub App name:** what people see when they give access, for example `htmldrop`. It has to be unique on GitHub and becomes the slug.
+   - **Homepage URL:** the address of this repository.
+   - **Callback URL:** `<PUBLIC_BASE_URL>/github/callback`
+   - **Request user authorization (OAuth) during installation:** off. With it GitHub does not allow a Setup URL.
+   - **Setup URL:** `<PUBLIC_BASE_URL>/github/setup`, and tick **Redirect on update**.
+   - **Webhook → Active:** off.
+   - **Repository permissions:** Contents — Read and write, Pull requests — Read and write, Pages — Read-only. Nothing else.
+   - **Where can this GitHub App be installed:** "Any account" if other people will connect their repositories.
+2. On the App's page note the **App ID**, the **Client ID** and the slug (the end of the public link `https://github.com/apps/<slug>`). They are not secret.
+3. Press **Generate a new client secret** and store it:
+
+   ```bash
+   echo "Client secret:"; read -rs V; printf %s "$V" | add_secret github-app-client-secret; unset V
+   ```
+
+4. Press **Generate a private key**. The browser downloads a `.pem` file. Store it, then delete the file: anyone who has it can act as the App in every connected repository.
+
+   ```bash
+   add_secret github-app-private-key < ~/Downloads/<file>.pem
+   ```
+
 ## 4. Settings
 
 The bot has to know its own address before the first deploy. Cloud Run makes it predictable: `https://<service>-<project number>.<region>.run.app`.
@@ -92,6 +118,19 @@ BOOTSTRAP_GITHUB_REPO: my-pages
 BOOTSTRAP_PAGES_BASE_URL: https://octocat.github.io/my-pages
 EOF
 ```
+
+If you have created the GitHub App, add it and choose who can use `/connect`:
+
+```bash
+cat >> ~/htmldrop-env.yaml <<EOF
+GITHUB_APP_ID: "123456"
+GITHUB_APP_SLUG: htmldrop
+GITHUB_APP_CLIENT_ID: Iv23...
+SPACE_CREATORS: "123456789"
+EOF
+```
+
+`SPACE_CREATORS` is a comma-separated list of Telegram ids, or `"*"` for everyone. **Empty or missing means nobody.** Start with your own id and open the bot when you have tried it.
 
 ## 5. Build
 
@@ -126,6 +165,8 @@ gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" \
   --set-secrets TELEGRAM_BOT_TOKEN=telegram-bot-token:latest,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:latest,DATABASE_URL=database-url:latest,BOOTSTRAP_GITHUB_TOKEN=github-token:latest
 ```
 
+With the GitHub App, add two more pairs to `--set-secrets`, after a comma: `GITHUB_APP_PRIVATE_KEY=github-app-private-key:latest,GITHUB_APP_CLIENT_SECRET=github-app-client-secret:latest`. The bot refuses to start with only a part of the `GITHUB_APP_*` settings.
+
 - `--no-cpu-throttling` is required. The bot answers Telegram at once and then commits the page and waits for the deploy in the background. By default Cloud Run takes the CPU away as soon as the response is sent, and that work would freeze.
 - `--min-instances 0` lets the bot sleep when nobody uses it. The next message wakes it up; the first answer takes a few seconds longer.
 - `--max-instances 1` is enough for the load and keeps the order of messages simple.
@@ -135,11 +176,15 @@ The webhook is registered by the bot itself at every start, there is no separate
 
 ## 7. Check
 
-The log should end with `webhook registered`:
+The log should contain `webhook registered`:
 
 ```bash
-gcloud run services logs read "$SERVICE" --region "$REGION" --limit 20
+gcloud logging read "resource.type=cloud_run_revision AND resource.labels.service_name=$SERVICE" \
+  --project "$PROJECT" --freshness 1h --limit 20 --order desc \
+  --format 'value(timestamp, jsonPayload.level, jsonPayload.fields.message, textPayload)'
 ```
+
+(`gcloud run services logs read` crashes on some of the bot's log entries in gcloud 548.)
 
 Then send `/start` to the bot and publish a page. The first request must answer `ok`; the second one has no webhook secret and must get `401`:
 
@@ -160,6 +205,24 @@ echo "Bot token:"; read -rs V; curl -s "https://api.telegram.org/bot$V/getWebhoo
 ## Updating
 
 Repeat step 5 and step 6. The new instance takes over deploys that the old one was still waiting for.
+
+### Rolling back
+
+Every deploy keeps the previous revision. This sends all traffic back to it:
+
+```bash
+gcloud run revisions list --service "$SERVICE" --region "$REGION"
+```
+
+```bash
+gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions <revision>=100
+```
+
+Then deploy again when the problem is fixed, and return to the newest revision with `--to-latest`.
+
+A rollback does not touch the database: migrations that have been applied stay. That is why they only add things, and why the bot starts on a schema newer than itself. **Versions before `7e9f23b` do not:** they stop with "migration 6 was previously applied but is missing". Before the first deploy of a version with migration 6, deploy `7e9f23b`, so that there is something to return to.
+
+### Secrets
 
 To change a secret, add a version and deploy again; running instances keep the old value:
 
