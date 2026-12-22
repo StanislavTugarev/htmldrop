@@ -19,11 +19,13 @@ env:
   # build-index runs with this repository's token, so it is pinned by version
   # and checksum. To upgrade, change both lines to the values from the release notes.
   BUILD_INDEX_REPO: StanislavTugarev/htmldrop
-  BUILD_INDEX_VERSION: v0.1.0
-  BUILD_INDEX_SHA256: 97d419e769986082407366d37df61f8a4951c0cb8f3fd8fe09993744d219d953
+  BUILD_INDEX_VERSION: v0.1.1
+  BUILD_INDEX_SHA256: 4e1d3d9e5662513e01284e95b2bab358265f24e0b688a750b94e92179b4059a8
 
 jobs:
   deploy:
+    # The template itself has no site; repositories made from it do.
+    if: ${{ !github.event.repository.is_template }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
