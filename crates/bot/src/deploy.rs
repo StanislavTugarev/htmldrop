@@ -22,6 +22,10 @@ const POLL_INTERVAL: Duration = if cfg!(test) {
 /// Counted from the start of the publication, so a restart does not extend it.
 const TIMEOUT: TimeDelta = TimeDelta::minutes(10);
 
+/// Older deploys that were never confirmed get a single check at startup: the bot
+/// may have been stopped while waiting and woken up much later.
+const LATE_CHECK_AGE: TimeDelta = TimeDelta::hours(24);
+
 const RESUME_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(200)
 } else {
@@ -35,16 +39,18 @@ const RESUME_SCANS: u32 = 15;
 /// still running at that moment and may merge something before it stops. So the
 /// scan repeats for the first minutes, then ends to let the database sleep.
 pub async fn resume(bot: Tg, app: App) {
+    let mut max_age = LATE_CHECK_AGE;
     for _ in 0..RESUME_SCANS {
-        if let Err(e) = resume_unfinished(&bot, &app).await {
-            tracing::warn!(error = ?e, "failed to look for unfinished deploys");
+        match resume_unfinished(&bot, &app, max_age).await {
+            Ok(()) => max_age = TIMEOUT,
+            Err(e) => tracing::warn!(error = ?e, "failed to look for unfinished deploys"),
         }
         tokio::time::sleep(RESUME_INTERVAL).await;
     }
 }
 
-async fn resume_unfinished(bot: &Tg, app: &App) -> Result<()> {
-    for deploy in db::unfinished_deploys(&app.db, Utc::now() - TIMEOUT).await? {
+async fn resume_unfinished(bot: &Tg, app: &App, max_age: TimeDelta) -> Result<()> {
+    for deploy in db::unfinished_deploys(&app.db, Utc::now() - max_age).await? {
         let space = db::space_of(&app.db, deploy.space_id, deploy.tg_id).await?;
         let (bot, app) = (bot.clone(), app.clone());
         tokio::spawn(async move { follow(&bot, &app, &space, &deploy).await });
@@ -84,10 +90,22 @@ async fn try_follow(bot: &Tg, app: &App, space: &Membership, d: &Deploy) -> Resu
 
     // Recording the result and showing it belong together.
     let _busy = app.busy.read().await;
-    if !db::finish_deploy(&app.db, d.id, done).await? {
+    let status = if done {
+        "deployed"
+    } else if db::is_superseded(&app.db, d).await? {
+        "superseded"
+    } else {
+        "deploy_timeout"
+    };
+    if !db::finish_deploy(&app.db, d.id, status).await? {
         return Ok(()); // another instance has reported it
     }
-    tracing::info!(publication = %d.id, action = d.action, done, "deploy finished");
+    tracing::info!(publication = %d.id, action = d.action, status, "deploy finished");
+    if status == "superseded" {
+        // Not a failure: the site shows, or will show, the newer change.
+        edit_status(bot, d, texts::superseded(&d.title)).await;
+        return Ok(());
+    }
 
     let listed = d.path.starts_with("pages/");
     let text = match (&expected, done) {

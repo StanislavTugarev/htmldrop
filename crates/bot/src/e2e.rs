@@ -377,6 +377,53 @@ fn database_url() -> String {
     std::env::var("TEST_DATABASE_URL").unwrap()
 }
 
+/// A database for one test. Resuming needs it: it picks up the unfinished deploys
+/// of every space, including those of other tests.
+struct OwnDb {
+    admin: PgPool,
+    name: String,
+    url: String,
+    pool: PgPool,
+}
+
+impl OwnDb {
+    async fn create() -> Option<OwnDb> {
+        let admin = test_pool().await?;
+        let name = format!("htmldrop_e2e_{}", uuid::Uuid::new_v4().simple());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let mut url: reqwest::Url = database_url().parse().unwrap();
+        url.set_path(&name);
+        let url = url.to_string();
+        let pool = db::connect(&url).await.unwrap();
+        Some(OwnDb {
+            admin,
+            name,
+            url,
+            pool,
+        })
+    }
+
+    async fn drop(self) {
+        self.pool.close().await;
+        let sql = format!("DROP DATABASE {} WITH (FORCE)", self.name);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&self.admin)
+            .await
+            .unwrap();
+    }
+}
+
+fn webhook_mode(mut cfg: Config) -> Arc<Config> {
+    cfg.bot_mode = BotMode::Webhook(Webhook {
+        url: "https://bot.example/telegram".parse().unwrap(),
+        secret: "s3cret".into(),
+    });
+    Arc::new(cfg)
+}
+
 /// Starts the fake services and creates a space owned by `owner`.
 async fn start_world(pool: &PgPool) -> (World, Person, Config) {
     let world = World(Arc::default());
@@ -451,7 +498,7 @@ impl Process {
         });
         let address = address.await.unwrap();
         // The port is open already, so this waits until requests are served.
-        let health = reqwest::get(format!("{address}/healthz")).await.unwrap();
+        let health = reqwest::get(format!("{address}/health")).await.unwrap();
         assert_eq!(health.text().await.unwrap(), "ok");
         Process {
             address,
@@ -621,27 +668,13 @@ async fn two_people_share_a_space() {
 /// what the previous one was waiting for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_bot_survives_restarts() {
-    // A database of its own: resuming picks up unfinished deploys of every space.
-    let Some(admin) = test_pool().await else {
+    let Some(db) = OwnDb::create().await else {
         return;
     };
-    let name = format!("htmldrop_e2e_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut url: reqwest::Url = database_url().parse().unwrap();
-    url.set_path(&name);
-    let pool = db::connect(url.as_str()).await.unwrap();
-
-    let (world, mut olga, mut cfg) = start_world(&pool).await;
+    let (world, mut olga, cfg) = start_world(&db.pool).await;
     let mut max = Person::new("Max", &world);
-    cfg.bot_mode = BotMode::Webhook(Webhook {
-        url: "https://bot.example/telegram".parse().unwrap(),
-        secret: "s3cret".into(),
-    });
-    let cfg = Arc::new(cfg);
-    let first = Process::start(url.as_str(), &cfg, true).await;
+    let cfg = webhook_mode(cfg);
+    let first = Process::start(&db.url, &cfg, true).await;
 
     // Only Telegram knows the secret.
     for secret in ["wrong", "s3cre"] {
@@ -680,8 +713,8 @@ async fn webhook_bot_survives_restarts() {
     assert_eq!(webhook, Some(expected));
 
     // Two instances take over at once, as in a rollout; only one reports.
-    let second = Process::start(url.as_str(), &cfg, true).await;
-    let third = Process::start(url.as_str(), &cfg, true).await;
+    let second = Process::start(&db.url, &cfg, true).await;
+    let third = Process::start(&db.url, &cfg, true).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(max.unread(), Vec::<String>::new(), "claimed too early");
     world.lock().fix_deploys();
@@ -701,7 +734,7 @@ async fn webhook_bot_survives_restarts() {
     third.deliver(&world).await;
     olga.expect("waiting for it to disappear").await;
     third.stop().await;
-    let fourth = Process::start(url.as_str(), &cfg, true).await;
+    let fourth = Process::start(&db.url, &cfg, true).await;
     world.lock().fix_deploys();
     olga.expect("no longer opens on the site").await;
 
@@ -710,7 +743,7 @@ async fn webhook_bot_survives_restarts() {
     olga.send_page("Rules", "by Olga");
     fourth.deliver(&world).await;
     olga.expect("/site/rules/").await;
-    let fifth = Process::start(url.as_str(), &cfg, true).await;
+    let fifth = Process::start(&db.url, &cfg, true).await;
     olga.press("Publish");
     fourth.deliver(&world).await;
     olga.expect("waiting for the GitHub Pages deploy").await;
@@ -719,11 +752,99 @@ async fn webhook_bot_survives_restarts() {
     olga.expect("Done").await;
     fifth.stop().await;
 
-    drop(pool);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE {name} WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap();
+    db.drop().await;
+}
+
+/// The bot was asleep for longer than it waits for a deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_deploys_are_settled_at_startup() {
+    let Some(db) = OwnDb::create().await else {
+        return;
+    };
+    let (world, mut olga, cfg) = start_world(&db.pool).await;
+    let cfg = webhook_mode(cfg);
+    let bot = Process::start(&db.url, &cfg, true).await;
+
+    // Nothing gets deployed, and nothing is reported before the bot stops.
+    world.lock().deploys_broken = true;
+    let pages = [
+        ("Online", "1", "Publish"),
+        ("Twice", "1", "Publish"),
+        ("Twice", "2", "Update existing"),
+        ("Removed", "1", "Publish"),
+        ("Forgotten", "1", "Publish"),
+        ("Stuck", "1", "Publish"),
+    ];
+    for (title, text, button) in pages {
+        olga.send_page(title, text);
+        bot.deliver(&world).await;
+        olga.expect("Address:").await;
+        olga.press(button);
+        bot.deliver(&world).await;
+        olga.expect("waiting for the GitHub Pages deploy").await;
+    }
+    olga.say("/delete removed");
+    bot.deliver(&world).await;
+    olga.expect("git history").await;
+    olga.press("Yes, delete");
+    bot.deliver(&world).await;
+    olga.expect("waiting for it to disappear").await;
+    bot.stop().await;
+
+    // Meanwhile everything is deployed except "Stuck".
+    {
+        let mut w = world.lock();
+        w.fix_deploys();
+        w.site.retain(|path, _| !path.contains("stuck"));
+    }
+    for (age, condition) in [
+        ("3 hours", "path <> 'pages/forgotten'"),
+        ("25 hours", "path = 'pages/forgotten'"),
+    ] {
+        let sql = format!(
+            "UPDATE publications SET created_at = created_at - interval '{age}' WHERE {condition}"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let bot = Process::start(&db.url, &cfg, true).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    bot.stop().await;
+
+    let mut texts = olga.unread();
+    texts.sort();
+    let expected = [
+        "☑️ “Removed”: this change was merged and then replaced",
+        "☑️ “Twice”: this change was merged and then replaced",
+        "⚠️ PR #6 is merged, but the deploy was not confirmed",
+        "🎉 Done: <a href=",
+        "🎉 Done: <a href=",
+        "🗑 “Removed” is deleted",
+    ];
+    assert_eq!(texts.len(), expected.len(), "{texts:#?}");
+    for (text, start) in texts.iter().zip(expected) {
+        assert!(text.starts_with(start), "{start:?} expected in {texts:#?}");
+    }
+    let statuses: Vec<(String, String)> =
+        sqlx::query_as("SELECT path, status FROM publications ORDER BY created_at, path")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let mut statuses: Vec<_> = statuses.iter().map(|(p, s)| format!("{p} {s}")).collect();
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [
+            "pages/forgotten merged",
+            "pages/online deployed",
+            "pages/removed deployed",
+            "pages/removed superseded",
+            "pages/stuck deploy_timeout",
+            "pages/twice deployed",
+            "pages/twice superseded",
+        ]
+    );
+    db.drop().await;
 }

@@ -109,7 +109,7 @@ where
 {
     let stop_updates = updates.stop_token();
     let (stop_http, http_stopped) = mk_stop_token();
-    let router = router.route("/healthz", get(|| async { "ok" }));
+    let router = router.route("/health", get(|| async { "ok" }));
     let http = async {
         axum::serve(tcp, router)
             .with_graceful_shutdown(http_stopped)

@@ -739,19 +739,33 @@ pub async fn unfinished_deploys(pool: &PgPool, since: DateTime<Utc>) -> Result<V
 
 /// Records how a deploy ended. Returns true to exactly one caller: during a
 /// rollout two processes may wait for the same deploy, and only one may report it.
-pub async fn finish_deploy(pool: &PgPool, id: Uuid, deployed: bool) -> Result<bool> {
+/// `status` is `deployed`, `deploy_timeout` or `superseded`.
+pub async fn finish_deploy(pool: &PgPool, id: Uuid, status: &str) -> Result<bool> {
     let res = sqlx::query!(
         "UPDATE publications SET status = $2 WHERE id = $1 AND status = 'merged'",
         id,
-        if deployed {
-            "deployed"
-        } else {
-            "deploy_timeout"
-        }
+        status
     )
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
+}
+
+/// Whether a later publication or deletion of the same page has been merged.
+pub async fn is_superseded(pool: &PgPool, d: &Deploy) -> Result<bool> {
+    let newer = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM publications
+             WHERE space_id = $1 AND path = $2 AND created_at > $3
+               AND status NOT IN ('started', 'failed')
+           ) AS "newer!""#,
+        d.space_id,
+        d.path,
+        d.created_at
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(newer)
 }
 
 /// Database tests. They run only when `TEST_DATABASE_URL` points at a disposable
@@ -978,9 +992,9 @@ pub mod tests {
         let later = d.created_at + chrono::Duration::seconds(1);
         assert!(unfinished(later).await.is_none(), "too old");
 
-        assert!(finish_deploy(&pool, id, true).await.unwrap());
+        assert!(finish_deploy(&pool, id, "deployed").await.unwrap());
         assert!(
-            !finish_deploy(&pool, id, false).await.unwrap(),
+            !finish_deploy(&pool, id, "deploy_timeout").await.unwrap(),
             "only one process reports the result"
         );
         assert!(unfinished(hour_ago).await.is_none());

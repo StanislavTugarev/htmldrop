@@ -339,6 +339,14 @@ pub const NEXT_BUTTON: &str = "Next →";
 pub const DELETE_CONFIRM_BUTTON: &str = "Yes, delete";
 pub const DELETE_USAGE: &str =
     "Usage: /delete slug, or the id of an unlisted page. See /list for your pages.";
+/// The deploy of this change was not confirmed, but a newer one has been merged.
+pub fn superseded(title: &str) -> String {
+    format!(
+        "☑️ “{}”: this change was merged and then replaced by a newer one.",
+        esc(title)
+    )
+}
+
 pub const DELETE_FAILED: &str =
     "❌ Could not delete: GitHub returned an error. Please try again a bit later.";
 pub const ALREADY_DELETING: &str = "This page is already being deleted.";
@@ -471,6 +479,7 @@ mod tests {
             delete_cancelled(evil),
             deleting(evil),
             deleted(evil),
+            superseded(evil),
             waiting_for_removal(evil, evil),
             removal_timeout(evil, evil, evil),
             pages_line(1, evil, evil, true, None),
