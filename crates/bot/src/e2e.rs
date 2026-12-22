@@ -848,3 +848,21 @@ async fn late_deploys_are_settled_at_startup() {
     );
     db.drop().await;
 }
+
+/// A rollback starts the previous version on a schema with migrations that it
+/// does not know.
+#[tokio::test]
+async fn starts_on_a_newer_schema() {
+    let Some(db) = OwnDb::create().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (9999, 'from the future', true, '', 0)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db::connect(&db.url).await.unwrap().close().await;
+    db.drop().await;
+}

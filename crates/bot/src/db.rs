@@ -18,10 +18,11 @@ pub async fn connect(database_url: &str) -> Result<PgPool> {
         .connect(database_url)
         .await
         .context("connecting to Postgres")?;
-    sqlx::migrate!()
-        .run(&pool)
-        .await
-        .context("running migrations")?;
+    let mut migrator = sqlx::migrate!();
+    // Migrations only add things, so this version also works on a newer schema.
+    // Without this it would refuse to start there, and a rollback would fail.
+    migrator.set_ignore_missing(true);
+    migrator.run(&pool).await.context("running migrations")?;
     Ok(pool)
 }
 
