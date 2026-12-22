@@ -15,7 +15,7 @@ Key properties:
 ## 2. Stack
 
 - Rust (stable, edition 2021), `tokio`
-- `teloxide` — Telegram (long polling for local development, webhook for production; the webhook goes through `teloxide::update_listeners::webhooks::axum_to_router` so that it can be merged with our routes)
+- `teloxide` — Telegram (long polling for local development, webhook for production; the webhook goes through `teloxide::update_listeners::webhooks::axum_no_setup` so that it can be merged with our routes, and the bot calls `setWebhook` itself. Not `axum_to_router`: it calls `deleteWebhook` on shutdown, and a bot scaled to zero would never wake up)
 - `axum` — HTTP: Telegram webhook, `/healthz`, the GitHub App callback in phase 2
 - `octocrab` — GitHub API (supports both PAT and GitHub App). For endpoints it lacks, use its generic `get`/`post`/`patch` methods, not a separate HTTP client
 - `reqwest` — only for polling the published page
@@ -42,6 +42,7 @@ A Cargo workspace with two crates. The split keeps tokio, sqlx and teloxide out 
   src/lib.rs
   src/bin/build-index.rs
 /Dockerfile         bot image
+/.dockerignore      keeps everything the build does not need, including .env, out of it
 /.env.example
 /.github/workflows/
   ci.yml            fmt + clippy + test on push/PR
@@ -118,7 +119,7 @@ A guideline; justified changes go in the report.
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
 - `pages(space_id, path TEXT, id UUID UNIQUE, listed BOOL, title TEXT, author_tg_id BIGINT, deleting_since NULL, created_at, updated_at, PK(space_id, path))`, where `path` is `pages/<slug>` or `p/<id>`. `id` is what buttons refer to: a path does not fit into `callback_data`
-- `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, created_at)` — audit log + basis for the rate limit
+- `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, title, content_sha256 NULL, chat_id, message_id, created_at)` — audit log + basis for the rate limit + everything needed to resume waiting for a deploy after a restart
 - `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
 
 Phase 1: at startup the bootstrap space from env (`BOOTSTRAP_*`) is upserted into `spaces`, its owner into `users`/`memberships`. The PAT is kept only in env, not in the database.
@@ -189,10 +190,12 @@ GitHub errors at any step: the user gets a clear message without technical detai
 ## 7. Run modes and deployment
 
 - `BOT_MODE=polling` — for local development, without incoming HTTP from Telegram (axum still serves `/healthz`).
-- `BOT_MODE=webhook` — production: at startup `setWebhook` to `${PUBLIC_BASE_URL}/telegram` with a `secret_token`; incoming requests without the correct `X-Telegram-Bot-Api-Secret-Token` header are rejected.
+- `BOT_MODE=webhook` — production: at startup `setWebhook` to `${PUBLIC_BASE_URL}/telegram` with a `secret_token`; incoming requests without the correct `X-Telegram-Bot-Api-Secret-Token` header are rejected. The webhook is not deleted on shutdown: it is what wakes up a bot scaled to zero.
 - Listen on `0.0.0.0:$PORT` (Cloud Run sets `PORT`).
 - The webhook handler answers quickly; long work (GitHub, deploy polling) goes into `tokio::spawn`. **Important for Cloud Run:** by default CPU is allocated only while a request is being handled, and background tasks freeze after the response. Deploy with `--no-cpu-throttling` (CPU always allocated). Explain this in `deploy/README.md`.
-- Graceful shutdown on SIGTERM.
+- `/healthz` is for probes and local use: from the outside Cloud Run reserves some paths ending in `z`.
+- Graceful shutdown on SIGTERM (Cloud Run allows 10 seconds): stop taking updates, finish the handlers and commits in progress. Waiting for a deploy is left to the next instance.
+- During a rollout two instances overlap. The new one keeps looking for unfinished deploys for its first 15 minutes, and the result of a deploy is recorded atomically, so that only one instance reports it.
 - `Dockerfile`: multi-stage, build `-p bot` in `rust:<version>-slim` (or with `cargo-chef` to cache dependencies), runtime — `gcr.io/distroless/cc-debian12` or `debian:bookworm-slim` + ca-certificates. sqlx in offline mode (`.sqlx/` in the repo, `SQLX_OFFLINE=true` during the build) so that the image builds without a database.
 - `deploy/README.md`: Artifact Registry, building (Cloud Build or local docker), secrets in Secret Manager → `--set-secrets`, `gcloud run deploy` with `--no-cpu-throttling --min-instances 0 --max-instances 1`, Neon setup (below), webhook registration.
 

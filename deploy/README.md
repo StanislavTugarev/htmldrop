@@ -1,0 +1,166 @@
+# Deploying the bot
+
+The bot runs on Google Cloud Run and keeps its data in Postgres on Neon. You need a Google Cloud project with billing enabled, the [gcloud CLI](https://cloud.google.com/sdk/docs/install), a [Neon](https://neon.com) account, a bot token from @BotFather, and a space repository set up as described in [`template/README.md`](../template/README.md).
+
+> **One token, one running bot.** Telegram delivers updates either to a webhook or to polling, never to both. Starting the bot locally in polling mode with the production token removes the production webhook, and the deployed bot goes silent until its next start. Create a second bot in @BotFather for local development.
+
+## 1. Database (Neon)
+
+1. Create a project in a region close to the Cloud Run region you are going to use.
+2. Copy the **direct** connection string: turn "Connection pooling" off, so that the host name does not contain `-pooler`. The pooler is PgBouncer in transaction mode, while sqlx keeps its own pool and relies on prepared statements.
+3. Make sure it ends with `?sslmode=require`. Neon may also add `&channel_binding=require`; remove it, sqlx does not know this parameter and logs a warning.
+
+The bot creates and migrates its tables when it starts.
+
+## 2. Google Cloud project
+
+Run all commands below in the same terminal, from the root of this repository.
+
+```bash
+export PROJECT=my-project REGION=europe-west1 SERVICE=htmldrop
+```
+
+```bash
+gcloud config set project "$PROJECT"
+gcloud services enable run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com
+gcloud artifacts repositories create bots --repository-format=docker --location="$REGION"
+gcloud iam service-accounts create "$SERVICE"
+```
+
+The new service account is what the bot runs as. It gets access to its four secrets and to nothing else.
+
+## 3. Secrets
+
+`read -rs` keeps the values off the screen and out of the shell history. The webhook secret is random; you never need to see it.
+
+```bash
+add_secret() {
+  gcloud secrets create "$1" --data-file=- \
+    && gcloud secrets add-iam-policy-binding "$1" --role=roles/secretmanager.secretAccessor \
+         --member="serviceAccount:$SERVICE@$PROJECT.iam.gserviceaccount.com" >/dev/null
+}
+```
+
+```bash
+openssl rand -hex 32 | add_secret telegram-webhook-secret
+```
+
+```bash
+echo "Bot token:"; read -rs V; printf %s "$V" | add_secret telegram-bot-token; unset V
+```
+
+```bash
+echo "Neon connection string:"; read -rs V; printf %s "$V" | add_secret database-url; unset V
+```
+
+```bash
+echo "GitHub PAT (Contents RW, Pull requests RW, the space repository only):"; read -rs V; printf %s "$V" | add_secret github-token; unset V
+```
+
+## 4. Settings
+
+The bot has to know its own address before the first deploy. Cloud Run makes it predictable: `https://<service>-<project number>.<region>.run.app`.
+
+```bash
+export PUBLIC_BASE_URL="https://$SERVICE-$(gcloud projects describe "$PROJECT" --format='value(projectNumber)').$REGION.run.app"
+```
+
+Fill in the space (these values are not secret) and save them outside the repository:
+
+```bash
+cat > ~/htmldrop-env.yaml <<EOF
+BOT_MODE: webhook
+PUBLIC_BASE_URL: "$PUBLIC_BASE_URL"
+BOOTSTRAP_OWNER_TG_ID: "123456789"
+BOOTSTRAP_GITHUB_OWNER: octocat
+BOOTSTRAP_GITHUB_REPO: my-pages
+BOOTSTRAP_PAGES_BASE_URL: https://octocat.github.io/my-pages
+EOF
+```
+
+## 5. Build
+
+```bash
+export IMAGE="$REGION-docker.pkg.dev/$PROJECT/bots/htmldrop:$(git rev-parse --short HEAD)"
+```
+
+With Cloud Build, nothing is needed locally. It uploads this directory without the files listed in `.gitignore`, so `.env` stays on your machine:
+
+```bash
+gcloud builds submit --tag "$IMAGE"
+```
+
+If it fails with a permission error, the project's build service account lacks a role: grant it `roles/cloudbuild.builds.builder`.
+
+Or with local Docker. On a Mac with Apple silicon this is slow, because Cloud Run needs an x86-64 image:
+
+```bash
+gcloud auth configure-docker "$REGION-docker.pkg.dev"
+docker build --platform linux/amd64 -t "$IMAGE" .
+docker push "$IMAGE"
+```
+
+## 6. Deploy
+
+```bash
+gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" \
+  --service-account "$SERVICE@$PROJECT.iam.gserviceaccount.com" \
+  --allow-unauthenticated \
+  --no-cpu-throttling --min-instances 0 --max-instances 1 \
+  --env-vars-file ~/htmldrop-env.yaml \
+  --set-secrets TELEGRAM_BOT_TOKEN=telegram-bot-token:latest,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:latest,DATABASE_URL=database-url:latest,BOOTSTRAP_GITHUB_TOKEN=github-token:latest
+```
+
+- `--no-cpu-throttling` is required. The bot answers Telegram at once and then commits the page and waits for the deploy in the background. By default Cloud Run takes the CPU away as soon as the response is sent, and that work would freeze.
+- `--min-instances 0` lets the bot sleep when nobody uses it. The next message wakes it up; the first answer takes a few seconds longer.
+- `--max-instances 1` is enough for the load and keeps the order of messages simple.
+- `--allow-unauthenticated` lets Telegram in. The bot rejects webhook requests without the secret header.
+
+The webhook is registered by the bot itself at every start, there is no separate step. It is deliberately not removed at shutdown: a sleeping bot is woken up by that very webhook.
+
+## 7. Check
+
+The log should end with `webhook registered`:
+
+```bash
+gcloud run services logs read "$SERVICE" --region "$REGION" --limit 20
+```
+
+Then send `/start` to the bot and publish a page. A request without the secret must get `401`:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$PUBLIC_BASE_URL/telegram"
+```
+
+`/healthz` does not work from the outside on Cloud Run: Google reserves some paths ending in `z`. It is meant for probes and local use.
+
+If the bot is silent, ask Telegram what it sees (`last_error_message`):
+
+```bash
+echo "Bot token:"; read -rs V; curl -s "https://api.telegram.org/bot$V/getWebhookInfo"; unset V
+```
+
+## Updating
+
+Repeat step 5 and step 6. The new instance takes over deploys that the old one was still waiting for.
+
+To change a secret, add a version and deploy again; running instances keep the old value:
+
+```bash
+echo "New GitHub PAT:"; read -rs V; printf %s "$V" | gcloud secrets versions add github-token --data-file=-; unset V
+```
+
+A fine-grained PAT expires. When it does, publishing fails with a GitHub error until the secret is replaced.
+
+## Costs and limits
+
+- Cloud Run bills an instance for as long as it exists, up to 15 minutes after the last message. The free tier is 240,000 vCPU-seconds a month, or about 65 hours. Check the [current prices](https://cloud.google.com/run/pricing).
+- Neon's free plan suspends the database after 5 idle minutes; the bot allows for the wake-up time.
+- After a restart the bot resumes waiting for deploys started less than 10 minutes ago. Cloud Run may stop an idle instance at any time; if the next message comes later than that, the status message keeps saying "waiting for the deploy", although the page is online.
+
+## Local development
+
+Set `BOT_MODE=polling`, use a separate bot token, and point `DATABASE_URL` in `.env` at one of:
+
+- a separate Neon branch of the same project: `neon branches create --name dev`, or the Neon console;
+- a local Postgres: `docker run -d --name htmldrop-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=htmldrop -p 5432:5432 postgres:17`, then `DATABASE_URL=postgres://postgres:dev@localhost:5432/htmldrop`.
