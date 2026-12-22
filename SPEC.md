@@ -8,7 +8,7 @@ Key properties:
 
 - **A space** is one GitHub repository with Pages. A space has an owner and members (a whitelist). Only members can publish.
 - Anyone with the link can view pages, no GitHub account needed. Publishing through the bot does not need a GitHub account either: the bot makes the commits.
-- **The bot and the content are separate.** The bot's code is this repository. The content lives in the space repository, created from a template (the `template/` folder of this repo will become a separate template repo).
+- **The bot and the content are separate.** The bot's code is this repository. The content lives in the space repository, created from a template (`template/` in this repo is the source, the public `htmldrop-template` repository is its copy).
 - **Phase 1:** one space, GitHub authorization with a fine-grained PAT from env.
 - **Phase 2:** a public multi-tenant bot: anyone creates a repo from the template, installs the GitHub App, and the bot works with their repo. Phase 1 code must survive the transition without a rewrite: only the token source and the choice of repo change.
 
@@ -18,7 +18,7 @@ Key properties:
 - `teloxide` — Telegram (long polling for local development, webhook for production; the webhook goes through `teloxide::update_listeners::webhooks::axum_no_setup` so that it can be merged with our routes, and the bot calls `setWebhook` itself. Not `axum_to_router`: it calls `deleteWebhook` on shutdown, and a bot scaled to zero would never wake up)
 - `axum` — HTTP: Telegram webhook, `/health`, the GitHub App callback in phase 2
 - `octocrab` — GitHub API (supports both PAT and GitHub App). For endpoints it lacks, use its generic `get`/`post`/`patch` methods, not a separate HTTP client
-- `reqwest` — only for polling the published page
+- `reqwest` — only for polling the published page. With `/connect` its address may be a custom domain of a stranger, so at most `MAX_HTML_BYTES` of the answer is read, and it is not kept in memory
 - `sqlx` (postgres, runtime tokio, rustls, migrate, uuid, chrono) — Postgres, migrations in `migrations/`, applied at startup with `sqlx::migrate!`
 - `serde`, `serde_json`, `anyhow`, `tracing`, `tracing-subscriber` (JSON logs in production), `uuid`, `chrono`, `sha2`, `rand`
 - `dotenvy` — loads an optional `.env` for local development
@@ -48,7 +48,7 @@ A Cargo workspace with two crates. The split keeps tokio, sqlx and teloxide out 
   ci.yml            fmt + clippy + test on push/PR
   release.yml       on tag v*: static build-index for x86_64-unknown-linux-musl → GitHub Release (+ .sha256)
 /deploy/README.md   how to deploy to Cloud Run
-/template/          contents of the future template repo for pages
+/template/          source of the public template repo (htmldrop-template is a copy)
   .github/workflows/pages.yml
   site.json
   pages/.gitkeep
@@ -115,12 +115,16 @@ Step by step: "Use this template" → Settings → Pages → Source: GitHub Acti
 A guideline; justified changes go in the report.
 
 - `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT, created_at)`
-- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, pages_base_url TEXT, created_at, UNIQUE(github_owner, github_repo))`
+- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, created_at, UNIQUE(github_owner, github_repo))`
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
 - `pages(space_id, path TEXT, id UUID UNIQUE, listed BOOL, title TEXT, author_tg_id BIGINT, deleting_since NULL, created_at, updated_at, PK(space_id, path))`, where `path` is `pages/<slug>` or `p/<id>`. `id` is what buttons refer to: a path does not fit into `callback_data`
 - `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, title, content_sha256 NULL, chat_id, message_id, created_at)` — audit log + basis for the rate limit + everything needed to resume waiting for a deploy after a restart
 - `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
+- `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id, username NULL, first_name, created_at)` — one `/connect` attempt, 15 minutes
+- `connect_options(id UUID PK, tg_id, installation_id, repo_id, github_owner, github_repo, created_at)` — repositories offered in Telegram, 15 minutes
+
+**Migrations only add things** (tables, nullable columns, wider checks). The previous version of the bot has to work on the new schema, otherwise a deploy cannot be rolled back. For the same reason the bot starts even if the database has migrations that it does not know.
 
 Phase 1: at startup the bootstrap space from env (`BOOTSTRAP_*`) is upserted into `spaces`, its owner into `users`/`memberships`. The PAT is kept only in env, not in the database.
 
@@ -128,13 +132,13 @@ Phase 1: at startup the bootstrap space from env (`BOOTSTRAP_*`) is upserted int
 
 ### Access
 
-- Any update from a user who is not in any space gets a short "by invitation only" reply and nothing else. GitHub is not contacted.
+- Any update from a user who is not in any space and may not connect repositories (section 8) gets a short "by invitation only" reply and nothing else. GitHub is not contacted.
 - `/start inv_<code>` — accept an invite: check the expiry and `uses < max_uses`, add to `memberships` as `member`, increment `uses`, say which space the user was added to. The owner is notified: "X joined".
 
 ### Publishing (main flow)
 
 1. The user sends a document. Accept `.html`/`.htm` or mime `text/html`. Politely refuse anything else.
-2. If the user is in several spaces — inline buttons to choose one (phase 1: a single space, the step is skipped).
+2. If the user is in several spaces — inline buttons to choose one (with a single space the step is skipped).
 3. Download the file (`getFile`) and validate it:
    - size ≤ `MAX_HTML_BYTES` (5 MB by default);
    - valid UTF-8;
@@ -178,7 +182,7 @@ GitHub errors at any step: the user gets a clear message without technical detai
 - `/delete <slug|id>` — delete (with confirmation)
 - `/invite` (owner) — create an invite: valid for 7 days, `max_uses` 1 by default, `/invite 5` — for 5 uses; the reply is a link `https://t.me/<bot_username>?start=inv_<code>`
 - `/members` (owner) — list of members with a "Remove from the space" button (with confirmation)
-- `/connect` and `/spaces` — phase 2
+- `/connect` — connect a repository, `/spaces` — my spaces (section 8)
 
 ### Telegram details
 
@@ -234,23 +238,33 @@ GITHUB_APP_SLUG=
 GITHUB_APP_PRIVATE_KEY=         # PEM
 GITHUB_APP_CLIENT_ID=
 GITHUB_APP_CLIENT_SECRET=
-SPACE_CREATORS=                 # empty = anyone can create spaces; otherwise a comma-separated list of tg_id
+SPACE_CREATORS=                 # who can use /connect: empty = nobody, * = anyone, or a comma-separated list of tg_id
 ```
 
 ## 8. Phase 2: GitHub App (multi-tenancy)
 
 - **App permissions:** Contents RW, Pull requests RW, Pages Read (to get `html_url` from `GET /repos/{o}/{r}/pages` and check that Pages is enabled). Nothing else. The App webhook is not required.
-- Enable "Request user authorization (OAuth) during installation". Setup URL: `${PUBLIC_BASE_URL}/github/setup`.
+- **App settings:** Callback URL `${PUBLIC_BASE_URL}/github/callback`, Setup URL `${PUBLIC_BASE_URL}/github/setup` with "Redirect on update". "Request user authorization (OAuth) during installation" is **off**: GitHub does not allow a Setup URL together with it, and somebody who already has the App would not get back to the bot.
+- **Who can connect** is set by `SPACE_CREATORS`: `*` — anyone, a list of ids — only they, **empty — nobody**. A forgotten variable must not open the bot. People who may connect get past "by invitation only" without being in a space.
 - **Connecting:**
-  1. `/connect` → the bot creates a one-time `state` (in the database, 15 min TTL, bound to the tg_id) and gives a link `https://github.com/apps/<slug>/installations/new?state=<state>`.
-  2. GitHub redirects to `/github/setup?installation_id=…&setup_action=…&code=…&state=…`.
-  3. The server: verify and consume `state`; exchange `code` for a user token; use `GET /user/installations` to make sure that `installation_id` really is accessible to this GitHub user (otherwise a forged `installation_id` would connect someone else's repo); get the installation's repositories.
-  4. One repo → check Pages, create a `space` (`auth_kind='app'`), the user is the owner. Several repos → the bot asks in Telegram which one to connect.
-  5. The browser gets a simple HTML page "Done, go back to Telegram".
-- **Tokens:** get the installation token through octocrab by `installation_id` for each operation (or cache it in memory until it expires). Do not store the user token after the check.
-- If GitHub answers 401/404 for an installation (the App was removed) — mark the space as disconnected and notify the owner.
-- `/spaces` — list of my spaces, role, "disconnect" buttons (owner).
-- The bootstrap space with a PAT keeps working as before.
+  1. `/connect` → a button with a one-time link `${PUBLIC_BASE_URL}/github/connect?t=<secret>`, 15 min TTL, bound to the tg_id.
+  2. The page says which Telegram account is being connected: `@username`, or the name and the Telegram ID if there is no username. Opening it changes nothing. Its button is a POST accepted only with our own `Origin`.
+  3. The button creates a `state` and sets a cookie (`__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`), and the browser goes to GitHub's sign-in. The attempt remembers both; the database stores only SHA-256 of the link, the cookie and the state.
+  4. `/github/callback`: the `state` works once, within the TTL, and only together with the cookie. **An answer without the cookie of the browser that pressed the button is rejected.** Otherwise an attacker could press it themselves, send the sign-in link to a victim, and get the victim's repository.
+  5. The server exchanges `code` for a user token and lists the user's installations and repositories. If the App is not installed, the browser goes to its installation page and comes back through `/github/setup`, which starts the sign-in again with a new `state`. `installation_id` from the URL is never used.
+  6. Only repositories where **the user is an administrator** on GitHub are offered; this comes from GitHub with the user's token. Archived ones are skipped. One repository → it is connected; several → the bot asks in Telegram, those with Pages first (the choice lives for 15 minutes).
+  7. Before connecting, the bot checks with the App's token that Pages deploys from GitHub Actions and that `.github/workflows/pages.yml` exists in `main`.
+- **A space is identified by GitHub's numeric repository id** (`spaces.repo_id`), never by the name: after a repository is deleted, anyone can take its name.
+  - The previous owner connects it again → pages, authors and members are back, under the new name if it was renamed.
+  - Another administrator connects a disconnected repository → an empty space without the old members and pages; the previous owner gets a message. The old rows stay in the database, unreachable.
+  - The space is in use by somebody else → refused. If the App was reinstalled since, the space no longer counts as in use: this is how a repository is taken back from someone who is not its administrator anymore. Their rights on GitHub are checked only when connecting.
+  - A different repository has taken the name → the old space is disconnected and keeps its id, so it can come back if the repository was only renamed.
+  - The bootstrap repository → refused while the PAT is configured. Without it the owner can move the space to the App; for this the bot stores its `repo_id` at startup.
+- **Tokens:** the installation token is requested through octocrab for each operation and is limited to the space's repository. The user token is not stored.
+- After a GitHub error the bot checks whether the App still sees the repository. If not (uninstalled, suspended, repository deleted) — the space is marked as disconnected and the owner is notified. If the repository was renamed — the new name is stored and the next attempt works.
+- `/spaces` — list of my spaces, role, "Disconnect" buttons (owner, with confirmation). Disconnecting stops all work with the repository and keeps pages and members.
+- With several spaces, `/list`, `/invite` and `/members` ask which one with buttons, `/delete` asks only if the page exists in several.
+- The bootstrap space with a PAT keeps working as before; it has no "Disconnect" button.
 - Choosing the client is a plain function "given a `space`, return a ready `Octocrab`", a `match` on `auth_kind`. No traits.
 
 ## 9. Tests

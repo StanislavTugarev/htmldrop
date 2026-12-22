@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spaces\n           SET github_repo = github_repo || '~' || left(id::text, 8),\n               disconnected_at = COALESCE(disconnected_at, now())\n           WHERE lower(github_owner) = lower($1) AND lower(github_repo) = lower($2) AND id <> $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "734e76e208b9a9f5d3116413ec6b52df85e5daafb282f01384b1aced3311b9da"
+}

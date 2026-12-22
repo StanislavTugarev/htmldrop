@@ -3,13 +3,15 @@
 //!
 //! Like the database tests, it runs only when `TEST_DATABASE_URL` is set.
 
+mod connect;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -47,10 +49,27 @@ struct Fake {
     commits: Vec<usize>,
     branches: HashMap<String, usize>,
     pulls: Vec<(String, String)>,
+    /// Repositories of the GitHub App tests, by id. They share the files above.
+    repos: BTreeMap<u64, FakeRepo>,
+    /// Where each pull request was opened: "owner/name".
+    pull_repos: Vec<String>,
+    /// Installations of the App: id → repositories.
+    installations: BTreeMap<u64, Vec<u64>>,
+    /// OAuth codes that were not used yet → GitHub user.
+    codes: HashMap<String, String>,
     // Pages
     site: Files,
     deploys_broken: bool,
     slow_merges: bool,
+}
+
+struct FakeRepo {
+    owner: String,
+    name: String,
+    admins: Vec<&'static str>,
+    /// `build_type` of Pages, if it is on.
+    pages: Option<&'static str>,
+    workflow: bool,
 }
 
 #[derive(Clone)]
@@ -62,14 +81,32 @@ impl World {
     }
 }
 
-async fn serve(State(w): State<World>, method: Method, uri: Uri, body: Bytes) -> Response {
+async fn serve(
+    State(w): State<World>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let path = uri.path().to_string();
     let json_body = serde_json::from_slice(&body)
         .unwrap_or_else(|_| multipart_fields(&String::from_utf8_lossy(&body)));
     if let Some(page) = path.strip_prefix("/site/") {
         return w.lock().serve_page(page.trim_end_matches('/'));
     }
+    let token = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let token = token.and_then(|v| v.split_once(' ')).map_or("", |(_, t)| t);
+    if ["/app/", "/installation/", "/user/", "/login/"]
+        .iter()
+        .any(|p| path.starts_with(p))
+    {
+        return w.lock().github_app(&path, token, &json_body);
+    }
     if let Some(route) = path.strip_prefix("/repos/") {
+        let host = headers.get("host").unwrap().to_str().unwrap();
+        if let Some(answer) = w.lock().app_repo(&method, route, token, host) {
+            return answer;
+        }
         // Skip owner and repository.
         let route = route.splitn(3, '/').nth(2).unwrap_or("");
         if route.ends_with("/merge") && w.lock().slow_merges {
@@ -158,6 +195,126 @@ impl Fake {
                 json!(true)
             }
             other => panic!("unexpected Telegram method {other}"),
+        }
+    }
+
+    /// Endpoints about the App itself, its installations and OAuth.
+    fn github_app(&mut self, path: &str, token: &str, body: &Value) -> Response {
+        let not_found = || github_error(StatusCode::NOT_FOUND, "Not Found");
+        let list = |w: &Fake, ids: &[u64], user: Option<&str>| {
+            let repos: Vec<_> = ids
+                .iter()
+                .map(|id| w.repos[id].describe(*id, user))
+                .collect();
+            Json(json!({ "total_count": repos.len(), "repositories": repos })).into_response()
+        };
+        let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+        match parts[..] {
+            ["login", "oauth", "access_token"] => {
+                assert_eq!(body["client_id"], "Iv1.test");
+                assert_eq!(body["client_secret"], "app-secret");
+                // A code works once, and errors come with status 200.
+                match self.codes.remove(body["code"].as_str().unwrap()) {
+                    Some(user) => Json(json!({ "access_token": format!("user-{user}") })),
+                    None => Json(json!({ "error": "bad_verification_code" })),
+                }
+                .into_response()
+            }
+            ["app", "installations", id, "access_tokens"] => {
+                assert_eq!(token.split('.').count(), 3, "a JWT is expected");
+                let Some(repos) = self.installations.get(&id.parse().unwrap()) else {
+                    return not_found();
+                };
+                let scope = match body["repository_ids"][0].as_u64() {
+                    Some(repo) if !repos.contains(&repo) => {
+                        return github_error(StatusCode::UNPROCESSABLE_ENTITY, "no such repository")
+                    }
+                    Some(repo) => repo.to_string(),
+                    None => "all".to_string(),
+                };
+                Json(json!({ "token": format!("inst-{id}-{scope}"), "permissions": {} }))
+                    .into_response()
+            }
+            ["installation", "repositories"] => {
+                let id = token.split('-').nth(1).unwrap().parse().unwrap();
+                list(self, &self.installations[&id], None)
+            }
+            ["user", "installations"] => {
+                let user = token.strip_prefix("user-").unwrap();
+                // GitHub shows installations with something the user can access.
+                let visible = self.installations.iter().filter(|(_, repos)| {
+                    let mut repos = repos.iter().map(|id| &self.repos[id]);
+                    repos.any(|r| r.admins.contains(&user) || r.name.contains("team"))
+                });
+                let visible: Vec<_> = visible
+                    .map(|(id, _)| json!({ "id": id, "app_id": 7, "suspended_at": null }))
+                    .collect();
+                Json(json!({ "installations": visible })).into_response()
+            }
+            ["user", "installations", id, "repositories"] => {
+                let user = token.strip_prefix("user-").unwrap();
+                let first = self.installations[&id.parse().unwrap()][0];
+                if self.repos[&first].owner == "sso" {
+                    return github_error(StatusCode::FORBIDDEN, "Resource protected by SSO");
+                }
+                list(self, &self.installations[&id.parse().unwrap()], Some(user))
+            }
+            _ => panic!("unexpected GitHub request {path}"),
+        }
+    }
+
+    /// Checks access to a repository of the App tests and answers what is different
+    /// for each of them. `None`: go on with the shared files.
+    fn app_repo(
+        &mut self,
+        method: &Method,
+        route: &str,
+        token: &str,
+        host: &str,
+    ) -> Option<Response> {
+        let mut parts = route.splitn(3, '/');
+        let (owner, name) = (parts.next().unwrap(), parts.next().unwrap());
+        let route = parts.next().unwrap_or("");
+        if owner == "test-owner" {
+            return None;
+        }
+        let repo = self
+            .repos
+            .iter()
+            .find(|(_, r)| r.owner == owner && r.name == name);
+        let Some((id, repo)) = repo else {
+            return Some(github_error(
+                StatusCode::MOVED_PERMANENTLY,
+                "Moved Permanently",
+            ));
+        };
+        let mut scope = token.strip_prefix("inst-").unwrap().split('-');
+        let installation = scope.next().unwrap().parse().unwrap();
+        assert_eq!(
+            scope.next().unwrap(),
+            id.to_string(),
+            "token of another repository"
+        );
+        let installed = self.installations.get(&installation);
+        assert!(installed.is_some_and(|repos| repos.contains(id)));
+        let missing = || Some(github_error(StatusCode::NOT_FOUND, "Not Found"));
+        match (method.as_str(), route) {
+            ("GET", "pages") => match repo.pages {
+                Some(kind) => {
+                    let url = format!("http://{host}/site/");
+                    Some(Json(json!({ "html_url": url, "build_type": kind })).into_response())
+                }
+                None => missing(),
+            },
+            ("GET", "contents/.github/workflows/pages.yml") => match repo.workflow {
+                true => Some(Json(json!({ "type": "file" })).into_response()),
+                false => missing(),
+            },
+            ("POST", "pulls") => {
+                self.pull_repos.push(format!("{owner}/{name}"));
+                None
+            }
+            _ => None,
         }
     }
 
@@ -260,6 +417,21 @@ impl Fake {
     }
 }
 
+impl FakeRepo {
+    fn describe(&self, id: u64, user: Option<&str>) -> Value {
+        json!({
+            "id": id, "name": self.name, "owner": { "login": self.owner },
+            "archived": false, "has_pages": self.pages.is_some(),
+            "permissions": { "admin": user.is_some_and(|u| self.admins.contains(&u)) },
+        })
+    }
+}
+
+fn github_error(status: StatusCode, message: &str) -> Response {
+    let body = json!({ "message": message, "documentation_url": "" });
+    (status, Json(body)).into_response()
+}
+
 fn message(chat: i64, id: i64) -> Value {
     json!({
         "message_id": id, "date": 0, "text": "x",
@@ -271,6 +443,7 @@ fn message(chat: i64, id: i64) -> Value {
 struct Person {
     id: i64,
     name: &'static str,
+    username: Option<&'static str>,
     world: World,
     /// How much of the chat log `expect` has already consumed.
     read: usize,
@@ -281,13 +454,16 @@ impl Person {
         Person {
             id: unique_id(),
             name,
+            username: None,
             world: world.clone(),
             read: 0,
         }
     }
 
     fn user(&self) -> Value {
-        json!({ "id": self.id, "is_bot": false, "first_name": self.name })
+        json!({
+            "id": self.id, "is_bot": false, "first_name": self.name, "username": self.username,
+        })
     }
 
     fn send(&self, extra: Value) {

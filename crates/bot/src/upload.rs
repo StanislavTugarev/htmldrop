@@ -9,11 +9,12 @@ use teloxide::prelude::*;
 use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use uuid::Uuid;
 
+use crate::connect;
 use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Pending};
 use crate::deploy;
 use crate::github::{self, Change, FileChange, RepoVisibility};
 use crate::page;
-use crate::telegram::{tg_id, App, Tg};
+use crate::telegram::{space_buttons, tg_id, App, Tg};
 use crate::texts;
 
 // Callback data: prefix + draft id. Every handler re-reads the draft and the
@@ -22,9 +23,10 @@ const CB_PUBLISH: &str = "pub:";
 const CB_SLUG: &str = "slg:";
 const CB_VISIBILITY: &str = "vis:";
 const CB_CANCEL: &str = "cnl:";
+const CB_SPACE: &str = "sps:"; // sps:<draft>:<start of the space id>
 
 pub fn is_upload_callback(data: &str) -> bool {
-    [CB_PUBLISH, CB_SLUG, CB_VISIBILITY, CB_CANCEL]
+    [CB_PUBLISH, CB_SLUG, CB_VISIBILITY, CB_CANCEL, CB_SPACE]
         .iter()
         .any(|p| data.starts_with(p))
 }
@@ -56,15 +58,23 @@ async fn target(app: &App, p: &Pending, space: &Membership) -> Result<Target> {
     })
 }
 
-/// Handles a document from a member: validates it, stores a draft and sends the preview.
+/// Two full ids do not fit into callback data, so a space is referred to by the
+/// start of its id, which is only looked up among the sender's own spaces.
+fn space_key(space: &Membership) -> String {
+    space.space_id.simple().to_string()[..12].to_string()
+}
+
+/// Handles a document from a member: validates it, stores a draft and sends the
+/// preview, after asking for the space if the member has several.
 pub async fn on_document(
     bot: &Tg,
     msg: &Message,
     doc: &Document,
     tg_id: i64,
-    space: &Membership,
+    spaces: &[Membership],
     app: &App,
 ) -> Result<()> {
+    let space = spaces.first().context("no space to publish to")?;
     let file_name = doc.file_name.as_deref();
     let mime = doc.mime_type.as_ref().map(|m| m.essence_str());
     if !page::is_html_file(file_name, mime) {
@@ -118,6 +128,13 @@ pub async fn on_document(
     .await?;
     tracing::info!(%id, tg_id, bytes = html.len(), "upload draft created");
 
+    if spaces.len() > 1 {
+        let data = |s: &Membership| format!("{CB_SPACE}{id}:{}", space_key(s));
+        bot.send_message(msg.chat.id, texts::choose_space_for(&title))
+            .reply_markup(space_buttons(spaces, data))
+            .await?;
+        return Ok(());
+    }
     let pending = db::pending(&app.db, id, tg_id)
         .await?
         .context("draft vanished right after insert")?;
@@ -132,7 +149,8 @@ pub async fn on_text(bot: &Tg, msg: &Message, tg_id: i64, text: &str, app: &App)
     };
     let Some(space) = db::membership(&app.db, pending.space_id, tg_id).await? else {
         db::delete_pending(&app.db, pending.id).await?;
-        bot.send_message(msg.chat.id, texts::ACCESS_DENIED).await?;
+        bot.send_message(msg.chat.id, texts::SPACE_UNAVAILABLE)
+            .await?;
         return Ok(true);
     };
     let slug = match page::normalize_manual_slug(text) {
@@ -240,7 +258,8 @@ async fn preview(
 
 pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
     let tg_id = tg_id(&q.from)?;
-    let (prefix, id) = data.split_at(CB_PUBLISH.len());
+    let (prefix, payload) = data.split_at(CB_PUBLISH.len());
+    let (id, space_key) = payload.split_once(':').unwrap_or((payload, ""));
     let id: Uuid = id.parse().context("malformed draft id in callback")?;
     let Some(message) = &q.message else {
         bot.answer_callback_query(q.id.clone()).await?;
@@ -258,9 +277,12 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             .ok();
         return Ok(());
     };
+    if prefix == CB_SPACE {
+        return choose_space(bot, q, &pending, space_key, chat_id, message_id, app).await;
+    }
     let Some(space) = db::membership(&app.db, pending.space_id, tg_id).await? else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::ACCESS_DENIED)
+            .text(texts::SPACE_UNAVAILABLE)
             .await?;
         return Ok(());
     };
@@ -299,6 +321,38 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         }
     }
     Ok(())
+}
+
+/// Moves the draft to the chosen space and turns the question into the preview.
+async fn choose_space(
+    bot: &Tg,
+    q: &CallbackQuery,
+    pending: &Pending,
+    key: &str,
+    chat_id: ChatId,
+    message_id: MessageId,
+    app: &App,
+) -> Result<()> {
+    let spaces = db::memberships(&app.db, pending.tg_id).await?;
+    let mut matching = spaces
+        .iter()
+        .filter(|s| !s.disconnected && space_key(s) == key);
+    let (Some(space), None) = (matching.next(), matching.next()) else {
+        bot.answer_callback_query(q.id.clone())
+            .text(texts::SPACE_UNAVAILABLE)
+            .await?;
+        return Ok(());
+    };
+    db::set_pending_space(&app.db, pending.id, space.space_id).await?;
+    let pending = db::pending(&app.db, pending.id, pending.tg_id)
+        .await?
+        .context("draft vanished")?;
+    bot.answer_callback_query(q.id.clone()).await?;
+    let (text, keyboard) = preview(&pending, space, app, None).await?;
+    bot.edit_message_text(chat_id, message_id, text)
+        .reply_markup(keyboard)
+        .await?;
+    db::set_pending_message(&app.db, pending.id, chat_id.0, message_id.0).await
 }
 
 async fn start_publish(
@@ -378,6 +432,12 @@ async fn run_publish(
     tracing::error!(error = ?e, draft = %pending.id, "publish failed");
     if let Err(e) = db::release_pending(&app.db, pending.id).await {
         tracing::error!(error = ?e, "failed to release draft");
+    }
+    if connect::lost_access(bot, app, space).await {
+        bot.edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
+            .await
+            .ok();
+        return None;
     }
     // Give the buttons back so the user can retry.
     let edited = match preview(&pending, space, app, Some(texts::PUBLISH_FAILED)).await {
@@ -510,9 +570,16 @@ mod tests {
 
     #[test]
     fn callbacks_fit_telegram_limit_and_are_recognized() {
-        for prefix in [CB_PUBLISH, CB_SLUG, CB_VISIBILITY, CB_CANCEL] {
+        let key = space_key(&crate::github::tests::space("o", "r"));
+        for (prefix, extra) in [
+            (CB_PUBLISH, String::new()),
+            (CB_SLUG, String::new()),
+            (CB_VISIBILITY, String::new()),
+            (CB_CANCEL, String::new()),
+            (CB_SPACE, format!(":{key}")),
+        ] {
             assert_eq!(prefix.len(), CB_PUBLISH.len());
-            let data = format!("{prefix}{}", Uuid::new_v4());
+            let data = format!("{prefix}{}{extra}", Uuid::new_v4());
             assert!(data.len() <= 64);
             assert!(is_upload_callback(&data));
         }

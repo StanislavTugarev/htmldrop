@@ -3,6 +3,7 @@
 //! `Config` deliberately does not implement `Debug`: it holds secrets.
 
 use anyhow::{bail, Context, Result};
+use octocrab::auth::EncodingKey;
 use reqwest::Url;
 
 pub enum BotMode {
@@ -26,7 +27,33 @@ pub struct Config {
     pub rate_limit_per_hour: u32,
     /// Always the public API; tests point it at a fake server.
     pub github_api_url: String,
+    /// Always https://github.com; tests point it at a fake server.
+    pub github_web_url: String,
     pub bootstrap: Option<Bootstrap>,
+    /// Without it, repositories cannot be connected with `/connect`.
+    pub github_app: Option<GithubApp>,
+    pub space_creators: SpaceCreators,
+}
+
+pub struct GithubApp {
+    pub id: u64,
+    /// The app's name in URLs: `https://github.com/apps/<slug>`.
+    pub slug: String,
+    /// Never logged.
+    pub private_key: EncodingKey,
+    pub client_id: String,
+    /// Never logged.
+    pub client_secret: String,
+    /// `PUBLIC_BASE_URL` without the trailing slash: GitHub sends browsers back here.
+    pub base_url: String,
+}
+
+/// Who may connect repositories. Forgetting the variable must not open the bot,
+/// so an empty value means nobody.
+#[derive(Debug, PartialEq)]
+pub enum SpaceCreators {
+    Everyone,
+    Only(Vec<i64>),
 }
 
 /// Phase 1 space configured from `BOOTSTRAP_*` variables.
@@ -40,6 +67,14 @@ pub struct Bootstrap {
 }
 
 impl Config {
+    pub fn can_connect(&self, tg_id: i64) -> bool {
+        self.github_app.is_some()
+            && match &self.space_creators {
+                SpaceCreators::Everyone => true,
+                SpaceCreators::Only(ids) => ids.contains(&tg_id),
+            }
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -110,6 +145,44 @@ impl Config {
             _ => bail!("set either all BOOTSTRAP_* variables or none of them"),
         };
 
+        let app_keys = [
+            "GITHUB_APP_ID",
+            "GITHUB_APP_SLUG",
+            "GITHUB_APP_PRIVATE_KEY",
+            "GITHUB_APP_CLIENT_ID",
+            "GITHUB_APP_CLIENT_SECRET",
+        ];
+        let github_app = match app_keys.iter().filter(|k| get(k).is_some()).count() {
+            0 => None,
+            n if n == app_keys.len() => Some(GithubApp {
+                id: required("GITHUB_APP_ID")?
+                    .parse()
+                    .context("GITHUB_APP_ID must be a number")?,
+                slug: github_name("GITHUB_APP_SLUG", "my-app")?,
+                private_key: EncodingKey::from_rsa_pem(
+                    required("GITHUB_APP_PRIVATE_KEY")?.as_bytes(),
+                )
+                .context("GITHUB_APP_PRIVATE_KEY must be the RSA key in PEM format")?,
+                client_id: required("GITHUB_APP_CLIENT_ID")?,
+                client_secret: required("GITHUB_APP_CLIENT_SECRET")?,
+                base_url: public_base_url(&required("PUBLIC_BASE_URL")?)?,
+            }),
+            _ => bail!("set either all GITHUB_APP_* variables or none of them"),
+        };
+        let space_creators = match parsed("SPACE_CREATORS", "").as_str() {
+            "*" => SpaceCreators::Everyone,
+            list => SpaceCreators::Only(
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .context(
+                        "SPACE_CREATORS must be '*' or Telegram user ids separated by commas",
+                    )?,
+            ),
+        };
+
         Ok(Config {
             bot_mode,
             telegram_bot_token: required("TELEGRAM_BOT_TOKEN")?,
@@ -118,18 +191,26 @@ impl Config {
             max_html_bytes,
             rate_limit_per_hour,
             github_api_url: "https://api.github.com".to_string(),
+            github_web_url: "https://github.com".to_string(),
             bootstrap,
+            github_app,
+            space_creators,
         })
     }
 }
 
-fn webhook_url(base: &str) -> Result<Url> {
-    let url = format!("{}/telegram", base.trim_end_matches('/'));
-    let url = Url::parse(&url).context("PUBLIC_BASE_URL must be a URL")?;
+/// Checks the bot's own address and removes the trailing slash.
+fn public_base_url(base: &str) -> Result<String> {
+    let url = Url::parse(base).context("PUBLIC_BASE_URL must be a URL")?;
     if url.scheme() != "https" {
-        bail!("PUBLIC_BASE_URL must start with https://, Telegram requires it");
+        bail!("PUBLIC_BASE_URL must start with https://");
     }
-    Ok(url)
+    Ok(base.trim_end_matches('/').to_string())
+}
+
+fn webhook_url(base: &str) -> Result<Url> {
+    let url = format!("{}/telegram", public_base_url(base)?);
+    Url::parse(&url).context("PUBLIC_BASE_URL must be a URL")
 }
 
 /// Checks Telegram's rules for `secret_token`. The value stays out of the error.
@@ -172,6 +253,63 @@ pub mod tests {
         assert_eq!(c.max_html_bytes, 5 * 1024 * 1024);
         assert_eq!(c.rate_limit_per_hour, 20);
         assert!(c.bootstrap.is_none());
+    }
+
+    /// GitHub makes RSA keys for its Apps. This one is made on the fly, so that no
+    /// key, even a useless one, is stored in the repository.
+    pub fn test_key() -> &'static str {
+        static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| {
+            let key = std::process::Command::new("openssl")
+                .args(["genrsa", "2048"])
+                .output()
+                .unwrap();
+            String::from_utf8(key.stdout).unwrap()
+        })
+    }
+
+    #[test]
+    fn github_app_needs_every_variable() {
+        let all = [
+            ("GITHUB_APP_ID", "7"),
+            ("GITHUB_APP_SLUG", "htmldrop"),
+            ("GITHUB_APP_PRIVATE_KEY", test_key()),
+            ("GITHUB_APP_CLIENT_ID", "Iv1.x"),
+            ("GITHUB_APP_CLIENT_SECRET", "s3cret"),
+            ("PUBLIC_BASE_URL", "https://bot.example/"),
+        ];
+        let app = cfg(&[&BASE[..], &all[..]].concat()).unwrap().github_app;
+        assert_eq!(app.unwrap().base_url, "https://bot.example");
+        for skipped in 0..all.len() {
+            let mut some = [&BASE[..], &all[..]].concat();
+            some.remove(BASE.len() + skipped);
+            assert!(cfg(&some).is_err(), "without {}", all[skipped].0);
+        }
+        let mut broken = [&BASE[..], &all[..]].concat();
+        broken[BASE.len() + 2].1 = "not a key";
+        let err = format!("{:#}", cfg(&broken).err().unwrap());
+        assert!(err.contains("GITHUB_APP_PRIVATE_KEY") && !err.contains("not a key"));
+    }
+
+    #[test]
+    fn forgotten_space_creators_mean_nobody() {
+        let creators = |value: Option<&'static str>| {
+            let mut pairs = BASE.to_vec();
+            pairs.extend(value.map(|v| ("SPACE_CREATORS", v)));
+            cfg(&pairs).map(|c| c.space_creators)
+        };
+        let nobody = || SpaceCreators::Only(vec![]);
+        assert_eq!(creators(None).unwrap(), nobody());
+        assert_eq!(creators(Some("")).unwrap(), nobody());
+        assert_eq!(creators(Some(" , ")).unwrap(), nobody());
+        assert_eq!(creators(Some("*")).unwrap(), SpaceCreators::Everyone);
+        assert_eq!(
+            creators(Some("1, 22")).unwrap(),
+            SpaceCreators::Only(vec![1, 22])
+        );
+        for wrong in ["all", "*,1", "1;2", "@name"] {
+            assert!(creators(Some(wrong)).is_err(), "{wrong}");
+        }
     }
 
     #[test]

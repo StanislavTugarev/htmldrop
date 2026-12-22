@@ -1,0 +1,511 @@
+//! Connecting repositories through the GitHub App: `/connect` with its web pages,
+//! `/spaces`, and noticing that access is gone.
+//!
+//! The way of a user: link in Telegram → our page asks to confirm the Telegram
+//! account → GitHub sign-in → (install the App, if needed, and sign in again) →
+//! a repository. Two things protect it:
+//!
+//! - The confirmation sets a cookie, and GitHub's answer is accepted only from the
+//!   browser that has it. Otherwise somebody could confirm in their own browser,
+//!   send the sign-in link to a victim and get the victim's repository.
+//! - Repositories come from GitHub with the user's own token, and only those where
+//!   the user is an administrator. `installation_id` in the URL is never used.
+
+use anyhow::{Context, Result};
+use axum::extract::{Form, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use reqwest::Url;
+use serde::Deserialize;
+use teloxide::prelude::*;
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, User};
+use uuid::Uuid;
+
+use crate::config::{Config, GithubApp};
+use crate::db::{self, ConnectOption, ConnectOutcome, Connecting, Membership};
+use crate::github::{self, PagesCheck, UserAccess};
+use crate::telegram::{random_code, tg_id, App, Tg};
+use crate::texts;
+
+// Callback data. Payloads are ids only.
+const CB_OPTION: &str = "cno:"; // cno:<option>: connect this repository
+const CB_SPACES: &str = "spl:"; // spl: back to the list of spaces
+const CB_DISCONNECT_ASK: &str = "spd:"; // spd:<space>: ask to confirm
+const CB_DISCONNECT: &str = "spy:"; // spy:<space>: confirmed
+
+/// `__Host-` makes browsers insist on HTTPS and on this exact host.
+const COOKIE: &str = "__Host-htmldrop";
+const SECRET_LEN: usize = 43;
+/// Telegram allows 100 buttons, nobody reads that many.
+const MAX_OPTIONS: usize = 30;
+
+pub fn is_connect_callback(data: &str) -> bool {
+    [CB_OPTION, CB_SPACES, CB_DISCONNECT_ASK, CB_DISCONNECT]
+        .iter()
+        .any(|p| data.starts_with(p))
+}
+
+fn github_app(cfg: &Config) -> Result<&GithubApp> {
+    cfg.github_app.as_ref().context("no GitHub App configured")
+}
+
+/// `/connect`: sends a personal link.
+pub async fn on_connect(bot: &Tg, chat_id: ChatId, user: &User, app: &App) -> Result<()> {
+    let who = Connecting {
+        tg_id: tg_id(user)?,
+        username: user.username.clone(),
+        first_name: user.first_name.clone(),
+    };
+    if !app.cfg.can_connect(who.tg_id) {
+        bot.send_message(chat_id, texts::CONNECT_UNAVAILABLE)
+            .await?;
+        return Ok(());
+    }
+    let link = random_code(SECRET_LEN);
+    db::start_connect(&app.db, &link, &who).await?;
+    let url = format!("{}/github/connect?t={link}", github_app(&app.cfg)?.base_url);
+    let button = InlineKeyboardButton::url(texts::CONNECT_BUTTON, Url::parse(&url)?);
+    bot.send_message(chat_id, texts::connect_intro())
+        .reply_markup(InlineKeyboardMarkup::new([[button]]))
+        .await?;
+    Ok(())
+}
+
+// --- Web pages -------------------------------------------------------------
+
+#[derive(Clone)]
+struct Web {
+    bot: Tg,
+    app: App,
+}
+
+pub fn router(bot: Tg, app: App) -> Router {
+    Router::new()
+        .route("/github/connect", get(show_confirmation).post(confirm))
+        .route("/github/callback", get(callback))
+        .route("/github/setup", get(setup))
+        .with_state(Web { bot, app })
+}
+
+const PAGE: &str = include_str!("connect.html");
+
+fn page(status: StatusCode, title: &str, body: &str) -> Response {
+    let html = PAGE.replace("{title}", title).replace("{body}", body);
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        // With `no-referrer` browsers would send `Origin: null` from our form.
+        (header::REFERRER_POLICY, "same-origin"),
+        // `form-action` also covers the redirect that follows the form.
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+             frame-ancestors 'none'; form-action 'self' https://github.com",
+        ),
+        (HeaderName::from_static("x-frame-options"), "DENY"),
+    ];
+    (status, headers, html).into_response()
+}
+
+fn failed(e: anyhow::Error) -> Response {
+    tracing::error!(error = ?e, "connecting a repository failed");
+    let (title, body) = texts::WEB_FAILED;
+    page(StatusCode::INTERNAL_SERVER_ERROR, title, body)
+}
+
+fn expired() -> Response {
+    let (title, body) = texts::WEB_EXPIRED;
+    page(StatusCode::FORBIDDEN, title, body)
+}
+
+fn redirect(url: &str) -> Response {
+    let headers = [(header::LOCATION, url), (header::CACHE_CONTROL, "no-store")];
+    (StatusCode::SEE_OTHER, headers).into_response()
+}
+
+fn sign_in_url(cfg: &Config, state: &str) -> Result<String> {
+    let app = github_app(cfg)?;
+    let url = Url::parse_with_params(
+        &format!("{}/login/oauth/authorize", cfg.github_web_url),
+        [
+            ("client_id", app.client_id.as_str()),
+            ("redirect_uri", &format!("{}/github/callback", app.base_url)),
+            ("state", state),
+        ],
+    )?;
+    Ok(url.into())
+}
+
+fn install_url(cfg: &Config) -> Result<String> {
+    let slug = &github_app(cfg)?.slug;
+    Ok(format!(
+        "{}/apps/{slug}/installations/new",
+        cfg.github_web_url
+    ))
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, value)| value)
+}
+
+#[derive(Deserialize)]
+struct Link {
+    #[serde(default)]
+    t: String,
+}
+
+/// Shows which Telegram account the link belongs to. Changes nothing: links are
+/// also opened by previews and scanners.
+async fn show_confirmation(State(web): State<Web>, Query(link): Query<Link>) -> Response {
+    match db::connect_request(&web.app.db, &link.t).await {
+        Ok(Some(who)) => {
+            let (title, body) =
+                texts::web_confirm(who.username.as_deref(), &who.first_name, who.tg_id, &link.t);
+            page(StatusCode::OK, title, &body)
+        }
+        Ok(None) => expired(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn confirm(State(web): State<Web>, headers: HeaderMap, Form(link): Form<Link>) -> Response {
+    try_confirm(&web.app, &headers, &link.t)
+        .await
+        .unwrap_or_else(failed)
+}
+
+async fn try_confirm(app: &App, headers: &HeaderMap, link: &str) -> Result<Response> {
+    // A form on somebody else's site must not confirm on the user's behalf.
+    let own = Url::parse(&github_app(&app.cfg)?.base_url)?.origin();
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if origin != Some(own.ascii_serialization().as_str()) {
+        tracing::warn!(?origin, "confirmation from another site rejected");
+        return Ok(expired());
+    }
+    let (browser, state) = (random_code(SECRET_LEN), random_code(SECRET_LEN));
+    if !db::confirm_connect(&app.db, link, &browser, &state).await? {
+        return Ok(expired());
+    }
+    let mut response = redirect(&sign_in_url(&app.cfg, &state)?);
+    let cookie = format!("{COOKIE}={browser}; Path=/; Max-Age=900; Secure; HttpOnly; SameSite=Lax");
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, cookie.parse()?);
+    Ok(response)
+}
+
+/// GitHub returns here after the App was installed or its repositories changed.
+/// Nothing in the URL is trusted: the user signs in again, which takes no clicks,
+/// and GitHub tells us what they can access now.
+async fn setup(State(web): State<Web>, headers: HeaderMap) -> Response {
+    let result = async {
+        let state = random_code(SECRET_LEN);
+        match cookie(&headers) {
+            Some(browser) if db::renew_connect_state(&web.app.db, browser, &state).await? => {
+                Ok(redirect(&sign_in_url(&web.app.cfg, &state)?))
+            }
+            _ => Ok(expired()),
+        }
+    };
+    result.await.unwrap_or_else(failed)
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    code: Option<String>,
+    #[serde(default)]
+    state: String,
+}
+
+/// GitHub returns here after the sign-in.
+async fn callback(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(answer): Query<Answer>,
+) -> Response {
+    try_callback(&web, cookie(&headers), answer)
+        .await
+        .unwrap_or_else(failed)
+}
+
+async fn try_callback(web: &Web, browser: Option<&str>, answer: Answer) -> Result<Response> {
+    let app = &web.app;
+    let who = match browser {
+        Some(browser) => db::take_connect_state(&app.db, browser, &answer.state).await?,
+        None => None,
+    };
+    let Some(who) = who else {
+        tracing::warn!("GitHub sign-in without a matching cookie and state rejected");
+        return Ok(expired());
+    };
+    if !app.cfg.can_connect(who.tg_id) {
+        return Ok(expired());
+    }
+    let Some(code) = answer.code else {
+        let (title, body) = texts::WEB_CANCELLED;
+        return Ok(page(StatusCode::OK, title, body));
+    };
+    let access = github::user_access(&app.cfg, &code).await?;
+    if !access.installed {
+        return Ok(redirect(&install_url(&app.cfg)?));
+    }
+    offer(web, &who, access).await
+}
+
+/// Connects the only suitable repository, or asks in Telegram if there are several.
+async fn offer(web: &Web, who: &Connecting, access: UserAccess) -> Result<Response> {
+    let Web { bot, app } = web;
+    let chat_id = ChatId(who.tg_id);
+    let spaces = db::memberships(&app.db, who.tg_id).await?;
+    let connected: Vec<_> = spaces
+        .iter()
+        .filter(|s| s.is_owner() && !s.disconnected)
+        // A repository of a reinstalled App has to be connected again.
+        .filter_map(|s| s.repo_id.zip(s.installation_id))
+        .collect();
+    let (mut new, skipped): (Vec<_>, Vec<_>) = access
+        .repos
+        .into_iter()
+        .partition(|r| r.admin && !connected.contains(&(r.repo.id, r.installation_id)));
+    // Someone may let the App into every repository they have: likely ones go first.
+    new.sort_by_key(|r| !r.has_pages);
+    let options: Vec<ConnectOption> = new
+        .into_iter()
+        .map(|r| ConnectOption {
+            id: Uuid::new_v4(),
+            repo: r.repo,
+            installation_id: r.installation_id,
+        })
+        .collect();
+
+    let (title, body) = match &options[..] {
+        [] => {
+            let skipped: Vec<_> = skipped
+                .iter()
+                .map(|r| (r.repo.full_name(), r.admin))
+                .collect();
+            let (title, body) = texts::web_nothing_to_connect(&skipped, &install_url(&app.cfg)?);
+            // The attempt goes on: GitHub sends the user back to `setup`.
+            return Ok(page(StatusCode::OK, title, &body));
+        }
+        [only] => {
+            let text = connect_repo(bot, app, who, only).await?;
+            // Whatever happens to the message, the repository is connected by now.
+            if let Err(e) = bot.send_message(chat_id, text).await {
+                tracing::warn!(error = ?e, "failed to report a connected repository");
+            }
+            texts::WEB_DONE
+        }
+        _ => {
+            let shown = &options[..options.len().min(MAX_OPTIONS)];
+            db::set_connect_options(&app.db, who.tg_id, shown).await?;
+            let rows = shown.iter().map(|o| {
+                let data = format!("{CB_OPTION}{}", o.id);
+                vec![InlineKeyboardButton::callback(o.repo.full_name(), data)]
+            });
+            bot.send_message(chat_id, texts::choose_repo(options.len() > shown.len()))
+                .reply_markup(InlineKeyboardMarkup::new(rows))
+                .await?;
+            texts::WEB_CHOOSE
+        }
+    };
+    db::finish_connect(&app.db, who.tg_id).await?;
+    Ok(page(StatusCode::OK, title, body))
+}
+
+/// Checks the repository and creates or restores its space. Returns what to tell
+/// the user: a repository that is not ready is not an error.
+async fn connect_repo(
+    bot: &Tg,
+    app: &App,
+    who: &Connecting,
+    option: &ConnectOption,
+) -> Result<String> {
+    let repo = &option.repo;
+    let name = repo.full_name();
+    let gh = github::installation_client(&app.cfg, option.installation_id, Some(repo.id))?;
+    let site = match github::check_pages(&gh, repo).await? {
+        PagesCheck::Ready(url) => url,
+        PagesCheck::NoPages => return Ok(texts::connect_no_pages(&name)),
+        PagesCheck::NoWorkflow => return Ok(texts::connect_no_workflow(&name)),
+    };
+    let outcome = db::connect_space(
+        &app.db,
+        who,
+        repo,
+        option.installation_id,
+        &site,
+        app.cfg.bootstrap.as_ref(),
+    )
+    .await?;
+    Ok(match outcome {
+        ConnectOutcome::Connected {
+            space_id,
+            restored,
+            previous_owner,
+        } => {
+            tracing::info!(%space_id, tg_id = who.tg_id, repo = name, restored,
+                taken_over = previous_owner.is_some(), "repository connected");
+            if let Some(owner) = previous_owner {
+                bot.send_message(ChatId(owner), texts::space_taken_over(&name))
+                    .await
+                    .ok();
+            }
+            texts::connected(&name, &site, restored)
+        }
+        ConnectOutcome::TakenByOther => texts::connect_taken(&name),
+        ConnectOutcome::ServedByToken => texts::connect_by_token(&name),
+    })
+}
+
+// --- /spaces ---------------------------------------------------------------
+
+pub async fn on_spaces(bot: &Tg, chat_id: ChatId, tg_id: i64, app: &App) -> Result<()> {
+    let (text, keyboard) = spaces_view(app, tg_id).await?;
+    bot.send_message(chat_id, text)
+        .reply_markup(keyboard)
+        .await?;
+    Ok(())
+}
+
+fn can_disconnect(space: &Membership) -> bool {
+    space.is_owner() && space.auth_kind == "app" && !space.disconnected
+}
+
+async fn spaces_view(app: &App, tg_id: i64) -> Result<(String, InlineKeyboardMarkup)> {
+    let spaces = db::memberships(&app.db, tg_id).await?;
+    let text = texts::spaces(&spaces, app.cfg.can_connect(tg_id));
+    let rows = spaces.iter().filter(|s| can_disconnect(s)).map(|s| {
+        vec![InlineKeyboardButton::callback(
+            texts::disconnect_button(&s.name()),
+            format!("{CB_DISCONNECT_ASK}{}", s.space_id),
+        )]
+    });
+    Ok((text, InlineKeyboardMarkup::new(rows)))
+}
+
+pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
+    let tg_id = tg_id(&q.from)?;
+    let (prefix, payload) = data.split_at(CB_OPTION.len());
+    let Some(message) = &q.message else {
+        bot.answer_callback_query(q.id.clone()).await?;
+        return Ok(());
+    };
+    let (chat_id, message_id) = (message.chat().id, message.id());
+
+    if prefix == CB_OPTION {
+        let option = db::connect_option(&app.db, payload.parse()?, tg_id).await?;
+        let Some(option) = option.filter(|_| app.cfg.can_connect(tg_id)) else {
+            bot.answer_callback_query(q.id.clone())
+                .text(texts::OPTION_EXPIRED)
+                .show_alert(true)
+                .await?;
+            return Ok(());
+        };
+        bot.answer_callback_query(q.id.clone()).await?;
+        let who = Connecting {
+            tg_id,
+            username: q.from.username.clone(),
+            first_name: q.from.first_name.clone(),
+        };
+        // A new message: the other repositories can be connected too.
+        // An error goes to the chat too: the press has been answered already.
+        let text = match connect_repo(bot, app, &who, &option).await {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::error!(error = ?e, "connecting a repository failed");
+                texts::connect_failed(&option.repo.full_name())
+            }
+        };
+        bot.send_message(chat_id, text).await?;
+        return Ok(());
+    }
+
+    let (text, keyboard) = if prefix == CB_SPACES {
+        bot.answer_callback_query(q.id.clone()).await?;
+        spaces_view(app, tg_id).await?
+    } else {
+        let space = db::membership(&app.db, payload.parse()?, tg_id).await?;
+        let Some(space) = space.filter(can_disconnect) else {
+            bot.answer_callback_query(q.id.clone())
+                .text(texts::SPACE_UNAVAILABLE)
+                .await?;
+            return Ok(());
+        };
+        if prefix == CB_DISCONNECT {
+            if db::disconnect_space(&app.db, space.space_id, space.installation_id).await? {
+                tracing::info!(space_id = %space.space_id, tg_id, "space disconnected by its owner");
+            }
+            bot.answer_callback_query(q.id.clone())
+                .text(texts::DISCONNECTED)
+                .await?;
+            spaces_view(app, tg_id).await?
+        } else {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let keyboard = InlineKeyboardMarkup::new([[
+                InlineKeyboardButton::callback(
+                    texts::DISCONNECT_CONFIRM_BUTTON,
+                    format!("{CB_DISCONNECT}{}", space.space_id),
+                ),
+                InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_SPACES),
+            ]]);
+            (texts::disconnect_confirm(&space.name()), keyboard)
+        }
+    };
+    bot.edit_message_text(chat_id, message_id, text)
+        .reply_markup(keyboard)
+        .await?;
+    Ok(())
+}
+
+/// Called after a GitHub error. If the App has lost access to the repository, marks
+/// the space as disconnected, tells its owner and returns true. If the repository
+/// was renamed, remembers the new name, so that the next attempt works.
+pub async fn lost_access(bot: &Tg, app: &App, space: &Membership) -> bool {
+    if space.auth_kind != "app" {
+        return false;
+    }
+    match try_lost_access(bot, app, space).await {
+        Ok(lost) => lost,
+        Err(e) => {
+            tracing::warn!(error = ?e, space_id = %space.space_id, "failed to check access to a repository");
+            false
+        }
+    }
+}
+
+async fn try_lost_access(bot: &Tg, app: &App, space: &Membership) -> Result<bool> {
+    let Some(repo) = github::find_repo(&app.cfg, space).await? else {
+        if db::disconnect_space(&app.db, space.space_id, space.installation_id).await? {
+            tracing::warn!(space_id = %space.space_id, "access to the repository is lost, space disconnected");
+            bot.send_message(
+                ChatId(space.owner_tg_id),
+                texts::space_lost_owner(&space.name()),
+            )
+            .await
+            .ok();
+        }
+        // Not lost if the owner has connected it again in the meantime.
+        let owners = db::membership(&app.db, space.space_id, space.owner_tg_id).await?;
+        return Ok(owners.is_none());
+    };
+    if (&repo.owner, &repo.name) != (&space.github_owner, &space.github_repo) {
+        let gh = github::client(&app.cfg, space)?;
+        let site = match github::check_pages(&gh, &repo).await? {
+            PagesCheck::Ready(url) => url,
+            _ => space.pages_base_url.clone(),
+        };
+        db::rename_space(&app.db, space.space_id, &repo, &site).await?;
+        tracing::info!(space_id = %space.space_id, repo = repo.full_name(), "repository was renamed");
+    }
+    Ok(false)
+}

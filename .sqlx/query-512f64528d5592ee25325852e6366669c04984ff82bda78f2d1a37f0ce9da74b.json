@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE pending_uploads SET space_id = $2 WHERE id = $1 AND NOT publishing",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "512f64528d5592ee25325852e6366669c04984ff82bda78f2d1a37f0ce9da74b"
+}

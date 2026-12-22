@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spaces\n               SET repo_id = NULL, disconnected_at = COALESCE(disconnected_at, now())\n               WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "94c98afb55c3995cf55a8172d87073db7316985c7f1429c7a39234a1054f2824"
+}

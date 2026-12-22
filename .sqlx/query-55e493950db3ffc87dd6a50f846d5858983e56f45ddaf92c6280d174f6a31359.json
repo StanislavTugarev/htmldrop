@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT installation_id, repo_id, github_owner, github_repo FROM connect_options\n           WHERE id = $1 AND tg_id = $2 AND created_at > now() - $3::text::interval",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "installation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connect_options",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repo_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connect_options",
+            "name": "repo_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connect_options",
+            "name": "github_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "github_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connect_options",
+            "name": "github_repo"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "55e493950db3ffc87dd6a50f846d5858983e56f45ddaf92c6280d174f6a31359"
+}

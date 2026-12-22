@@ -13,7 +13,7 @@ axum = "0.8.9"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde"] }
 deunicode = "1.6.2"
 dotenvy = "0.15.7"
-octocrab = { version = "0.55.6", default-features = false, features = ["rustls", "rustls-ring", "default-client", "retry", "timeout"] }
+octocrab = { version = "0.55.6", default-features = false, features = ["rustls", "rustls-ring", "default-client", "retry", "timeout", "jwt-aws-lc-rs"] }
 rand = "0.10.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -22,7 +22,7 @@ sha2 = "0.11.3"
 site = { version = "0.1.0", path = "../site" }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "uuid", "chrono", "macros"] }
 teloxide = { version = "0.17.0", default-features = false, features = ["macros", "webhooks-axum", "rustls", "tracing"] }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 uuid = { version = "1.29.3", features = ["v4"] }

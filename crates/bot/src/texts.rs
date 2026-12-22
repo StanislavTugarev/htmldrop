@@ -7,6 +7,7 @@
 use chrono::{DateTime, Utc};
 use site::escape_html as esc;
 
+use crate::db::Membership;
 use crate::github::RepoVisibility;
 use crate::page::{FileProblem, SlugProblem, Warning};
 use crate::upload::Target;
@@ -27,15 +28,18 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("delete", "Delete a page"),
     ("invite", "Invite a member (owner)"),
     ("members", "Space members (owner)"),
+    ("spaces", "Your spaces"),
+    ("connect", "Connect your repository"),
 ];
 
-pub fn help(is_owner: bool) -> String {
+pub fn help(is_owner: bool, can_connect: bool) -> String {
     let mut text = String::from(
         "I publish HTML pages to GitHub Pages.\n\n\
          Send an .html file as a document. I will show a preview, and after you press “Publish” \
          I will put the page online and send you a link once it opens.\n\n\
          /list — published pages\n\
          /delete slug — delete a page\n\
+         /spaces — your spaces\n\
          /help — this message",
     );
     if is_owner {
@@ -45,16 +49,47 @@ pub fn help(is_owner: bool) -> String {
              \n/members — space members",
         );
     }
+    if can_connect {
+        text.push_str("\n/connect — connect your own GitHub repository");
+    }
     text
 }
 
-pub fn greeting(space: &str, site_url: &str, is_owner: bool) -> String {
-    format!(
-        "Hi! You are in the space <b>{}</b>.\nSite: {}\n\n{}",
-        esc(space),
-        esc(site_url),
-        help(is_owner)
-    )
+pub fn greeting(spaces: &[Membership], is_owner: bool, can_connect: bool) -> String {
+    let mut text = match spaces {
+        [_] => String::from("Hi! You are in the space"),
+        _ => String::from("Hi! Your spaces:"),
+    };
+    for s in spaces {
+        let separator = if spaces.len() == 1 { " " } else { "\n• " };
+        text.push_str(&format!(
+            "{separator}<b>{}</b>\nSite: {}",
+            esc(&s.name()),
+            esc(&s.pages_base_url)
+        ));
+    }
+    format!("{text}\n\n{}", help(is_owner, can_connect))
+}
+
+pub const CHOOSE_SPACE: &str = "Which space?";
+/// For a button of a space that is disconnected or that the user has left.
+pub const SPACE_UNAVAILABLE: &str = "This space is not available to you anymore.";
+
+/// To someone who has no connected space.
+pub fn no_spaces(can_connect: bool) -> String {
+    if can_connect {
+        format!(
+            "Hi! I publish HTML pages to GitHub Pages, in your own repository.\n\n\
+             1. Create a repository from the template: {TEMPLATE_URL}\n\
+             2. In its Settings → Pages set Source to “GitHub Actions”.\n\
+             3. Send /connect.\n\n\
+             /spaces — your spaces"
+        )
+    } else {
+        "Your space is disconnected from the bot. Its owner can connect it again with /connect. \
+         See /spaces."
+            .to_string()
+    }
 }
 
 /// How a member is shown: "Name (@username)" or "id123" without a name.
@@ -82,12 +117,12 @@ pub fn invite_already_member(space: &str) -> String {
     )
 }
 
-pub fn invite_joined(space: &str, site_url: &str, is_owner: bool) -> String {
+pub fn invite_joined(space: &str, site_url: &str) -> String {
     format!(
         "Done! You were added to the space <b>{}</b>.\nSite: {}\n\n{}",
         esc(space),
         esc(site_url),
-        help(is_owner)
+        help(false, false)
     )
 }
 
@@ -141,6 +176,10 @@ pub fn remove_member_confirm(name: &str, space: &str) -> String {
 }
 
 // --- Upload and preview --------------------------------------------------
+
+pub fn choose_space_for(title: &str) -> String {
+    format!("Which space should “{}” go to?", esc(title))
+}
 
 pub const NOT_HTML_FILE: &str =
     "I only publish HTML files (.html or .htm). Send the page as a document.";
@@ -458,6 +497,234 @@ pub fn member_published(name: &str, updated: bool, title: &str, url: &str, liste
     )
 }
 
+// --- Connecting repositories ---------------------------------------------
+
+const TEMPLATE_URL: &str = "https://github.com/StanislavTugarev/htmldrop-template";
+
+pub const CONNECT_UNAVAILABLE: &str = "Connecting repositories is not open to you yet.";
+pub const CONNECT_BUTTON: &str = "Continue in the browser";
+pub const OPTION_EXPIRED: &str = "This choice has expired. Send /connect again.";
+pub const DISCONNECTED: &str = "Disconnected.";
+pub const DISCONNECT_CONFIRM_BUTTON: &str = "Yes, disconnect";
+
+pub fn connect_intro() -> String {
+    format!(
+        "Let's connect your GitHub repository.\n\n\
+         You need a repository made from the template ({TEMPLATE_URL}), with Settings → Pages → \
+         Source set to “GitHub Actions”. You have to be its administrator.\n\n\
+         The button works for 15 minutes and only for you: do not forward it."
+    )
+}
+
+pub fn choose_repo(more: bool) -> String {
+    let more = if more {
+        "\n\nNot all repositories fit here, those with GitHub Pages go first. If yours is missing, give the GitHub App access only \
+         to the repositories you need and send /connect again."
+    } else {
+        ""
+    };
+    format!("Which repository should I connect?{more}")
+}
+
+pub fn connected(repo: &str, site_url: &str, restored: bool) -> String {
+    let details = if restored {
+        "Its pages and members are back."
+    } else {
+        "You are the owner of this space. Send me an .html file to publish the first page, \
+         or /invite to add people."
+    };
+    format!(
+        "✅ <b>{}</b> is connected.\nSite: {}\n\n{details}",
+        esc(repo),
+        esc(site_url)
+    )
+}
+
+pub fn connect_no_pages(repo: &str) -> String {
+    format!(
+        "❌ <b>{}</b> is not connected: GitHub Pages is not set up. Open its Settings → Pages, set \
+         Source to “GitHub Actions”, then send /connect again.",
+        esc(repo)
+    )
+}
+
+pub fn connect_no_workflow(repo: &str) -> String {
+    format!(
+        "❌ <b>{}</b> is not connected: there is no .github/workflows/pages.yml in its main branch, \
+         so nothing would put pages online. Create a repository from the template: {TEMPLATE_URL}",
+        esc(repo)
+    )
+}
+
+pub fn connect_failed(repo: &str) -> String {
+    format!(
+        "❌ Could not connect <b>{}</b>: GitHub returned an error. Send /connect and try again.",
+        esc(repo)
+    )
+}
+
+pub fn connect_taken(repo: &str) -> String {
+    format!(
+        "❌ <b>{}</b> is already connected by another user. Ask them for an invite, or ask them to \
+         disconnect it in /spaces.\n\n\
+         If you cannot reach them: uninstall the bot's GitHub App in the settings of the \
+         repository's owner on GitHub, then send /connect and install it again. That starts a new, \
+         empty space.",
+        esc(repo)
+    )
+}
+
+pub fn connect_by_token(repo: &str) -> String {
+    format!(
+        "<b>{}</b> is already served by this bot with a token from its settings.",
+        esc(repo)
+    )
+}
+
+/// To the previous owner when another administrator connects the repository.
+pub fn space_taken_over(repo: &str) -> String {
+    format!(
+        "ℹ️ Another administrator of <b>{}</b> has connected it to their Telegram account. Your \
+         disconnected space for it is closed.",
+        esc(repo)
+    )
+}
+
+/// To the person whose publication or deletion has failed.
+pub fn space_lost(repo: &str) -> String {
+    format!(
+        "❌ I have no access to <b>{}</b> anymore, so the space is disconnected. Its owner can \
+         connect it again with /connect.",
+        esc(repo)
+    )
+}
+
+pub fn space_lost_owner(repo: &str) -> String {
+    format!(
+        "⚠️ I have lost access to <b>{}</b>: the GitHub App was removed from it, or the repository \
+         was deleted. The space is disconnected. Its pages and members are remembered: /connect \
+         brings them back.",
+        esc(repo)
+    )
+}
+
+pub fn spaces(spaces: &[Membership], can_connect: bool) -> String {
+    let mut text = String::from(if spaces.is_empty() {
+        "You have no spaces yet."
+    } else {
+        "Your spaces:\n"
+    });
+    for s in spaces {
+        let role = if s.is_owner() { "owner" } else { "member" };
+        let site = if s.disconnected {
+            "disconnected".to_string()
+        } else {
+            esc(&s.pages_base_url)
+        };
+        text.push_str(&format!("\n• <b>{}</b> — {role}\n{site}", esc(&s.name())));
+    }
+    if can_connect {
+        text.push_str("\n\n/connect — connect a repository");
+    }
+    text
+}
+
+/// Button text: plain text, not HTML.
+pub fn disconnect_button(repo: &str) -> String {
+    format!("Disconnect {repo}")
+}
+
+pub fn disconnect_confirm(repo: &str) -> String {
+    format!(
+        "Disconnect <b>{}</b>? Nobody will be able to publish or delete pages through the bot. The \
+         site stays online, and I will remember pages and members in case you connect it again.\n\n\
+         To take away my access completely, also remove the GitHub App in the repository's settings.",
+        esc(repo)
+    )
+}
+
+// --- Web pages of /connect: (title, HTML body) ---------------------------
+
+pub const WEB_EXPIRED: (&str, &str) = (
+    "This link does not work",
+    "<p>It has expired, was already used, or was opened in another browser.</p>\
+     <p>Go back to Telegram and send /connect to the bot. Nothing was connected.</p>",
+);
+pub const WEB_CANCELLED: (&str, &str) = (
+    "Cancelled",
+    "<p>You did not sign in to GitHub, so nothing was connected. To try again, send /connect to \
+     the bot.</p>",
+);
+pub const WEB_FAILED: (&str, &str) = (
+    "Something went wrong",
+    "<p>The repository was not connected. Go back to Telegram and send /connect to the bot \
+     again.</p>",
+);
+pub const WEB_DONE: (&str, &str) = (
+    "Go back to Telegram",
+    "<p>The bot has sent you the result. You can close this page.</p>",
+);
+pub const WEB_CHOOSE: (&str, &str) = (
+    "Choose a repository in Telegram",
+    "<p>The bot has sent you a list of your repositories. You can close this page.</p>",
+);
+
+/// A username is unique, a display name can be anything, so it is shown together
+/// with the id.
+pub fn web_confirm(
+    username: Option<&str>,
+    first_name: &str,
+    tg_id: i64,
+    link: &str,
+) -> (&'static str, String) {
+    let account = match username {
+        Some(u) => format!("@{}", esc(u)),
+        None => format!("{} (Telegram ID {tg_id})", esc(first_name)),
+    };
+    let body = format!(
+        "<p>Pages from this Telegram account will be published to your GitHub repository:</p>\
+         <p class=\"account\">{account}</p>\
+         <p>Continue only if this is you and you have just sent /connect to the bot. If someone \
+         sent you this link, close the page.</p>\
+         <form method=\"post\" action=\"/github/connect\">\
+         <input type=\"hidden\" name=\"t\" value=\"{}\">\
+         <button class=\"button\">It's me, continue to GitHub</button></form>\
+         <p class=\"note\">Next, GitHub asks you to sign in and to choose repositories for the \
+         bot.</p>",
+        esc(link)
+    );
+    ("Connect GitHub to Telegram", body)
+}
+
+/// `skipped` has the repositories the App can access: name, whether the user
+/// administers it.
+pub fn web_nothing_to_connect(
+    skipped: &[(String, bool)],
+    install_url: &str,
+) -> (&'static str, String) {
+    let mut body = String::from(
+        "<p>The bot sees no new repository of yours. Give it access to one made from the \
+         template.</p>",
+    );
+    if !skipped.is_empty() {
+        body.push_str("<ul>");
+        for (name, admin) in skipped.iter().take(10) {
+            let why = if *admin {
+                "already connected"
+            } else {
+                "you are not its administrator"
+            };
+            body.push_str(&format!("<li>{} — {why}</li>", esc(name)));
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str(&format!(
+        "<p><a class=\"button\" href=\"{}\">Choose repositories on GitHub</a></p>",
+        esc(install_url)
+    ));
+    ("No repository to connect", body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,7 +733,21 @@ mod tests {
     fn values_are_escaped() {
         let evil = "<b>&</b>";
         for text in [
-            greeting(evil, evil, true),
+            invite_joined(evil, evil),
+            choose_space_for(evil),
+            connected(evil, evil, false),
+            connect_no_pages(evil),
+            connect_no_workflow(evil),
+            connect_taken(evil),
+            connect_failed(evil),
+            connect_by_token(evil),
+            space_taken_over(evil),
+            space_lost(evil),
+            space_lost_owner(evil),
+            disconnect_confirm(evil),
+            web_confirm(Some(evil), "", 1, "t").1,
+            web_confirm(None, evil, 1, "t").1,
+            web_nothing_to_connect(&[(evil.into(), true)], "https://x").1,
             member_joined(evil, evil),
             remove_member_confirm(evil, evil),
             members_line(evil, false),

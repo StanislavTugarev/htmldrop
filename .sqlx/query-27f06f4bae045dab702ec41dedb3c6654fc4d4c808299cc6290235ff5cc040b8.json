@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id AS space_id, COALESCE(m.role, 'member') AS \"role!\", s.owner_tg_id,\n                  s.github_owner, s.github_repo, s.auth_kind, s.pages_base_url\n           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2\n           WHERE s.id = $1",
+  "query": "SELECT s.id AS space_id, COALESCE(m.role, 'member') AS \"role!\", s.owner_tg_id,\n                  s.github_owner, s.github_repo, s.auth_kind,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  s.disconnected_at IS NOT NULL AS \"disconnected!\"\n           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2\n           WHERE s.id = $1",
   "describe": {
     "columns": [
       {
@@ -66,6 +66,28 @@
       },
       {
         "ordinal": 6,
+        "name": "repo_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "repo_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "installation_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "installation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "pages_base_url",
         "type_info": "Text",
         "origin": {
@@ -74,6 +96,12 @@
             "name": "pages_base_url"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "disconnected!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -89,8 +117,11 @@
       false,
       false,
       false,
-      false
+      true,
+      true,
+      false,
+      null
     ]
   },
-  "hash": "6d74c9f2d457cc5d6dc749e90fcb25b083b1b4bfc0600b55eea39a945d98dec5"
+  "hash": "27f06f4bae045dab702ec41dedb3c6654fc4d4c808299cc6290235ff5cc040b8"
 }

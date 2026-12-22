@@ -19,6 +19,8 @@ const POLL_INTERVAL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// The bot adds a robots tag to a page, so it can be a bit larger than an upload.
+const ROBOTS_META_MARGIN: usize = 1024;
 /// Counted from the start of the publication, so a restart does not extend it.
 const TIMEOUT: TimeDelta = TimeDelta::minutes(10);
 
@@ -84,6 +86,7 @@ async fn try_follow(bot: &Tg, app: &App, space: &Membership, d: &Deploy) -> Resu
         &url,
         cache_buster,
         &expected,
+        app.cfg.max_html_bytes + ROBOTS_META_MARGIN,
         d.created_at + TIMEOUT,
     )
     .await;
@@ -152,12 +155,13 @@ async fn wait(
     page_url: &str,
     cache_buster: &str,
     expected: &Expected,
+    max_bytes: usize,
     deadline: DateTime<Utc>,
 ) -> bool {
     let url = format!("{page_url}?v={cache_buster}");
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
-        match matches(http, &url, expected).await {
+        match matches(http, &url, expected, max_bytes).await {
             Ok(true) => return true,
             Ok(false) => tracing::debug!(url, "page is not in the expected state yet"),
             Err(e) => tracing::debug!(error = ?e, "deploy poll request failed"),
@@ -168,21 +172,36 @@ async fn wait(
     }
 }
 
-async fn matches(http: &Client, url: &str, expected: &Expected) -> reqwest::Result<bool> {
-    let response = http.get(url).send().await?;
+/// The address may be a custom domain of somebody else's repository, so its answer
+/// can be anything: it is never kept in memory, and reading stops at `max_bytes`.
+async fn matches(
+    http: &Client,
+    url: &str,
+    expected: &Expected,
+    max_bytes: usize,
+) -> reqwest::Result<bool> {
+    let mut response = http.get(url).send().await?;
     let status = response.status();
-    Ok(match expected {
-        Expected::Gone => status == StatusCode::NOT_FOUND,
-        Expected::Content(sha256) => {
-            status == StatusCode::OK
-                && Sha256::digest(response.bytes().await?).as_slice() == sha256.as_slice()
+    let sha256 = match expected {
+        Expected::Gone => return Ok(status == StatusCode::NOT_FOUND),
+        Expected::Content(_) if status != StatusCode::OK => return Ok(false),
+        Expected::Content(sha256) => sha256,
+    };
+    let (mut hasher, mut size) = (Sha256::new(), 0);
+    while let Some(chunk) = response.chunk().await? {
+        size += chunk.len();
+        if size > max_bytes {
+            return Ok(false);
         }
-    })
+        hasher.update(&chunk);
+    }
+    Ok(hasher.finalize().as_slice() == sha256.as_slice())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn recognizes_new_old_and_deleted_pages() {
@@ -209,10 +228,32 @@ mod tests {
         ] {
             let url = format!("{base}/{path}/?v=1");
             assert_eq!(
-                matches(&http, &url, &expected).await.unwrap(),
+                matches(&http, &url, &expected, 100).await.unwrap(),
                 result,
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stops_reading_an_endless_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let start = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+            socket.write_all(start.as_bytes()).await.unwrap();
+            let (chunk, mut sent) = ([b'x'; 1 << 16], 0);
+            // Ends only when the bot hangs up.
+            while socket.write_all(&chunk).await.is_ok() {
+                sent += chunk.len();
+            }
+            sent
+        });
+        let expected = Expected::Content(vec![0; 32]);
+        let result = matches(&Client::new(), &url, &expected, 1 << 20).await;
+        assert!(!result.unwrap());
+        // Something is always on the way in socket buffers.
+        assert!(server.await.unwrap() < 50 << 20);
     }
 }

@@ -25,6 +25,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::config::{BotMode, Config};
+use crate::connect;
 use crate::db::{self, InviteOutcome, Membership};
 use crate::manage;
 use crate::texts;
@@ -49,10 +50,11 @@ pub struct App {
 const INVITE_TTL_DAYS: i64 = 7;
 const INVITE_MAX_USES_LIMIT: i32 = 100;
 
-pub async fn set_commands(bot: &Tg) -> Result<()> {
+pub async fn set_commands(bot: &Tg, can_connect: bool) -> Result<()> {
     bot.set_my_commands(
         texts::COMMANDS
             .iter()
+            .filter(|(command, _)| can_connect || *command != "connect")
             .map(|(command, description)| BotCommand::new(*command, *description))
             .collect::<Vec<_>>(),
     )
@@ -110,6 +112,10 @@ where
     let stop_updates = updates.stop_token();
     let (stop_http, http_stopped) = mk_stop_token();
     let router = router.route("/health", get(|| async { "ok" }));
+    let router = match app.cfg.github_app {
+        Some(_) => router.merge(connect::router(bot.clone(), app.clone())),
+        None => router,
+    };
     let http = async {
         axum::serve(tcp, router)
             .with_graceful_shutdown(http_stopped)
@@ -224,17 +230,29 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         }
     }
 
-    let memberships = db::memberships(&app.db, tg_id).await?;
-    let Some(current) = memberships.first() else {
+    let all = db::memberships(&app.db, tg_id).await?;
+    let can_connect = app.cfg.can_connect(tg_id);
+    if all.is_empty() && !can_connect {
         bot.send_message(msg.chat.id, texts::ACCESS_DENIED).await?;
         return Ok(());
-    };
+    }
     db::refresh_user(&app.db, tg_id, user.username.as_deref(), &user.first_name).await?;
-    // Phase 1 has a single space; phase 2 will ask which one to use.
-    let owned = memberships.iter().find(|m| m.is_owner());
+
+    let command = cmd.as_ref().map(|c| (c.name.as_str(), c.arg));
+    match command {
+        Some(("connect", _)) => return connect::on_connect(bot, msg.chat.id, user, app).await,
+        Some(("spaces", _)) => return connect::on_spaces(bot, msg.chat.id, tg_id, app).await,
+        _ => {}
+    }
+    let spaces: Vec<Membership> = all.into_iter().filter(|s| !s.disconnected).collect();
+    if spaces.is_empty() {
+        bot.send_message(msg.chat.id, texts::no_spaces(can_connect))
+            .await?;
+        return Ok(());
+    }
 
     if let Some(doc) = msg.document() {
-        return upload::on_document(bot, msg, doc, tg_id, current, app).await;
+        return upload::on_document(bot, msg, doc, tg_id, &spaces, app).await;
     }
     if let (None, Some(text)) = (&cmd, msg.text()) {
         if upload::on_text(bot, msg, tg_id, text, app).await? {
@@ -242,36 +260,70 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         }
     }
 
-    let reply = match cmd.as_ref().map(|c| (c.name.as_str(), c.arg)) {
-        Some(("start", _)) => {
-            texts::greeting(&current.name(), &current.pages_base_url, current.is_owner())
-        }
-        Some(("help", _)) => texts::help(current.is_owner()),
+    // Commands about one space ask which one if there are several.
+    let owned: Vec<&Membership> = spaces.iter().filter(|m| m.is_owner()).collect();
+    let is_owner = !owned.is_empty();
+    let reply = match command {
+        Some(("start", _)) => texts::greeting(&spaces, is_owner, can_connect),
+        Some(("help", _)) => texts::help(is_owner, can_connect),
         Some(("list", _)) => {
-            return manage::on_list(bot, msg.chat.id, current, tg_id, app).await;
+            if let [space] = &spaces[..] {
+                return manage::on_list(bot, msg.chat.id, space, tg_id, app).await;
+            }
+            return choose_space(bot, msg.chat.id, &spaces, manage::list_callback).await;
         }
         Some(("delete", arg)) => {
-            return manage::on_delete_command(bot, msg.chat.id, current, tg_id, arg, app).await;
+            return manage::on_delete_command(bot, msg.chat.id, &spaces, tg_id, arg, app).await;
         }
-        Some(("invite", arg)) => match owned {
-            Some(space) => create_invite(space, tg_id, arg, app).await?,
-            None => texts::OWNER_ONLY.to_string(),
+        Some(("invite", arg)) => match (&owned[..], parse_max_uses(arg)) {
+            ([], _) => texts::OWNER_ONLY.to_string(),
+            (_, None) => texts::invite_usage(INVITE_MAX_USES_LIMIT),
+            ([space], Some(max_uses)) => create_invite(space, tg_id, max_uses, app).await?,
+            (_, Some(max_uses)) => {
+                let data = |s: &Membership| format!("{CB_INVITE}{}:{max_uses}", s.space_id);
+                return choose_space(bot, msg.chat.id, owned, data).await;
+            }
         },
-        Some(("members", _)) => match owned {
-            Some(space) => {
+        Some(("members", _)) => match &owned[..] {
+            [] => texts::OWNER_ONLY.to_string(),
+            [space] => {
                 let (text, keyboard) = members_view(space, app).await?;
                 bot.send_message(msg.chat.id, text)
                     .reply_markup(keyboard)
                     .await?;
                 return Ok(());
             }
-            None => texts::OWNER_ONLY.to_string(),
+            _ => {
+                let data = |s: &Membership| format!("{CB_MEMBERS}{}", s.space_id);
+                return choose_space(bot, msg.chat.id, owned, data).await;
+            }
         },
         Some(_) => texts::UNKNOWN_COMMAND.to_string(),
-        None => texts::help(current.is_owner()),
+        None => texts::help(is_owner, can_connect),
     };
     bot.send_message(msg.chat.id, reply).await?;
     Ok(())
+}
+
+/// Asks which space a command is about. The answer replaces the question.
+async fn choose_space<'a>(
+    bot: &Tg,
+    chat_id: ChatId,
+    spaces: impl IntoIterator<Item = &'a Membership>,
+    data: impl Fn(&Membership) -> String,
+) -> Result<()> {
+    bot.send_message(chat_id, texts::CHOOSE_SPACE)
+        .reply_markup(space_buttons(spaces, data))
+        .await?;
+    Ok(())
+}
+
+pub fn space_buttons<'a>(
+    spaces: impl IntoIterator<Item = &'a Membership>,
+    data: impl Fn(&Membership) -> String,
+) -> InlineKeyboardMarkup {
+    let button = |s| vec![InlineKeyboardButton::callback(Membership::name(s), data(s))];
+    InlineKeyboardMarkup::new(spaces.into_iter().map(button))
 }
 
 async fn accept_invite(
@@ -293,9 +345,7 @@ async fn accept_invite(
     let reply = match &outcome {
         InviteOutcome::Invalid => texts::INVITE_INVALID.to_string(),
         InviteOutcome::AlreadyMember(m) => texts::invite_already_member(&m.name()),
-        InviteOutcome::Joined(m) => {
-            texts::invite_joined(&m.name(), &m.pages_base_url, m.is_owner())
-        }
+        InviteOutcome::Joined(m) => texts::invite_joined(&m.name(), &m.pages_base_url),
     };
     bot.send_message(msg.chat.id, reply).await?;
 
@@ -311,7 +361,7 @@ async fn accept_invite(
     Ok(())
 }
 
-fn random_code(len: usize) -> String {
+pub fn random_code(len: usize) -> String {
     rand::rng()
         .sample_iter(Alphanumeric)
         .take(len)
@@ -319,15 +369,15 @@ fn random_code(len: usize) -> String {
         .collect()
 }
 
-async fn create_invite(space: &Membership, tg_id: i64, arg: &str, app: &App) -> Result<String> {
-    let max_uses = if arg.is_empty() {
-        1
-    } else {
-        match arg.parse::<i32>() {
-            Ok(n) if (1..=INVITE_MAX_USES_LIMIT).contains(&n) => n,
-            _ => return Ok(texts::invite_usage(INVITE_MAX_USES_LIMIT)),
-        }
-    };
+fn parse_max_uses(arg: &str) -> Option<i32> {
+    if arg.is_empty() {
+        return Some(1);
+    }
+    let n = arg.parse().ok()?;
+    (1..=INVITE_MAX_USES_LIMIT).contains(&n).then_some(n)
+}
+
+async fn create_invite(space: &Membership, tg_id: i64, max_uses: i32, app: &App) -> Result<String> {
     let code = random_code(20);
     let expires_at = Utc::now() + Duration::days(INVITE_TTL_DAYS);
     db::create_invite(&app.db, &code, space.space_id, tg_id, expires_at, max_uses).await?;
@@ -343,6 +393,7 @@ async fn create_invite(space: &Membership, tg_id: i64, arg: &str, app: &App) -> 
 }
 
 // Callback data prefixes. Payloads are ids only, never user data.
+const CB_INVITE: &str = "inv:"; // inv:<space>:<uses>: create an invite
 const CB_MEMBERS: &str = "mls:"; // mls:<space>: show the member list
 const CB_REMOVE_ASK: &str = "mra:"; // mra:<space>:<tg_id>: ask to confirm removal
 const CB_REMOVE_MEMBER: &str = "mrm:"; // mrm:<space>:<tg_id>: confirmed removal
@@ -378,6 +429,13 @@ async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
     if manage::is_manage_callback(data) {
         return manage::on_callback(bot, q, data, app).await;
     }
+    if connect::is_connect_callback(data) {
+        return connect::on_callback(bot, q, data, app).await;
+    }
+    if let Some(payload) = data.strip_prefix(CB_INVITE) {
+        let (space_id, max_uses) = payload.split_once(':').context("malformed callback data")?;
+        return invite_callback(bot, q, app, space_id.parse()?, max_uses).await;
+    }
     if let Some(payload) = data.strip_prefix(CB_MEMBERS) {
         return member_callback(bot, q, app, payload.parse()?, None, false).await;
     }
@@ -390,6 +448,29 @@ async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
         return member_callback(bot, q, app, space_id, Some(target), true).await;
     }
     bot.answer_callback_query(q.id.clone()).await?;
+    Ok(())
+}
+
+async fn invite_callback(
+    bot: &Tg,
+    q: &CallbackQuery,
+    app: &App,
+    space_id: Uuid,
+    max_uses: &str,
+) -> Result<()> {
+    let tg_id = tg_id(&q.from)?;
+    let max_uses = parse_max_uses(max_uses).context("malformed number of uses")?;
+    let space = db::membership(&app.db, space_id, tg_id).await?;
+    let (Some(space), Some(message)) = (space.filter(|s| s.is_owner()), &q.message) else {
+        bot.answer_callback_query(q.id.clone())
+            .text(texts::OWNER_ONLY)
+            .await?;
+        return Ok(());
+    };
+    bot.answer_callback_query(q.id.clone()).await?;
+    let text = create_invite(&space, tg_id, max_uses, app).await?;
+    bot.edit_message_text(message.chat().id, message.id(), text)
+        .await?;
     Ok(())
 }
 
