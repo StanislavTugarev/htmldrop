@@ -1,18 +1,30 @@
 //! Telegram update handling.
 
+use std::collections::HashSet;
+use std::fmt::Debug;
+use std::future::Future;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use axum::routing::get;
+use axum::Router;
 use chrono::{Duration, Utc};
 use rand::distr::Alphanumeric;
 use rand::RngExt;
 use sqlx::PgPool;
 use teloxide::adaptors::DefaultParseMode;
+use teloxide::error_handlers::LoggingErrorHandler;
 use teloxide::prelude::*;
-use teloxide::types::{BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User};
+use teloxide::stop::mk_stop_token;
+use teloxide::types::{
+    AllowedUpdate, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User,
+};
+use teloxide::update_listeners::{polling_default, webhooks, UpdateListener};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::config::Config;
+use crate::config::{BotMode, Config};
 use crate::db::{self, InviteOutcome, Membership};
 use crate::manage;
 use crate::texts;
@@ -27,6 +39,11 @@ pub struct App {
     pub cfg: Arc<Config>,
     /// For polling published pages only.
     pub http: reqwest::Client,
+    /// Held for reading by work that a shutdown must not cut in half, such as
+    /// committing a page. Shutdown waits for the write lock.
+    pub busy: Arc<RwLock<()>>,
+    /// Publications whose deploy this process waits for, or has waited for.
+    pub followed: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 const INVITE_TTL_DAYS: i64 = 7;
@@ -43,17 +60,95 @@ pub async fn set_commands(bot: &Tg) -> Result<()> {
     Ok(())
 }
 
-/// Runs the update dispatcher until it is stopped (Ctrl-C).
-pub async fn run(bot: Tg, app: App) {
+/// How long a shutdown may take. Cloud Run kills the process 10 seconds after SIGTERM.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(9);
+
+/// Serves HTTP on `tcp` and handles updates until `shutdown` resolves, then
+/// finishes the work in progress. Waiting for a deploy is not finished here: the
+/// next process resumes it, see `deploy::resume`.
+pub async fn run(
+    bot: Tg,
+    app: App,
+    tcp: TcpListener,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    match &app.cfg.bot_mode {
+        BotMode::Polling => {
+            let updates = polling_default(bot.clone()).await;
+            serve(bot, app, updates, Router::new(), tcp, shutdown).await
+        }
+        BotMode::Webhook(webhook) => {
+            // Not `axum_to_router`: it deletes the webhook when it stops. On Cloud
+            // Run the bot would then never wake up after scaling to zero, and in a
+            // rollout the old instance would delete the webhook of the new one.
+            let options = webhooks::Options::new(tcp.local_addr()?, webhook.url.clone())
+                .secret_token(webhook.secret.clone());
+            let (updates, _, router) = webhooks::axum_no_setup(options);
+            bot.set_webhook(webhook.url.clone())
+                .secret_token(webhook.secret.clone())
+                .allowed_updates([AllowedUpdate::Message, AllowedUpdate::CallbackQuery])
+                .await
+                .context("calling Telegram setWebhook")?;
+            tracing::info!(url = %webhook.url, "webhook registered");
+            serve(bot, app, updates, router, tcp, shutdown).await
+        }
+    }
+}
+
+async fn serve<L>(
+    bot: Tg,
+    app: App,
+    mut updates: L,
+    router: Router,
+    tcp: TcpListener,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()>
+where
+    L: UpdateListener + Send,
+    L::Err: Debug + Send,
+{
+    let stop_updates = updates.stop_token();
+    let (stop_http, http_stopped) = mk_stop_token();
+    let router = router.route("/healthz", get(|| async { "ok" }));
+    let http = async {
+        axum::serve(tcp, router)
+            .with_graceful_shutdown(http_stopped)
+            .await
+            .context("http server failed")
+    };
+
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(on_message))
         .branch(Update::filter_callback_query().endpoint(on_callback));
-    Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![app])
-        .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
+    let mut dispatcher = Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![app.clone()])
+        .build();
+    let updates = async {
+        let on_error = LoggingErrorHandler::with_custom_text("update listener failed");
+        dispatcher.dispatch_with_listener(updates, on_error).await;
+        Ok(())
+    };
+
+    let work = async { tokio::try_join!(http, updates) };
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => {
+            result?;
+            bail!("stopped without a shutdown signal");
+        }
+        () = shutdown => tracing::info!("shutting down"),
+    }
+    stop_updates.stop();
+    stop_http.stop();
+    let finish = async {
+        work.await?;
+        drop(app.busy.write().await);
+        Ok(())
+    };
+    match tokio::time::timeout(SHUTDOWN_GRACE, finish).await {
+        Ok(result) => result,
+        Err(_) => bail!("shutdown took too long, some work may be unfinished"),
+    }
 }
 
 async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {

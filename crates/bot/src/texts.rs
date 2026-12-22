@@ -320,9 +320,10 @@ pub fn deployed(title: &str, url: &str, navigator_url: Option<&str>) -> String {
     )
 }
 
-pub fn deploy_timeout(pr_number: u64, actions_url: &str, url: &str) -> String {
+pub fn deploy_timeout(pr_number: Option<i32>, actions_url: &str, url: &str) -> String {
+    let pr = pr_number.map_or("The PR".to_string(), |n| format!("PR #{n}"));
     format!(
-        "⚠️ PR #{pr_number} is merged, but the deploy was not confirmed within 10 minutes. \
+        "⚠️ {pr} is merged, but the deploy was not confirmed within 10 minutes. \
          Check the Actions tab: {}\n\nPage address: {}",
         esc(actions_url),
         esc(url)

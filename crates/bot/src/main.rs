@@ -13,10 +13,10 @@ mod upload;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use axum::{routing::get, Router};
+use anyhow::{Context, Result};
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
+use tokio::signal::unix::{signal, SignalKind};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{BotMode, Config};
@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
         Err(e) => return Err(e).context("reading .env"),
     }
     let cfg = Config::from_env()?;
-    init_logging(cfg.bot_mode);
+    init_logging(&cfg.bot_mode);
 
     let db = db::connect(&cfg.database_url).await?;
     tracing::info!("database ready, migrations applied");
@@ -45,11 +45,6 @@ async fn main() -> Result<()> {
         None => tracing::warn!("BOOTSTRAP_* not set: no space exists, nobody can use the bot"),
     }
 
-    if cfg.bot_mode == BotMode::Webhook {
-        bail!("BOT_MODE=webhook is not implemented yet (stage M4); use BOT_MODE=polling");
-    }
-
-    let router = Router::new().route("/healthz", get(|| async { "ok" }));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port))
         .await
         .with_context(|| format!("binding 0.0.0.0:{}", cfg.port))?;
@@ -73,21 +68,32 @@ async fn main() -> Result<()> {
         bot_username,
         cfg: Arc::new(cfg),
         http,
+        busy: Arc::default(),
+        followed: Arc::default(),
     };
-    tokio::select! {
-        res = axum::serve(listener, router) => res.context("http server failed")?,
-        () = telegram::run(bot, app) => tracing::info!("dispatcher stopped"),
-    }
+
+    // Ctrl-C locally, SIGTERM from Cloud Run.
+    let mut interrupt = signal(SignalKind::interrupt()).context("listening for SIGINT")?;
+    let mut terminate = signal(SignalKind::terminate()).context("listening for SIGTERM")?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    };
+    tokio::spawn(deploy::resume(bot.clone(), app.clone()));
+    telegram::run(bot, app, listener, shutdown).await?;
+    tracing::info!("stopped");
     Ok(())
 }
 
 /// JSON logs in webhook (production) mode, human-readable text locally.
-fn init_logging(mode: BotMode) {
+fn init_logging(mode: &BotMode) {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn"));
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
     match mode {
-        BotMode::Webhook => builder.json().init(),
+        BotMode::Webhook(_) => builder.json().init(),
         BotMode::Polling => builder.init(),
     }
 }

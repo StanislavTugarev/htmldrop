@@ -3,22 +3,23 @@
 //! `Config` deliberately does not implement `Debug`: it holds secrets.
 
 use anyhow::{bail, Context, Result};
+use reqwest::Url;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BotMode {
     Polling,
-    Webhook,
+    Webhook(Webhook),
+}
+
+pub struct Webhook {
+    /// Where Telegram sends updates: `<PUBLIC_BASE_URL>/telegram`.
+    pub url: Url,
+    /// Telegram repeats it in a header of every request. Never logged.
+    pub secret: String,
 }
 
 pub struct Config {
     pub bot_mode: BotMode,
     pub telegram_bot_token: String,
-    // The two fields below are used from M4 (webhook) on; they are parsed now
-    // so that a bad env fails at startup.
-    #[allow(dead_code)]
-    pub telegram_webhook_secret: Option<String>,
-    #[allow(dead_code)]
-    pub public_base_url: Option<String>,
     pub database_url: String,
     pub port: u16,
     pub max_html_bytes: usize,
@@ -68,7 +69,10 @@ impl Config {
 
         let bot_mode = match parsed("BOT_MODE", "polling").as_str() {
             "polling" => BotMode::Polling,
-            "webhook" => BotMode::Webhook,
+            "webhook" => BotMode::Webhook(Webhook {
+                url: webhook_url(&required("PUBLIC_BASE_URL")?)?,
+                secret: webhook_secret(required("TELEGRAM_WEBHOOK_SECRET")?)?,
+            }),
             other => bail!("BOT_MODE must be 'polling' or 'webhook', got '{other}'"),
         };
 
@@ -109,8 +113,6 @@ impl Config {
         Ok(Config {
             bot_mode,
             telegram_bot_token: required("TELEGRAM_BOT_TOKEN")?,
-            telegram_webhook_secret: get("TELEGRAM_WEBHOOK_SECRET"),
-            public_base_url: get("PUBLIC_BASE_URL").map(|u| u.trim_end_matches('/').to_string()),
             database_url: required("DATABASE_URL")?,
             port,
             max_html_bytes,
@@ -119,6 +121,24 @@ impl Config {
             bootstrap,
         })
     }
+}
+
+fn webhook_url(base: &str) -> Result<Url> {
+    let url = format!("{}/telegram", base.trim_end_matches('/'));
+    let url = Url::parse(&url).context("PUBLIC_BASE_URL must be a URL")?;
+    if url.scheme() != "https" {
+        bail!("PUBLIC_BASE_URL must start with https://, Telegram requires it");
+    }
+    Ok(url)
+}
+
+/// Checks Telegram's rules for `secret_token`. The value stays out of the error.
+fn webhook_secret(secret: String) -> Result<String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    if secret.len() > 256 || !secret.chars().all(allowed) {
+        bail!("TELEGRAM_WEBHOOK_SECRET must be 1-256 characters of A-Z, a-z, 0-9, '_' and '-'");
+    }
+    Ok(secret)
 }
 
 #[cfg(test)]
@@ -147,7 +167,7 @@ pub mod tests {
     #[test]
     fn defaults() {
         let c = cfg(&BASE).unwrap();
-        assert!(c.bot_mode == BotMode::Polling);
+        assert!(matches!(c.bot_mode, BotMode::Polling));
         assert_eq!(c.port, 8080);
         assert_eq!(c.max_html_bytes, 5 * 1024 * 1024);
         assert_eq!(c.rate_limit_per_hour, 20);
@@ -198,6 +218,30 @@ pub mod tests {
         assert!(cfg(&pairs).is_err());
         pairs[4] = ("BOOTSTRAP_GITHUB_REPO", "my.pages-2_x");
         assert!(cfg(&pairs).is_ok());
+    }
+
+    #[test]
+    fn webhook_mode_needs_an_https_url_and_a_valid_secret() {
+        let with = |url: &str, secret: &str| {
+            let mut pairs = BASE.to_vec();
+            pairs.push(("BOT_MODE", "webhook"));
+            pairs.push(("PUBLIC_BASE_URL", url));
+            pairs.push(("TELEGRAM_WEBHOOK_SECRET", secret));
+            cfg(&pairs)
+        };
+        let ok = with("https://bot.example/", "s3cret_-").unwrap();
+        let BotMode::Webhook(w) = ok.bot_mode else {
+            panic!("expected webhook mode");
+        };
+        assert_eq!(w.url.as_str(), "https://bot.example/telegram");
+        assert_eq!(w.secret, "s3cret_-");
+
+        assert!(with("", "s").is_err());
+        assert!(with("https://bot.example", "").is_err());
+        assert!(with("http://bot.example", "s").is_err());
+        assert!(with("bot.example", "s").is_err());
+        let err = with("https://bot.example", "top secret").err().unwrap();
+        assert!(!format!("{err:#}").contains("top secret"), "{err:#}");
     }
 
     #[test]

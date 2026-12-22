@@ -13,11 +13,17 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use sqlx::PgPool;
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
+use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
-use crate::config::tests::test_config;
+use crate::config::{tests::test_config, BotMode, Config, Webhook};
 use crate::db::{self, tests::*};
+use crate::deploy;
 use crate::telegram::{self, App};
 
 /// Repository files: path → content.
@@ -33,6 +39,8 @@ struct Fake {
     chats: HashMap<i64, BTreeMap<i64, (String, Value)>>,
     /// Per chat: every text ever sent, edited in, or shown as an alert.
     log: HashMap<i64, Vec<String>>,
+    /// (url, secret) of the registered webhook.
+    webhook: Option<(String, String)>,
     // GitHub
     blobs: Vec<String>,
     trees: Vec<Files>,
@@ -42,6 +50,7 @@ struct Fake {
     // Pages
     site: Files,
     deploys_broken: bool,
+    slow_merges: bool,
 }
 
 #[derive(Clone)]
@@ -55,13 +64,17 @@ impl World {
 
 async fn serve(State(w): State<World>, method: Method, uri: Uri, body: Bytes) -> Response {
     let path = uri.path().to_string();
-    let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let json_body = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| multipart_fields(&String::from_utf8_lossy(&body)));
     if let Some(page) = path.strip_prefix("/site/") {
         return w.lock().serve_page(page.trim_end_matches('/'));
     }
     if let Some(route) = path.strip_prefix("/repos/") {
         // Skip owner and repository.
         let route = route.splitn(3, '/').nth(2).unwrap_or("");
+        if route.ends_with("/merge") && w.lock().slow_merges {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         return w.lock().github(&method, route, &json_body);
     }
     if let Some(file) = path.strip_prefix("/file/bot1:TEST/") {
@@ -73,6 +86,16 @@ async fn serve(State(w): State<World>, method: Method, uri: Uri, body: Bytes) ->
     }
     let result = w.lock().telegram(api_method, &json_body);
     Json(json!({ "ok": true, "result": result })).into_response()
+}
+
+/// Fields of a multipart form, which teloxide uses for `setWebhook`.
+fn multipart_fields(body: &str) -> Value {
+    let fields = body.split("name=\"").skip(1).filter_map(|part| {
+        let (name, rest) = part.split_once('"')?;
+        let value = rest.split_once("\r\n\r\n")?.1.split("\r\n--").next()?;
+        Some((name.to_string(), Value::from(value)))
+    });
+    Value::Object(fields.collect())
 }
 
 impl Fake {
@@ -125,7 +148,15 @@ impl Fake {
             "GetWebhookInfo" => {
                 json!({ "url": "", "has_custom_certificate": false, "pending_update_count": 0 })
             }
-            "DeleteWebhook" => json!(true),
+            "SetWebhook" => {
+                let field = |k: &str| body[k].as_str().unwrap().to_string();
+                self.webhook = Some((field("url"), field("secret_token")));
+                json!(true)
+            }
+            "DeleteWebhook" => {
+                self.webhook = None;
+                json!(true)
+            }
             other => panic!("unexpected Telegram method {other}"),
         }
     }
@@ -209,6 +240,12 @@ impl Fake {
         if !self.deploys_broken {
             self.site = self.main().clone();
         }
+    }
+
+    /// Someone re-runs the failed deploy.
+    fn fix_deploys(&mut self) {
+        self.deploys_broken = false;
+        self.deploy();
     }
 
     fn serve_page(&self, dir: &str) -> Response {
@@ -336,11 +373,12 @@ impl Person {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_people_share_a_space() {
-    let Some(pool) = test_pool().await else {
-        return;
-    };
+fn database_url() -> String {
+    std::env::var("TEST_DATABASE_URL").unwrap()
+}
+
+/// Starts the fake services and creates a space owned by `owner`.
+async fn start_world(pool: &PgPool) -> (World, Person, Config) {
     let world = World(Arc::default());
     {
         let mut w = world.lock();
@@ -348,32 +386,120 @@ async fn two_people_share_a_space() {
         w.commits.push(0);
         w.branches.insert("main".into(), 0);
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let router = axum::Router::new()
         .fallback(serve)
         .with_state(world.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let mut olga = Person::new("Olga", &world);
-    let mut max = Person::new("Max", &world);
-
+    let olga = Person::new("Olga", &world);
     let mut space = bootstrap_cfg(olga.id);
     space.pages_base_url = format!("{address}/site");
-    db::bootstrap(&pool, &space).await.unwrap();
+    db::bootstrap(pool, &space).await.unwrap();
     let mut cfg = test_config();
-    cfg.github_api_url = address.clone();
+    cfg.github_api_url = address;
     cfg.bootstrap = Some(space);
-    let app = App {
-        db: pool,
-        bot_username: "htmldrop_bot".into(),
-        cfg: Arc::new(cfg),
-        http: reqwest::Client::new(),
+    (world, olga, cfg)
+}
+
+/// A running bot process. It has its own runtime, so that stopping it also kills
+/// its background tasks, like the end of a real process.
+struct Process {
+    address: String,
+    stop: Option<oneshot::Sender<()>>,
+    running: JoinHandle<anyhow::Result<()>>,
+    runtime: Option<Runtime>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl Process {
+    async fn start(database_url: &str, cfg: &Arc<Config>, resume: bool) -> Process {
+        let runtime = Runtime::new().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (bound, address) = oneshot::channel();
+        let (database_url, cfg) = (database_url.to_string(), cfg.clone());
+        let running = runtime.spawn(async move {
+            let tcp = TcpListener::bind("127.0.0.1:0").await?;
+            let address = format!("http://{}", tcp.local_addr()?);
+            let bot = Bot::new("1:TEST")
+                .set_api_url(cfg.github_api_url.parse()?)
+                .parse_mode(ParseMode::Html);
+            let app = App {
+                db: db::connect(&database_url).await?,
+                bot_username: "htmldrop_bot".into(),
+                cfg,
+                http: reqwest::Client::new(),
+                busy: Arc::default(),
+                followed: Arc::default(),
+            };
+            if resume {
+                tokio::spawn(deploy::resume(bot.clone(), app.clone()));
+            }
+            bound.send(address).unwrap();
+            let shutdown = async {
+                stopped.await.ok();
+            };
+            telegram::run(bot, app, tcp, shutdown).await
+        });
+        let address = address.await.unwrap();
+        // The port is open already, so this waits until requests are served.
+        let health = reqwest::get(format!("{address}/healthz")).await.unwrap();
+        assert_eq!(health.text().await.unwrap(), "ok");
+        Process {
+            address,
+            stop: Some(stop),
+            running,
+            runtime: Some(runtime),
+        }
+    }
+
+    async fn post(&self, update: &Value, secret: &str) -> StatusCode {
+        reqwest::Client::new()
+            .post(format!("{}/telegram", self.address))
+            .header("X-Telegram-Bot-Api-Secret-Token", secret)
+            .body(update.to_string())
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Webhook mode: sends the queued updates the way Telegram does.
+    async fn deliver(&self, world: &World) {
+        let (updates, secret) = {
+            let mut w = world.lock();
+            let secret = w.webhook.clone().expect("webhook is registered").1;
+            (std::mem::take(&mut w.updates), secret)
+        };
+        for update in updates {
+            assert_eq!(self.post(&update, &secret).await, StatusCode::OK);
+        }
+    }
+
+    /// Sends the shutdown signal and waits for a clean exit.
+    async fn stop(mut self) {
+        self.stop.take().unwrap().send(()).unwrap();
+        (&mut self.running).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_people_share_a_space() {
+    let Some(pool) = test_pool().await else {
+        return;
     };
-    let bot = Bot::new("1:TEST")
-        .set_api_url(address.parse().unwrap())
-        .parse_mode(ParseMode::Html);
-    let running = tokio::spawn(telegram::run(bot, app));
+    let (world, mut olga, cfg) = start_world(&pool).await;
+    let mut max = Person::new("Max", &world);
+    // No resuming: the test database is shared with other tests.
+    let bot = Process::start(&database_url(), &Arc::new(cfg), false).await;
 
     // Max is a stranger until he opens Olga's invite; the link works once.
     max.say("/list");
@@ -450,11 +576,7 @@ async fn two_people_share_a_space() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(olga.unread(), Vec::<String>::new(), "claimed too early");
     assert_eq!(reqwest::get(&url).await.unwrap().status(), StatusCode::OK);
-    {
-        let mut w = world.lock();
-        w.deploys_broken = false;
-        w.deploy();
-    }
+    world.lock().fix_deploys();
     olga.expect("no longer opens on the site").await;
     assert_eq!(
         reqwest::get(&url).await.unwrap().status(),
@@ -475,6 +597,9 @@ async fn two_people_share_a_space() {
     max.say(&format!("/start {code}"));
     max.expect("invite is not valid").await;
 
+    assert!(!bot.running.is_finished(), "the bot keeps running");
+    bot.stop().await;
+
     let w = world.lock();
     let titles: Vec<_> = w.pulls.iter().map(|(title, _)| title.as_str()).collect();
     assert_eq!(
@@ -490,6 +615,115 @@ async fn two_people_share_a_space() {
     assert_eq!(w.branches.len(), 1, "merged branches are deleted");
     let files: Vec<_> = w.main().keys().collect();
     assert_eq!(files, ["pages/rules/index.html", "pages/rules/meta.json"]);
-    assert!(!running.is_finished(), "the dispatcher keeps running");
-    running.abort();
+}
+
+/// Webhook mode as on Cloud Run: instances come and go, and a new one finishes
+/// what the previous one was waiting for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_bot_survives_restarts() {
+    // A database of its own: resuming picks up unfinished deploys of every space.
+    let Some(admin) = test_pool().await else {
+        return;
+    };
+    let name = format!("htmldrop_e2e_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url: reqwest::Url = database_url().parse().unwrap();
+    url.set_path(&name);
+    let pool = db::connect(url.as_str()).await.unwrap();
+
+    let (world, mut olga, mut cfg) = start_world(&pool).await;
+    let mut max = Person::new("Max", &world);
+    cfg.bot_mode = BotMode::Webhook(Webhook {
+        url: "https://bot.example/telegram".parse().unwrap(),
+        secret: "s3cret".into(),
+    });
+    let cfg = Arc::new(cfg);
+    let first = Process::start(url.as_str(), &cfg, true).await;
+
+    // Only Telegram knows the secret.
+    for secret in ["wrong", "s3cre"] {
+        let status = first.post(&json!({ "update_id": 1 }), secret).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret:?}");
+    }
+    olga.say("/invite");
+    first.deliver(&world).await;
+    let invite = olga.expect("start=inv_").await;
+    max.say(&format!(
+        "/start {}",
+        invite.rsplit("start=").next().unwrap()
+    ));
+    first.deliver(&world).await;
+    max.expect("You were added").await;
+    olga.expect("Max joined").await;
+    max.send_page("Trip", "by Max");
+    first.deliver(&world).await;
+    max.expect("/site/trip/").await;
+
+    // Stopped in the middle of a merge, the bot finishes it. Nobody waits for
+    // the deploy now, but Telegram still knows where to send updates.
+    {
+        let mut w = world.lock();
+        w.slow_merges = true;
+        w.deploys_broken = true;
+    }
+    max.press("Publish");
+    first.deliver(&world).await;
+    max.expect("Publishing").await;
+    first.stop().await;
+    assert!(world.lock().main().contains_key("pages/trip/index.html"));
+    max.expect("waiting for the GitHub Pages deploy").await;
+    let webhook = world.lock().webhook.clone();
+    let expected = ("https://bot.example/telegram".into(), "s3cret".into());
+    assert_eq!(webhook, Some(expected));
+
+    // Two instances take over at once, as in a rollout; only one reports.
+    let second = Process::start(url.as_str(), &cfg, true).await;
+    let third = Process::start(url.as_str(), &cfg, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(max.unread(), Vec::<String>::new(), "claimed too early");
+    world.lock().fix_deploys();
+    max.expect("Done").await;
+    olga.expect("Max published a page").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(max.unread(), Vec::<String>::new());
+    assert_eq!(olga.unread(), Vec::<String>::new());
+    second.stop().await;
+
+    // A deletion is resumed too.
+    world.lock().deploys_broken = true;
+    olga.press("Take down");
+    third.deliver(&world).await;
+    olga.expect("stays in the repository's git history").await;
+    olga.press("Yes, delete");
+    third.deliver(&world).await;
+    olga.expect("waiting for it to disappear").await;
+    third.stop().await;
+    let fourth = Process::start(url.as_str(), &cfg, true).await;
+    world.lock().fix_deploys();
+    olga.expect("no longer opens on the site").await;
+
+    // The old instance merges a page when the new one is already running.
+    world.lock().deploys_broken = true;
+    olga.send_page("Rules", "by Olga");
+    fourth.deliver(&world).await;
+    olga.expect("/site/rules/").await;
+    let fifth = Process::start(url.as_str(), &cfg, true).await;
+    olga.press("Publish");
+    fourth.deliver(&world).await;
+    olga.expect("waiting for the GitHub Pages deploy").await;
+    fourth.stop().await;
+    world.lock().fix_deploys();
+    olga.expect("Done").await;
+    fifth.stop().await;
+
+    drop(pool);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }

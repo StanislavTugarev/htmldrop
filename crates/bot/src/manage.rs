@@ -7,7 +7,7 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use uuid::Uuid;
 
-use crate::db::{self, Membership, Page};
+use crate::db::{self, Deploy, Membership, NewPublication, Page};
 use crate::deploy;
 use crate::github::{self, Change, FileChange};
 use crate::page::random_id;
@@ -256,9 +256,14 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             bot.edit_message_text(chat_id, message_id, texts::deleting(&page.title))
                 .await
                 .ok();
+            let busy = app.busy.clone().read_owned().await;
             let (bot, app) = (bot.clone(), app.clone());
             tokio::spawn(async move {
-                run_delete(&bot, &app, page, space, tg_id, chat_id, message_id).await;
+                let merged = run_delete(&bot, &app, page, &space, tg_id, chat_id, message_id).await;
+                drop(busy);
+                if let Some(deploy) = merged {
+                    deploy::follow(&bot, &app, &space, &deploy).await;
+                }
             });
         }
         _ => {
@@ -268,89 +273,69 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     Ok(())
 }
 
+/// Deletes the page and shows the outcome. Returns the deploy to wait for: the
+/// files are removed by then, but a failed deploy would keep the page online.
 async fn run_delete(
     bot: &Tg,
     app: &App,
     page: Page,
-    space: Membership,
+    space: &Membership,
     tg_id: i64,
     chat_id: ChatId,
     message_id: MessageId,
-) {
-    let result = match github::client(&app.cfg, &space) {
-        Ok(gh) => delete_page(app, &gh, &page, &space, tg_id).await,
-        Err(e) => Err(e),
-    };
-    let reported = match result {
-        Ok(publication_id) => {
-            report_deleted(bot, app, &page, &space, publication_id, chat_id, message_id).await
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, page = %page.id, path = page.path, "deletion failed");
-            if let Err(e) = db::release_page_deletion(&app.db, page.id).await {
-                tracing::error!(error = ?e, "failed to release page after a failed deletion");
-            }
-            // Give the buttons back so the user can retry.
-            let edit = Some((message_id, texts::DELETE_FAILED));
-            ask_to_confirm(bot, chat_id, &page, &space, edit).await
-        }
-    };
-    if let Err(e) = reported {
-        tracing::warn!(error = ?e, "failed to report the deletion result");
+) -> Option<Deploy> {
+    let result = async {
+        let gh = github::client(&app.cfg, space)?;
+        let url = page_url(&page, space)?;
+        let deploy = delete_page(app, &gh, &page, space, tg_id, chat_id, message_id).await?;
+        Ok::<_, anyhow::Error>((deploy, url))
     }
-}
-
-/// Waits until the page is really gone from the site and reports the result. The
-/// files are already removed by now, but a failed deploy keeps the page online.
-async fn report_deleted(
-    bot: &Tg,
-    app: &App,
-    page: &Page,
-    space: &Membership,
-    publication_id: Uuid,
-    chat_id: ChatId,
-    message_id: MessageId,
-) -> Result<()> {
-    let url = page_url(page, space)?;
-    let waiting = texts::waiting_for_removal(&page.title, &url);
-    if let Err(e) = bot.edit_message_text(chat_id, message_id, waiting).await {
-        tracing::warn!(error = ?e, "failed to edit deletion status message");
-    }
-
-    let gone = deploy::wait(
-        &app.http,
-        &url,
-        &publication_id.to_string(),
-        &deploy::Expected::Gone,
-    )
     .await;
-    let status = if gone { "deployed" } else { "deploy_timeout" };
-    tracing::info!(%publication_id, status, "deletion deploy finished");
-    if let Err(e) = db::update_publication(&app.db, publication_id, status, None, None, None).await
-    {
-        tracing::error!(error = ?e, "failed to record deploy status");
-    }
-    let text = if gone {
-        texts::deleted(&page.title)
-    } else {
-        texts::removal_timeout(&page.title, &space.actions_url(), &url)
+    let e = match result {
+        Ok((deploy, url)) => {
+            let text = texts::waiting_for_removal(&page.title, &url);
+            deploy::edit_status(bot, &deploy, text).await;
+            return Some(deploy);
+        }
+        Err(e) => e,
     };
-    bot.edit_message_text(chat_id, message_id, text).await?;
-    Ok(())
+    tracing::error!(error = ?e, page = %page.id, path = page.path, "deletion failed");
+    if let Err(e) = db::release_page_deletion(&app.db, page.id).await {
+        tracing::error!(error = ?e, "failed to release page after a failed deletion");
+    }
+    // Give the buttons back so the user can retry.
+    let edit = Some((message_id, texts::DELETE_FAILED));
+    if let Err(e) = ask_to_confirm(bot, chat_id, &page, space, edit).await {
+        tracing::warn!(error = ?e, "failed to report a failed deletion");
+    }
+    None
 }
 
 /// Removes the page's files through a merged PR, then its database row. Files
 /// already gone from the repository (removed by hand) are not an error.
-/// Returns the publication id.
+/// Returns the deploy to wait for.
 async fn delete_page(
     app: &App,
     gh: &Octocrab,
     page: &Page,
     space: &Membership,
     tg_id: i64,
-) -> Result<Uuid> {
-    let publication_id =
-        db::insert_publication(&app.db, page.space_id, &page.path, tg_id, "delete").await?;
+    chat_id: ChatId,
+    message_id: MessageId,
+) -> Result<Deploy> {
+    let publication_id = db::insert_publication(
+        &app.db,
+        &NewPublication {
+            space_id: page.space_id,
+            path: &page.path,
+            tg_id,
+            action: "delete",
+            title: &page.title,
+            chat_id: chat_id.0,
+            message_id: message_id.0,
+        },
+    )
+    .await?;
     let result = async {
         let files = github::files_under(gh, space, &page.path).await?;
         if files.is_empty() {
@@ -386,23 +371,15 @@ async fn delete_page(
         .as_ref()
         .and_then(|m| i32::try_from(m.pr_number).ok());
     let merge_sha = merged.as_ref().map(|m| m.merge_sha.as_str());
-    db::update_publication(
-        &app.db,
-        publication_id,
-        "merged",
-        pr_number,
-        merge_sha,
-        None,
-    )
-    .await?;
+    let deploy = db::mark_merged(&app.db, publication_id, pr_number, merge_sha, None).await?;
     db::delete_page(&app.db, page.id).await?;
     tracing::info!(%publication_id, path = page.path, ?pr_number, "page removed from the repository");
-    Ok(publication_id)
+    Ok(deploy)
 }
 
 /// Tells the space owner that a member published or updated a page.
-pub async fn notify_owner(bot: &Tg, app: &App, space: &Membership, page_id: Uuid, updated: bool) {
-    if let Err(e) = try_notify_owner(bot, app, space, page_id, updated).await {
+pub async fn notify_owner(bot: &Tg, app: &App, space: &Membership, path: &str, updated: bool) {
+    if let Err(e) = try_notify_owner(bot, app, space, path, updated).await {
         // For example, the owner has never started the bot.
         tracing::warn!(error = ?e, "failed to notify space owner about a publication");
     }
@@ -412,11 +389,11 @@ async fn try_notify_owner(
     bot: &Tg,
     app: &App,
     space: &Membership,
-    page_id: Uuid,
+    path: &str,
     updated: bool,
 ) -> Result<()> {
     // Deleted while the deploy was running: nothing to report.
-    let Some(page) = db::page_by_id(&app.db, page_id).await? else {
+    let Some(page) = db::page(&app.db, space.space_id, path).await? else {
         return Ok(());
     };
     let url = page_url(&page, space)?;
@@ -542,6 +519,8 @@ mod tests {
                 bot_username: "htmldrop_bot".into(),
                 cfg: Arc::new(test_config()),
                 http: reqwest::Client::new(),
+                busy: Arc::default(),
+                followed: Arc::default(),
             };
             Some(World {
                 app,
@@ -704,7 +683,9 @@ mod tests {
         // The config has no PAT for this space, so the GitHub client is an error.
         assert!(db::claim_page_deletion(&w.app.db, page.id).await.unwrap());
         let (id, space) = (page.id, w.space(w.owner).await);
-        run_delete(&bot, &w.app, page, space, w.owner, ChatId(1), MessageId(5)).await;
+        let (chat, message) = (ChatId(1), MessageId(5));
+        let merged = run_delete(&bot, &w.app, page, &space, w.owner, chat, message).await;
+        assert!(merged.is_none());
         let (method, body) = take(&sent).remove(0);
         assert_eq!(method, "EditMessageText");
         assert!(body["text"]
@@ -727,16 +708,18 @@ mod tests {
         // A failed merge keeps the page and records the error.
         let page = w.add_page("pages/x", "X").await;
         let (gh, _) = fake_github(true).await;
-        assert!(delete_page(&w.app, &gh, &page, &space, w.owner)
-            .await
-            .is_err());
+        assert!(
+            delete_page(&w.app, &gh, &page, &space, w.owner, ChatId(1), MessageId(5))
+                .await
+                .is_err()
+        );
         let (action, status, _, error) = w.last_publication().await;
         assert_eq!((action.as_str(), status.as_str()), ("delete", "failed"));
         assert!(error.unwrap().contains("merging pull request"));
         assert!(db::page_by_id(&w.app.db, page.id).await.unwrap().is_some());
 
         let (gh, log) = fake_github(false).await;
-        delete_page(&w.app, &gh, &page, &space, w.owner)
+        delete_page(&w.app, &gh, &page, &space, w.owner, ChatId(1), MessageId(5))
             .await
             .unwrap();
         let tree = body_of(&log, "POST /repos/o/r/git/trees");
@@ -762,7 +745,7 @@ mod tests {
         // Files removed from the repository by hand: only the row is left to delete.
         let page = w.add_page("pages/gone", "Gone").await;
         let (gh, log) = fake_github(false).await;
-        delete_page(&w.app, &gh, &page, &space, w.owner)
+        delete_page(&w.app, &gh, &page, &space, w.owner, ChatId(1), MessageId(5))
             .await
             .unwrap();
         assert_eq!(calls(&log), ["GET /repos/o/r/git/trees/main"]);
@@ -775,7 +758,7 @@ mod tests {
         let (bot, sent) = fake_telegram().await;
         let page = w.add_page("pages/x", "X").await;
         let space = w.space(w.author).await;
-        notify_owner(&bot, &w.app, &space, page.id, false).await;
+        notify_owner(&bot, &w.app, &space, &page.path, false).await;
         let (method, body) = take(&sent).remove(0);
         assert_eq!(method, "SendMessage");
         assert_eq!(body["chat_id"], w.owner);

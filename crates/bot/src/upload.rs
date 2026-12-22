@@ -9,10 +9,9 @@ use teloxide::prelude::*;
 use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use uuid::Uuid;
 
-use crate::db::{self, Membership, NewPending, Pending};
+use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Pending};
 use crate::deploy;
 use crate::github::{self, Change, FileChange, RepoVisibility};
-use crate::manage;
 use crate::page;
 use crate::telegram::{tg_id, App, Tg};
 use crate::texts;
@@ -346,113 +345,71 @@ async fn start_publish(
         .await?;
 
     // GitHub calls and deploy polling take minutes: never block the update handler.
+    let busy = app.busy.clone().read_owned().await;
     let (bot, app) = (bot.clone(), app.clone());
     tokio::spawn(async move {
-        run_publish(&bot, &app, pending, space, target, chat_id, message_id).await;
+        let merged = run_publish(&bot, &app, pending, &space, target, chat_id, message_id).await;
+        drop(busy);
+        if let Some(deploy) = merged {
+            deploy::follow(&bot, &app, &space, &deploy).await;
+        }
     });
     Ok(())
 }
 
-struct Published {
-    publication_id: Uuid,
-    page_id: Uuid,
-    pr_number: u64,
-    url: String,
-    merge_sha: String,
-    sha256: Vec<u8>,
-}
-
+/// Publishes the draft and shows the outcome. Returns the deploy to wait for.
 async fn run_publish(
     bot: &Tg,
     app: &App,
     pending: Pending,
-    space: Membership,
+    space: &Membership,
     target: Target,
     chat_id: ChatId,
     message_id: MessageId,
-) {
-    let published = match publish(app, &pending, &space, target).await {
-        Ok(p) => p,
+) -> Option<Deploy> {
+    let e = match publish(app, &pending, space, target, chat_id, message_id).await {
+        Ok((deploy, url)) => {
+            let text = texts::waiting_for_deploy(&pending.title, &url);
+            deploy::edit_status(bot, &deploy, text).await;
+            return Some(deploy);
+        }
+        Err(e) => e,
+    };
+    tracing::error!(error = ?e, draft = %pending.id, "publish failed");
+    if let Err(e) = db::release_pending(&app.db, pending.id).await {
+        tracing::error!(error = ?e, "failed to release draft");
+    }
+    // Give the buttons back so the user can retry.
+    let edited = match preview(&pending, space, app, Some(texts::PUBLISH_FAILED)).await {
+        Ok((text, keyboard)) => bot
+            .edit_message_text(chat_id, message_id, text)
+            .reply_markup(keyboard)
+            .await
+            .map(drop),
         Err(e) => {
-            tracing::error!(error = ?e, draft = %pending.id, "publish failed");
-            if let Err(e) = db::release_pending(&app.db, pending.id).await {
-                tracing::error!(error = ?e, "failed to release draft");
-            }
-            // Give the buttons back so the user can retry.
-            let edited = match preview(&pending, &space, app, Some(texts::PUBLISH_FAILED)).await {
-                Ok((text, keyboard)) => bot
-                    .edit_message_text(chat_id, message_id, text)
-                    .reply_markup(keyboard)
-                    .await
-                    .map(drop),
-                Err(e) => {
-                    tracing::error!(error = ?e, "failed to render preview after error");
-                    bot.edit_message_text(chat_id, message_id, texts::PUBLISH_FAILED)
-                        .await
-                        .map(drop)
-                }
-            };
-            if let Err(e) = edited {
-                tracing::warn!(error = ?e, "failed to report publish error");
-            }
-            return;
+            tracing::error!(error = ?e, "failed to render preview after error");
+            bot.edit_message_text(chat_id, message_id, texts::PUBLISH_FAILED)
+                .await
+                .map(drop)
         }
     };
-
-    edit_text(
-        bot,
-        chat_id,
-        message_id,
-        texts::waiting_for_deploy(&pending.title, &published.url),
-    )
-    .await;
-
-    let deployed = deploy::wait(
-        &app.http,
-        &published.url,
-        &published.merge_sha,
-        &deploy::Expected::Content(published.sha256),
-    )
-    .await;
-    let status = if deployed {
-        "deployed"
-    } else {
-        "deploy_timeout"
-    };
-    if let Err(e) =
-        db::update_publication(&app.db, published.publication_id, status, None, None, None).await
-    {
-        tracing::error!(error = ?e, "failed to record deploy status");
+    if let Err(e) = edited {
+        tracing::warn!(error = ?e, "failed to report publish error");
     }
-    tracing::info!(publication = %published.publication_id, status, "deploy finished");
-
-    let text = if deployed {
-        let navigator = format!("{}/", space.pages_base_url.trim_end_matches('/'));
-        texts::deployed(
-            &pending.title,
-            &published.url,
-            pending.listed.then_some(navigator.as_str()),
-        )
-    } else {
-        texts::deploy_timeout(published.pr_number, &space.actions_url(), &published.url)
-    };
-    edit_text(bot, chat_id, message_id, text).await;
-
-    // Sent only now, so that the link in the notification already works.
-    if !space.is_owner() {
-        manage::notify_owner(bot, app, &space, published.page_id, target.is_update()).await;
-    }
-}
-
-async fn edit_text(bot: &Tg, chat_id: ChatId, message_id: MessageId, text: String) {
-    if let Err(e) = bot.edit_message_text(chat_id, message_id, text).await {
-        tracing::warn!(error = ?e, "failed to edit publish status message");
-    }
+    None
 }
 
 /// Commits the page through a merged PR and records it. Errors are logged by
 /// the caller; the publication row gets `failed` with the error text.
-async fn publish(app: &App, p: &Pending, space: &Membership, target: Target) -> Result<Published> {
+/// Returns the deploy to wait for and the page address.
+async fn publish(
+    app: &App,
+    p: &Pending,
+    space: &Membership,
+    target: Target,
+    chat_id: ChatId,
+    message_id: MessageId,
+) -> Result<(Deploy, String)> {
     let path = p.repo_path();
     let url = site::public_url(&space.pages_base_url, &path)
         .with_context(|| format!("no public URL for {path}"))?;
@@ -462,8 +419,19 @@ async fn publish(app: &App, p: &Pending, space: &Membership, target: Target) -> 
     } else {
         "publish"
     };
-    let publication_id =
-        db::insert_publication(&app.db, p.space_id, &path, p.tg_id, action).await?;
+    let publication_id = db::insert_publication(
+        &app.db,
+        &NewPublication {
+            space_id: p.space_id,
+            path: &path,
+            tg_id: p.tg_id,
+            action,
+            title: &p.title,
+            chat_id: chat_id.0,
+            message_id: message_id.0,
+        },
+    )
+    .await?;
 
     let result = async {
         let html = String::from_utf8(p.html.clone()).context("draft is not UTF-8")?;
@@ -522,29 +490,18 @@ async fn publish(app: &App, p: &Pending, space: &Membership, target: Target) -> 
         }
     };
 
-    let pr_number = i32::try_from(merged.pr_number).ok();
-    db::update_publication(
+    let deploy = db::mark_merged(
         &app.db,
         publication_id,
-        "merged",
-        pr_number,
+        i32::try_from(merged.pr_number).ok(),
         Some(&merged.merge_sha),
-        None,
+        Some(&sha256),
     )
     .await?;
-    let page_id =
-        db::upsert_page(&app.db, p.space_id, &path, p.listed, &p.title, p.tg_id, now).await?;
+    db::upsert_page(&app.db, p.space_id, &path, p.listed, &p.title, p.tg_id, now).await?;
     db::delete_pending(&app.db, p.id).await?;
     tracing::info!(%publication_id, path, pr = merged.pr_number, action, "page merged");
-
-    Ok(Published {
-        publication_id,
-        page_id,
-        pr_number: merged.pr_number,
-        url,
-        merge_sha: merged.merge_sha,
-        sha256,
-    })
+    Ok((deploy, url))
 }
 
 #[cfg(test)]

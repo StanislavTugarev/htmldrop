@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, space_id, path, tg_id, action, title AS \"title!\", pr_number, merge_sha,\n                  content_sha256, chat_id AS \"chat_id!\", message_id AS \"message_id!\", created_at\n           FROM publications\n           WHERE status = 'merged' AND created_at > $1\n             AND title IS NOT NULL AND chat_id IS NOT NULL AND message_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "space_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "space_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "tg_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "action",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "title!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "pr_number",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "pr_number"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "merge_sha",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "merge_sha"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "content_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "content_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "chat_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "chat_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "message_id!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "message_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f6c2fcd9e5076903ab5bee80e5d10b1fe1aced66093cd874c575069f69ff913b"
+}

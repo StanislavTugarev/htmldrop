@@ -147,6 +147,23 @@ pub async fn membership(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Opt
     Ok(row)
 }
 
+/// The space as `tg_id` sees it, even if they have left it since: whoever started
+/// a publication still gets its result.
+pub async fn space_of(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Membership> {
+    let row = sqlx::query_as!(
+        Membership,
+        r#"SELECT s.id AS space_id, COALESCE(m.role, 'member') AS "role!", s.owner_tg_id,
+                  s.github_owner, s.github_repo, s.auth_kind, s.pages_base_url
+           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2
+           WHERE s.id = $1"#,
+        space_id,
+        tg_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
 pub async fn create_invite(
     pool: &PgPool,
     code: &str,
@@ -613,62 +630,128 @@ pub async fn publications_last_hour(pool: &PgPool, tg_id: i64) -> Result<i64> {
     Ok(n)
 }
 
-pub async fn insert_publication(
-    pool: &PgPool,
-    space_id: Uuid,
-    path: &str,
-    tg_id: i64,
-    action: &str,
-) -> Result<Uuid> {
+pub struct NewPublication<'a> {
+    pub space_id: Uuid,
+    pub path: &'a str,
+    pub tg_id: i64,
+    /// `publish`, `update` or `delete`.
+    pub action: &'a str,
+    pub title: &'a str,
+    /// The status message, edited when the deploy ends.
+    pub chat_id: i64,
+    pub message_id: i32,
+}
+
+pub async fn insert_publication(pool: &PgPool, p: &NewPublication<'_>) -> Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query!(
-        r#"INSERT INTO publications (id, space_id, path, tg_id, action, status)
-           VALUES ($1, $2, $3, $4, $5, 'started')"#,
+        r#"INSERT INTO publications
+             (id, space_id, path, tg_id, action, title, chat_id, message_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'started')"#,
         id,
-        space_id,
-        path,
-        tg_id,
-        action
+        p.space_id,
+        p.path,
+        p.tg_id,
+        p.action,
+        p.title,
+        p.chat_id,
+        p.message_id
     )
     .execute(pool)
     .await?;
     Ok(id)
 }
 
-/// Updates a publication's status; `None` fields keep their current value.
-pub async fn update_publication(
-    pool: &PgPool,
-    id: Uuid,
-    status: &str,
-    pr_number: Option<i32>,
-    merge_sha: Option<&str>,
-    error: Option<&str>,
-) -> Result<()> {
-    sqlx::query!(
-        r#"UPDATE publications
-           SET status = $2,
-               pr_number = COALESCE($3, pr_number),
-               merge_sha = COALESCE($4, merge_sha),
-               error = COALESCE($5, error)
-           WHERE id = $1"#,
-        id,
-        status,
-        pr_number,
-        merge_sha,
-        error
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Marks a publication as failed. A database error here is only logged: the
 /// caller is already handling the original error.
 pub async fn fail_publication(pool: &PgPool, id: Uuid, error: &anyhow::Error) {
     let text: String = format!("{error:#}").chars().take(2000).collect();
-    if let Err(e) = update_publication(pool, id, "failed", None, None, Some(&text)).await {
+    let result = sqlx::query!(
+        "UPDATE publications SET status = 'failed', error = $2 WHERE id = $1",
+        id,
+        text
+    )
+    .execute(pool)
+    .await;
+    if let Err(e) = result {
         tracing::error!(error = ?e, publication = %id, "failed to record a failed publication");
     }
+}
+
+/// A merged publication whose deploy is not confirmed yet. It holds everything
+/// needed to wait for the deploy, so another process can take over.
+pub struct Deploy {
+    pub id: Uuid,
+    pub space_id: Uuid,
+    pub path: String,
+    pub tg_id: i64,
+    pub action: String,
+    pub title: String,
+    pub pr_number: Option<i32>,
+    pub merge_sha: Option<String>,
+    /// What the page should serve; `None` if it should be gone.
+    pub content_sha256: Option<Vec<u8>>,
+    pub chat_id: i64,
+    pub message_id: i32,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Records a merge. There is no PR if a deleted page had no files left.
+pub async fn mark_merged(
+    pool: &PgPool,
+    id: Uuid,
+    pr_number: Option<i32>,
+    merge_sha: Option<&str>,
+    content_sha256: Option<&[u8]>,
+) -> Result<Deploy> {
+    let row = sqlx::query_as!(
+        Deploy,
+        r#"UPDATE publications
+           SET status = 'merged', pr_number = $2, merge_sha = $3, content_sha256 = $4
+           WHERE id = $1
+           RETURNING id, space_id, path, tg_id, action, title AS "title!", pr_number, merge_sha,
+                     content_sha256, chat_id AS "chat_id!", message_id AS "message_id!", created_at"#,
+        id,
+        pr_number,
+        merge_sha,
+        content_sha256
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Deploys still being waited for, or abandoned by a stopped process.
+pub async fn unfinished_deploys(pool: &PgPool, since: DateTime<Utc>) -> Result<Vec<Deploy>> {
+    let rows = sqlx::query_as!(
+        Deploy,
+        r#"SELECT id, space_id, path, tg_id, action, title AS "title!", pr_number, merge_sha,
+                  content_sha256, chat_id AS "chat_id!", message_id AS "message_id!", created_at
+           FROM publications
+           WHERE status = 'merged' AND created_at > $1
+             AND title IS NOT NULL AND chat_id IS NOT NULL AND message_id IS NOT NULL"#,
+        since
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Records how a deploy ended. Returns true to exactly one caller: during a
+/// rollout two processes may wait for the same deploy, and only one may report it.
+pub async fn finish_deploy(pool: &PgPool, id: Uuid, deployed: bool) -> Result<bool> {
+    let res = sqlx::query!(
+        "UPDATE publications SET status = $2 WHERE id = $1 AND status = 'merged'",
+        id,
+        if deployed {
+            "deployed"
+        } else {
+            "deploy_timeout"
+        }
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// Database tests. They run only when `TEST_DATABASE_URL` points at a disposable
@@ -861,30 +944,46 @@ pub mod tests {
         delete_pending(&pool, id).await.unwrap();
 
         let before = publications_last_hour(&pool, owner).await.unwrap();
-        let pub_id = insert_publication(&pool, space, "pages/first", owner, "publish")
-            .await
-            .unwrap();
-        update_publication(&pool, pub_id, "merged", Some(7), Some("abc"), None)
-            .await
-            .unwrap();
-        update_publication(&pool, pub_id, "deployed", None, None, None)
-            .await
-            .unwrap();
+        let new = NewPublication {
+            space_id: space,
+            path: "pages/first",
+            tg_id: owner,
+            action: "publish",
+            title: "A",
+            chat_id: owner,
+            message_id: 5,
+        };
+        let id = insert_publication(&pool, &new).await.unwrap();
         assert_eq!(
             publications_last_hour(&pool, owner).await.unwrap(),
             before + 1
         );
-        let row = sqlx::query!(
-            "SELECT status, pr_number, merge_sha FROM publications WHERE id = $1",
-            pub_id
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            (row.status.as_str(), row.pr_number, row.merge_sha.as_deref()),
-            ("deployed", Some(7), Some("abc"))
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        let unfinished = |since| {
+            let pool = pool.clone();
+            async move {
+                let all = unfinished_deploys(&pool, since).await.unwrap();
+                all.into_iter().find(|d| d.id == id)
+            }
+        };
+        assert!(unfinished(hour_ago).await.is_none(), "not merged yet");
+        mark_merged(&pool, id, Some(7), Some("abc"), Some(b"hash"))
+            .await
+            .unwrap();
+        let d = unfinished(hour_ago).await.unwrap();
+        assert_eq!((d.title.as_str(), d.pr_number), ("A", Some(7)));
+        assert_eq!((d.chat_id, d.message_id), (owner, 5));
+        assert_eq!(d.merge_sha.as_deref(), Some("abc"));
+        assert_eq!(d.content_sha256.as_deref(), Some(&b"hash"[..]));
+        let later = d.created_at + chrono::Duration::seconds(1);
+        assert!(unfinished(later).await.is_none(), "too old");
+
+        assert!(finish_deploy(&pool, id, true).await.unwrap());
+        assert!(
+            !finish_deploy(&pool, id, false).await.unwrap(),
+            "only one process reports the result"
         );
+        assert!(unfinished(hour_ago).await.is_none());
 
         let t1 = Utc::now() - chrono::Duration::days(1);
         upsert_page(&pool, space, "pages/first", true, "A", owner, t1)
