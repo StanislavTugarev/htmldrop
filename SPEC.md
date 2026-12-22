@@ -16,7 +16,7 @@ Key properties:
 
 - Rust (stable, edition 2021), `tokio`
 - `teloxide` — Telegram (long polling for local development, webhook for production; the webhook goes through `teloxide::update_listeners::webhooks::axum_no_setup` so that it can be merged with our routes, and the bot calls `setWebhook` itself. Not `axum_to_router`: it calls `deleteWebhook` on shutdown, and a bot scaled to zero would never wake up)
-- `axum` — HTTP: Telegram webhook, `/healthz`, the GitHub App callback in phase 2
+- `axum` — HTTP: Telegram webhook, `/health`, the GitHub App callback in phase 2
 - `octocrab` — GitHub API (supports both PAT and GitHub App). For endpoints it lacks, use its generic `get`/`post`/`patch` methods, not a separate HTTP client
 - `reqwest` — only for polling the published page
 - `sqlx` (postgres, runtime tokio, rustls, migrate, uuid, chrono) — Postgres, migrations in `migrations/`, applied at startup with `sqlx::migrate!`
@@ -189,13 +189,15 @@ GitHub errors at any step: the user gets a clear message without technical detai
 
 ## 7. Run modes and deployment
 
-- `BOT_MODE=polling` — for local development, without incoming HTTP from Telegram (axum still serves `/healthz`).
+- `BOT_MODE=polling` — for local development, without incoming HTTP from Telegram (axum still serves `/health`).
 - `BOT_MODE=webhook` — production: at startup `setWebhook` to `${PUBLIC_BASE_URL}/telegram` with a `secret_token`; incoming requests without the correct `X-Telegram-Bot-Api-Secret-Token` header are rejected. The webhook is not deleted on shutdown: it is what wakes up a bot scaled to zero.
 - Listen on `0.0.0.0:$PORT` (Cloud Run sets `PORT`).
 - The webhook handler answers quickly; long work (GitHub, deploy polling) goes into `tokio::spawn`. **Important for Cloud Run:** by default CPU is allocated only while a request is being handled, and background tasks freeze after the response. Deploy with `--no-cpu-throttling` (CPU always allocated). Explain this in `deploy/README.md`.
-- `/healthz` is for probes and local use: from the outside Cloud Run reserves some paths ending in `z`.
+- The health check is `/health`, not `/healthz`: Cloud Run reserves some paths ending in `z`.
 - Graceful shutdown on SIGTERM (Cloud Run allows 10 seconds): stop taking updates, finish the handlers and commits in progress. Waiting for a deploy is left to the next instance.
 - During a rollout two instances overlap. The new one keeps looking for unfinished deploys for its first 15 minutes, and the result of a deploy is recorded atomically, so that only one instance reports it.
+- Cloud Run may stop an idle instance while it waits for a deploy, and the next message may come hours later. So at startup unfinished records between 10 minutes and 24 hours old are checked once: the content matches (for a deletion, the page returns 404) → the usual success message; it does not → "The PR is merged, but the deploy was not confirmed".
+- If a deploy is not confirmed but a newer publication or deletion of the same path has been merged, the record is closed as `superseded`, with a neutral message instead of a warning. This applies to regular polling too.
 - `Dockerfile`: multi-stage, build `-p bot` in `rust:<version>-slim` (or with `cargo-chef` to cache dependencies), runtime — `gcr.io/distroless/cc-debian12` or `debian:bookworm-slim` + ca-certificates. sqlx in offline mode (`.sqlx/` in the repo, `SQLX_OFFLINE=true` during the build) so that the image builds without a database.
 - `deploy/README.md`: Artifact Registry, building (Cloud Build or local docker), secrets in Secret Manager → `--set-secrets`, `gcloud run deploy` with `--no-cpu-throttling --min-instances 0 --max-instances 1`, Neon setup (below), webhook registration.
 
@@ -261,11 +263,11 @@ SPACE_CREATORS=                 # empty = anyone can create spaces; otherwise a 
 
 After each stage — stop and report.
 
-- **M0. Skeleton.** Crate, config from env, logs, Postgres + migrations, bootstrap space, axum with `/healthz`, polling mode, `/start`, `/help`, whitelist check. Invites (`/invite`, `/start inv_…`, `/members`).
+- **M0. Skeleton.** Crate, config from env, logs, Postgres + migrations, bootstrap space, axum with `/health`, polling mode, `/start`, `/help`, whitelist check. Invites (`/invite`, `/start inv_…`, `/members`).
 - **M1. Space template.** The `site` crate (types, rendering, `build-index`), `release.yml`, `ci.yml`, the whole `template/`: workflow, `site.json`, README. Verified by hand: tag `v0.1.0` → release with the binary → repo from the template with that release's version and SHA-256 → manual commit of a page → the navigator and the page open.
 - **M2. Publishing.** The full flow from section 6 with a PAT: receiving a file, validation, metadata, slug, preview with buttons, robots meta, commit through the Git Data API, PR, merge, deploy polling, updating an existing page, conflicts, rate limit.
 - **M3. Management.** `/list`, `/delete`, deletion through a PR, owner notifications with "Take down". Plus repo visibility: the bot asks the API whether the space's repo is private. If it is public, choosing unlisted warns that the page is visible in the repo's file list. On deletion (in any repo) it says that the page stays in the git history. The same goes into the template README.
-- **M4. Production.** Webhook mode, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Plus resuming deploy polling after a restart: the `chat_id`/`message_id` of the status message are stored in `publications`; at startup, unfinished records younger than 10 minutes, publications and deletions alike, are picked up and polling continues.
+- **M4. Production.** Webhook mode, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Plus resuming deploy polling after a restart: the `chat_id`/`message_id` of the status message are stored in `publications`; at startup, unfinished records younger than 10 minutes, publications and deletions alike, are picked up and polling continues. Unfinished records between 10 minutes and 24 hours old get a single check, see section 7.
 - **M5. Phase 2.** GitHub App, `/connect`, `/spaces`, multi-tenancy, a separate template repo.
 
 ## 11. Backlog (after M5, not now)
@@ -275,6 +277,7 @@ After each stage — stop and report.
 - **Deleting and replacing pages:** polish the UX of the flows in section 6 (replacing means a new version of the file at the same slug, with an explicit button in `/list`).
 - **Proper UI/UX:** a command menu, clear empty states, a consistent style of messages and buttons, onboarding after `/start`.
 - **Navigator language** — a space setting: `lang` in `site.json`, with the navigator texts following it.
+- **Reconciling `pages` with the repository.** If the process is killed between the merge and the write to `pages`, the page is published but the bot does not know about it: it is missing from `/list` and cannot be deleted through the bot. Compare the `pages` table with the repository tree and fix the differences.
 - **Introductory guide:** how to make an HTML page with AI (including a ready prompt: self-contained HTML, `localStorage` keys prefixed by slug, no hard dependency on `window.claude`) and how to set up your own space. A `/guide` command + a section in the template README.
 
 ### Report template

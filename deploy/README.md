@@ -22,12 +22,25 @@ export PROJECT=my-project REGION=europe-west1 SERVICE=htmldrop
 
 ```bash
 gcloud config set project "$PROJECT"
-gcloud services enable run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com
+gcloud services enable run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com billingbudgets.googleapis.com
 gcloud artifacts repositories create bots --repository-format=docker --location="$REGION"
 gcloud iam service-accounts create "$SERVICE"
 ```
 
 The new service account is what the bot runs as. It gets access to its four secrets and to nothing else.
+
+### Budget alert
+
+The bot should fit into the free tier. A budget tells you by email if it does not. The amount is in the currency of your billing account:
+
+```bash
+gcloud billing budgets create --display-name="$SERVICE" --budget-amount=5 \
+  --billing-account="$(gcloud billing projects describe "$PROJECT" --format='value(billingAccountName.basename())')" \
+  --filter-projects="projects/$PROJECT" \
+  --threshold-rule=percent=0.5 --threshold-rule=percent=1.0
+```
+
+Emails go to the administrators and users of the billing account. **A budget only warns, it does not stop the spending.** If the command is refused, you lack the "Billing Account Costs Manager" role; the same can be done in the console under Billing → Budgets & alerts.
 
 ## 3. Secrets
 
@@ -57,6 +70,8 @@ echo "Neon connection string:"; read -rs V; printf %s "$V" | add_secret database
 echo "GitHub PAT (Contents RW, Pull requests RW, the space repository only):"; read -rs V; printf %s "$V" | add_secret github-token; unset V
 ```
 
+> **Write down when the PAT expires.** Fine-grained tokens usually have an expiry date, and from that day the bot can neither publish nor delete: every attempt ends with "GitHub returned an error". Put a reminder in your calendar a week earlier; [Updating](#updating) shows how to check the date and replace the token.
+
 ## 4. Settings
 
 The bot has to know its own address before the first deploy. Cloud Run makes it predictable: `https://<service>-<project number>.<region>.run.app`.
@@ -84,7 +99,7 @@ EOF
 export IMAGE="$REGION-docker.pkg.dev/$PROJECT/bots/htmldrop:$(git rev-parse --short HEAD)"
 ```
 
-With Cloud Build, nothing is needed locally. It uploads this directory without the files listed in `.gitignore`, so `.env` stays on your machine:
+Cloud Run needs a linux/amd64 image. Cloud Build machines are x86-64, so they produce exactly that whatever computer you have, and you do not need Docker. It uploads this directory without the files listed in `.gitignore`, so `.env` stays on your machine:
 
 ```bash
 gcloud builds submit --tag "$IMAGE"
@@ -92,7 +107,7 @@ gcloud builds submit --tag "$IMAGE"
 
 If it fails with a permission error, the project's build service account lacks a role: grant it `roles/cloudbuild.builds.builder`.
 
-Or with local Docker. On a Mac with Apple silicon this is slow, because Cloud Run needs an x86-64 image:
+The alternative is local Docker. Do not drop `--platform`: without it a Mac with Apple silicon builds an arm64 image, which Cloud Run refuses to start. The emulated build is slower.
 
 ```bash
 gcloud auth configure-docker "$REGION-docker.pkg.dev"
@@ -126,13 +141,15 @@ The log should end with `webhook registered`:
 gcloud run services logs read "$SERVICE" --region "$REGION" --limit 20
 ```
 
-Then send `/start` to the bot and publish a page. A request without the secret must get `401`:
+Then send `/start` to the bot and publish a page. The first request must answer `ok`; the second one has no webhook secret and must get `401`:
+
+```bash
+curl "$PUBLIC_BASE_URL/health"
+```
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' -X POST "$PUBLIC_BASE_URL/telegram"
 ```
-
-`/healthz` does not work from the outside on Cloud Run: Google reserves some paths ending in `z`. It is meant for probes and local use.
 
 If the bot is silent, ask Telegram what it sees (`last_error_message`):
 
@@ -150,13 +167,13 @@ To change a secret, add a version and deploy again; running instances keep the o
 echo "New GitHub PAT:"; read -rs V; printf %s "$V" | gcloud secrets versions add github-token --data-file=-; unset V
 ```
 
-A fine-grained PAT expires. When it does, publishing fails with a GitHub error until the secret is replaced.
+The expiry date of the PAT is shown on [github.com/settings/personal-access-tokens](https://github.com/settings/personal-access-tokens). Regenerate the token there or create a new one with the same permissions, then run the command above.
 
 ## Costs and limits
 
 - Cloud Run bills an instance for as long as it exists, up to 15 minutes after the last message. The free tier is 240,000 vCPU-seconds a month, or about 65 hours. Check the [current prices](https://cloud.google.com/run/pricing).
 - Neon's free plan suspends the database after 5 idle minutes; the bot allows for the wake-up time.
-- After a restart the bot resumes waiting for deploys started less than 10 minutes ago. Cloud Run may stop an idle instance at any time; if the next message comes later than that, the status message keeps saying "waiting for the deploy", although the page is online.
+- Cloud Run may stop an idle instance at any time, even while the bot waits for a deploy. The status message then says "waiting for the deploy" until the bot wakes up: at startup it settles everything it left unfinished in the last 24 hours.
 
 ## Local development
 

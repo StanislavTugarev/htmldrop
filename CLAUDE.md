@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Project: a Telegram bot that publishes HTML pages to GitHub Pages through PRs. The full specification is in `SPEC.md`; read it before any work.
+Project: a Telegram bot that publishes HTML pages to GitHub Pages through PRs. The full specification is in `SPEC.md`; read it before any work. The copy in this repository is the single source of truth: requested changes arrive as text and are applied here.
 
 ## How we work
 
