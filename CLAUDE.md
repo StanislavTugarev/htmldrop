@@ -11,5 +11,5 @@ Project: a Telegram bot that publishes HTML pages to GitHub Pages through PRs. T
 - No `unwrap()`/`expect()` outside tests and `main` initialization. Errors: `anyhow` in the application, `thiserror` only if a typed error is really needed.
 - Before a report: `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` — all green.
 - Never log or commit secrets (tokens, keys). `.env` is in `.gitignore`, `.env.example` exists.
-- Everything in the repository is in English: documents, identifiers, code comments, commits. Exceptions: non-English input in tests, such as transliteration, and translations of the bot's messages once it supports several languages (see the backlog). Until then the bot's messages are in English too.
+- Everything in the repository is in English: documents, identifiers, code comments, commits. Exceptions: non-English input in tests, such as transliteration, and translations of the bot's messages once it supports several languages (stage M9). Until then the bot's messages are in English too.
 - One stage = one or several meaningful commits, messages in the Conventional Commits style.

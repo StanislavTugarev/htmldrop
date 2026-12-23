@@ -114,14 +114,14 @@ Step by step: "Use this template" → Settings → Pages → Source: GitHub Acti
 A guideline; justified changes go in the report.
 
 - `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT, created_at)`
-- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, created_at, UNIQUE(github_owner, github_repo))`
+- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, owner_github_id BIGINT NULL, admin_checked_at NULL, created_at, UNIQUE(github_owner, github_repo))`
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
 - `pages(space_id, path TEXT, id UUID UNIQUE, listed BOOL, title TEXT, author_tg_id BIGINT, deleting_since NULL, created_at, updated_at, PK(space_id, path))`, where `path` is `pages/<slug>` or `p/<id>`. `id` is what buttons refer to: a path does not fit into `callback_data`
 - `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, title, content_sha256 NULL, chat_id, message_id, created_at)` — audit log + basis for the rate limit + everything needed to resume waiting for a deploy after a restart
 - `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
-- `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id, username NULL, first_name, created_at)` — one `/connect` attempt, 15 minutes
-- `connect_options(id UUID PK, tg_id, installation_id, repo_id, github_owner, github_repo, created_at)` — repositories offered in Telegram, 15 minutes
+- `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id, username NULL, first_name, code_hash NULL, code_tries INT, created_at)` — one `/connect` attempt, 15 minutes
+- `connect_options(id UUID PK, tg_id, installation_id, repo_id, github_owner, github_repo, github_user_id, position INT, confirmed BOOL, created_at)` — repositories that the user administers, as GitHub said at the sign-in, 15 minutes. They can be connected only after the code from the browser (`confirmed`)
 
 **Migrations only add things** (tables, nullable columns, wider checks). The previous version of the bot has to work on the new schema, otherwise a deploy cannot be rolled back. For the same reason the bot starts even if the database has migrations that it does not know.
 
@@ -191,7 +191,7 @@ GitHub errors at any step: the user gets a clear message without technical detai
 - Messages use `ParseMode::Html`; all text from users and files is escaped.
 - `callback_data` ≤ 64 bytes: a short action prefix + a UUID (`pub:<uuid>`), not data.
 - Every callback re-checks permissions and freshness (the draft has not expired, the user is its author).
-- All user-facing bot texts are in English for now (other languages are in the backlog) and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
+- All user-facing bot texts are in English for now (other languages come with M9) and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
 
 ## 7. Run modes and deployment
 
@@ -246,18 +246,31 @@ SPACE_CREATORS=                 # who can use /connect: empty = nobody, * = anyo
   3. The button creates a `state` and sets a cookie (`__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`), and the browser goes to GitHub's sign-in. The attempt remembers both; the database stores only SHA-256 of the link, the cookie and the state.
   4. `/github/callback`: the `state` works once, within the TTL, and only together with the cookie. **An answer without the cookie of the browser that pressed the button is rejected.** Otherwise an attacker could press it themselves, send the sign-in link to a victim, and get the victim's repository.
   5. The server exchanges `code` for a user token and lists the user's installations and repositories. If the App is not installed, the browser goes to its installation page and comes back through `/github/setup`, which starts the sign-in again with a new `state`. `installation_id` from the URL is never used.
-  6. Only repositories where **the user is an administrator** on GitHub are offered; this comes from GitHub with the user's token. Archived ones are skipped. One repository → it is connected; several → the bot asks in Telegram, those with Pages first (the choice lives for 15 minutes).
-  7. Before connecting, the bot checks with the App's token that Pages deploys from GitHub Actions and that `.github/workflows/pages.yml` exists in `main`.
+  6. Only repositories where **the user is an administrator** on GitHub are offered; this comes from GitHub with the user's token. Archived ones are skipped.
+  7. **The code from the browser** (below). After it, one repository → it is connected; several → the bot asks in Telegram, those with Pages first (the choice lives for 15 minutes).
+  8. Before connecting, the bot checks with the App's token that Pages deploys from GitHub Actions and that `.github/workflows/pages.yml` exists in `main`.
+- **The code from the browser** proves that the person who signed in to GitHub and the person who started `/connect` are the same. Without it a victim who opens somebody else's link and presses "It's me" would connect their repository to that person's Telegram.
+  - After the sign-in the page shows six digits and a button with the deep link `https://t.me/<bot>?start=<code>`. It names the Telegram account that has to send the code, and says not to forward the code to anyone.
+  - The code is sent to the bot by the button or typed into the chat. It works once, for 15 minutes after the sign-in, with 5 tries per `/connect`. Signing in again shows a new code, but does not give more tries.
+  - **A code from another Telegram account** is refused, the whole attempt is cancelled, and that person is warned that somebody may be trying to deceive them. This works for people who have no access to the bot too: a victim usually has none.
+  - Between the sign-in and the code the database keeps the checked list of repositories and the id of the GitHub account. The GitHub token is never stored. The code is stored as a hash keyed with the App's client secret: six digits alone are found from a plain hash at once.
+  - **Six digits in the chat: a code or a slug?** In this order: (1) the sender has an attempt that waits for a code → it is the code, right or wrong; (2) it is the code of somebody else's attempt → the warning above; (3) a draft waits for a slug → it is the slug; (4) otherwise → "this code does not work". A slug of six digits can be set when no code is expected.
+- **The owner has to stay an administrator.** The space remembers the GitHub account of its owner (the numeric id; a login can change).
+  - Before a publication, a deletion and a new invite, **whoever of the members does it**, the bot asks GitHub whether the owner is still an administrator of the repository. At most once in 24 hours per space; connecting counts as a check.
+  - Not an administrator anymore, or the account does not exist → the space is disconnected, pages and members are kept, the owner is notified.
+  - No clear answer → the action is not performed, the space stays connected.
+  - This needs `GET /user/{id}` (no permission) and `GET /repos/{o}/{r}/collaborators/{login}/permission` (Metadata read, which every App has), so the App's permissions stay the same.
+  - A space without the id (connected before M6) counts as disconnected until the owner sends `/connect`.
 - **A space is identified by GitHub's numeric repository id** (`spaces.repo_id`), never by the name: after a repository is deleted, anyone can take its name.
   - The previous owner connects it again → pages, authors and members are back, under the new name if it was renamed.
   - Another administrator connects a disconnected repository → an empty space without the old members and pages; the previous owner gets a message. The old rows stay in the database, unreachable.
-  - The space is in use by somebody else → refused. If the App was reinstalled since, the space no longer counts as in use: this is how a repository is taken back from someone who is not its administrator anymore. Their rights on GitHub are checked only when connecting.
+  - The space is in use by somebody else → refused. If the App was reinstalled since, the space no longer counts as in use: this is how a repository is taken back from someone who is not its administrator anymore.
   - A different repository has taken the name → the old space is disconnected and keeps its id, so it can come back if the repository was only renamed.
 - **Tokens:** the installation token is requested through octocrab for each operation and is limited to the space's repository. The user token is not stored.
 - After a GitHub error the bot checks whether the App still sees the repository. If not (uninstalled, suspended, repository deleted) — the space is marked as disconnected and the owner is notified. If the repository was renamed — the new name is stored and the next attempt works. Only a definite answer disconnects a space: 404 for the installation, "suspended", or a complete list without the repository. 5xx, timeouts, rate limits and other errors never do.
 - `/spaces` — list of my spaces, role, "Disconnect" buttons (owner, with confirmation). Disconnecting stops all work with the repository and keeps pages and members.
 - With several spaces, `/list`, `/invite` and `/members` ask which one with buttons, `/delete` asks only if the page exists in several.
-- **Spaces of the versions with a PAT** have no `installation_id`. They count as disconnected until the owner connects the repository with `/connect`; then pages and members are back. `auth_kind` is not read anymore; the column stays, because the previous version needs it after a rollback.
+- **Spaces of the versions with a PAT** have no `installation_id` either. They count as disconnected until the owner connects the repository with `/connect`; then pages and members are back. `auth_kind` is not read anymore; the column stays, because the previous version needs it after a rollback.
 - The client is a plain function "given a `space`, return a ready `Octocrab`". No traits.
 
 ## 9. Tests
@@ -276,25 +289,25 @@ After each stage — stop and report.
 - **M3. Management.** `/list`, `/delete`, deletion through a PR, owner notifications with "Take down". Plus repo visibility: the bot asks the API whether the space's repo is private. If it is public, choosing unlisted warns that the page is visible in the repo's file list. On deletion (in any repo) it says that the page stays in the git history. The same goes into the template README.
 - **M4. Production.** Webhook mode, Dockerfile, sqlx offline, `deploy/README.md`, graceful shutdown. Plus resuming deploy polling after a restart: the `chat_id`/`message_id` of the status message are stored in `publications`; at startup, unfinished records younger than 10 minutes, publications and deletions alike, are picked up and polling continues. Unfinished records between 10 minutes and 24 hours old get a single check, see section 7.
 - **M5. Phase 2.** GitHub App, `/connect`, `/spaces`, multi-tenancy, a separate template repo.
+- **M6. Security of `/connect`.** The code from the browser and the repeated check of the owner's rights, both in section 8. `SPACE_CREATORS` stays a list.
+- **M6b. Before opening the bot to everyone.**
+  - Limits: spaces per person, members per space, `/connect` per hour.
+  - Blocking a person and blocking a space.
+  - A data policy, and a command that deletes the sender's own data.
+  - `SPACE_CREATORS=*` is allowed only after this stage, and only by a separate decision.
+- **M7. Spaces and pages.**
+  - Leaving a space.
+  - A "Replace" button in `/list`: a new version of the file at the same address.
+  - Reconciling `pages` with the repository when the owner opens `/list`, at most once an hour per space. Pages found in the repository are added (the author comes from `publications`, otherwise it is the owner), pages missing there leave the list. Rows are deleted only after a complete answer of GitHub, never a truncated one. Paths with a publication or a deletion in progress are left alone. The bot does not touch the files.
+  - No "active space": the bot asks with buttons where to publish.
+- **M8. UX and the guide.** First start, a command menu, empty states, a consistent style of messages and buttons. `/guide`: a short version with a ready prompt for an AI (self-contained HTML, `localStorage` keys prefixed by slug, no hard dependency on `window.claude`) and the steps for one's own space; the full version is in the template README.
+- **M9. Languages: en, es, ru.**
+  - The default comes from Telegram's `language_code`, English for other languages, `/language` changes it. The choice is stored in `users`.
+  - A message to another person is in that person's language. The pages of `/connect` are in the language of whoever started connecting.
+  - Russian addresses people as «вы», Spanish as «tú». Pull requests and documents stay in English. Command descriptions go through `setMyCommands` with `language_code`.
+  - Navigator language: the owner chooses it in `/spaces`, the bot writes `lang` to `site.json` through a PR. This needs `build-index` v0.1.2. The bot reads `BUILD_INDEX_VERSION` from the space's `pages.yml`, and if it is older, tells the owner which two lines to update: the App has no permission to change workflows, and must not get it.
 
-## 11. Backlog (after M5, not now)
-
-### Before `SPACE_CREATORS=*`
-
-`/connect` must not be opened to everyone until both are done:
-
-- **A code from the browser.** After the GitHub sign-in the page shows a short code, and the user types it into the chat that started `/connect`. Now a victim who opens somebody else's link and presses "It's me" connects their repository to that person's Telegram; the only protection is the text on the page. With the code the attacker would also need what is on the victim's screen.
-- **Checking the administrator again.** The owner's rights on GitHub are checked only when connecting, so a former administrator keeps the space. Store the owner's GitHub user id, check their permission regularly and before dangerous actions, and disconnect the space when it is gone.
-
-### Everything else
-
-- **Three interface languages: en, es, ru.** The default comes from the user's Telegram `language_code`, with a manual switch (`/language`); the choice is stored in `users`. Command descriptions go through `setMyCommands` with `language_code`.
-- **Space management:** leaving a space yourself, the owner removing a member, switching the active space (complements `/spaces`).
-- **Deleting and replacing pages:** polish the UX of the flows in section 6 (replacing means a new version of the file at the same slug, with an explicit button in `/list`).
-- **Proper UI/UX:** a command menu, clear empty states, a consistent style of messages and buttons, onboarding after `/start`.
-- **Navigator language** — a space setting: `lang` in `site.json`, with the navigator texts following it.
-- **Reconciling `pages` with the repository.** If the process is killed between the merge and the write to `pages`, the page is published but the bot does not know about it: it is missing from `/list` and cannot be deleted through the bot. Compare the `pages` table with the repository tree and fix the differences.
-- **Introductory guide:** how to make an HTML page with AI (including a ready prompt: self-contained HTML, `localStorage` keys prefixed by slug, no hard dependency on `window.claude`) and how to set up your own space. A `/guide` command + a section in the template README.
+M6 and M6b: a PR and a report, then a separate approval for the merge and the deploy. M7–M9: one approval covers the merge and the deploy of the stage.
 
 ### Report template
 
