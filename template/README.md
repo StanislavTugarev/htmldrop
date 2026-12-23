@@ -13,7 +13,7 @@ This repository was made from [htmldrop-template](https://github.com/StanislavTu
 
 1. Press **Use this template → Create a new repository**. Pick a name, for example `pages`. The repository can be public or private, but on GitHub's free plan Pages works only for public repositories.
 2. In the new repository open **Settings → Pages** and set **Source** to **GitHub Actions**.
-3. Open **Actions** and run the **Deploy Pages** workflow by hand (**Run workflow**). When it finishes, an empty navigator opens at `https://<owner>.github.io/<repo>/`.
+3. Open **Actions** and run the **Deploy Pages** workflow by hand (**Run workflow**). When it finishes, an empty navigator opens at `https://<owner>.github.io/<repo>/`. The run that GitHub started for the initial commit is marked as skipped: Pages was still off at that moment.
 4. Give the bot access to the repository.
    - **With the shared bot:** send `/connect` to [@htmldrop_bot](https://t.me/htmldrop_bot). It opens a page that names your Telegram account, then GitHub asks you to sign in and to install the bot's GitHub App. Choose **Only select repositories** and this repository. You have to be its administrator.
    - **With your own bot and a token:** in **Settings → Developer settings → Personal access tokens → Fine-grained tokens** create a token:
