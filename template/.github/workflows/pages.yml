@@ -24,8 +24,9 @@ env:
 
 jobs:
   deploy:
-    # The template itself has no site; repositories made from it do.
-    if: ${{ !github.event.repository.is_template }}
+    # Skipped in two cases: the template itself has no site, and the push that
+    # creates `main` in a new repository comes before Pages can be switched on.
+    if: ${{ !github.event.repository.is_template && !github.event.created }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages

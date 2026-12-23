@@ -81,7 +81,7 @@ The "repo path → URL" mapping is implemented by **one function in the `site` c
 
 ### The `pages.yml` workflow
 
-- Trigger: push to `main`, plus `workflow_dispatch`.
+- Trigger: push to `main`, plus `workflow_dispatch`. The push that creates `main` is skipped: in a repository just made from the template Pages is still off, and the deploy would fail.
 - Deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages` (Pages source = "GitHub Actions").
 - `concurrency: { group: pages, cancel-in-progress: false }`.
 - A failed deploy step is repeated once after 10 seconds: GitHub sometimes does not see the artifact uploaded a moment earlier.
