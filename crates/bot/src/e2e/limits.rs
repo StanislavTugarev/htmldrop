@@ -101,7 +101,7 @@ async fn a_blocked_space_only_loses_pages() {
     t.adam.say("/block");
     t.adam.expect("Send /block or /unblock with").await;
     t.adam.say("/block corp/other");
-    t.adam.expect("I don't know corp/other").await;
+    t.adam.expect("I have no space for corp/other").await;
     t.adam.say("/blocked");
     t.adam.expect("Nobody and nothing is blocked").await;
 
@@ -203,7 +203,9 @@ async fn a_blocked_person_can_only_delete_their_data() {
     t.max.delete("plan").await;
     // The space is not blocked on its own.
     t.adam.say("/unblock corp/team");
-    t.adam.expect("blocked together with its owner").await;
+    t.adam
+        .expect("is still blocked, together with something else")
+        .await;
 
     // Deleting the data does not lift the block, nor does another Telegram account.
     t.anna.say("/forget_me");
@@ -231,6 +233,150 @@ async fn a_blocked_person_can_only_delete_their_data() {
     t.adam.expect("Not blocked anymore").await;
     t.anna.connect(&mut browser).await;
     t.anna.expect("You are the owner of this space").await;
+    t.bot.stop().await;
+    t.db.drop().await;
+}
+
+/// The database knows nothing about a repository after its owner has deleted their
+/// data, but its pages are still online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_is_blocked_after_its_owner_has_left() {
+    let Some(mut t) = team(|_| ()).await else {
+        return;
+    };
+    t.world.lock().installations.insert(1, vec![1, 2]);
+    // Another administrator, who may connect it in his turn.
+    let blog = repo("anna", "blog", &["anna", "boss"]);
+    t.world.lock().repos.insert(2, blog);
+    let mut browser = Browser::new(&t.world, &t.bot, "anna");
+    t.anna.connect(&mut browser).await;
+    t.anna.expect("<b>anna/blog</b> is connected").await;
+    t.anna.send_page("Trip", "bad page");
+    t.anna.expect("Which space should").await;
+    t.anna.press("anna/blog");
+    t.anna.expect("Address:").await;
+    t.anna.press("Publish");
+    t.anna.expect("Done").await;
+    t.anna.say("/forget_me");
+    t.anna.expect("Delete your data from the bot?").await;
+    t.anna.press("Yes, delete my data");
+    t.anna.expect("Your data is deleted").await;
+
+    // GitHub is silent: the ids can be given by hand.
+    let page = "https://anna.github.io/blog/trip/";
+    t.world.lock().github_failure = Some((StatusCode::BAD_GATEWAY, "Bad Gateway"));
+    t.adam.say(&format!("/block {page}"));
+    let text = t.adam.expect("GitHub did not answer").await;
+    assert!(text.contains("https://api.github.com/repos/anna/blog"));
+    t.world.lock().github_failure = None;
+    t.adam.say("/block https://anna.github.io/other/");
+    let text = t
+        .adam
+        .expect("GitHub does not show such a repository")
+        .await;
+    assert!(text.contains("/repos/anna/other"), "{text}");
+    for wrong in ["repo:x", "github:"] {
+        t.adam.say(&format!("/block {wrong}"));
+        t.adam.expect("Send /block or /unblock with").await;
+    }
+
+    let owner = format!("GitHub account {}", github_id("anna"));
+    t.adam
+        .block(page, "Block the repository <b>anna/blog</b>?")
+        .await;
+    // Two repositories may be behind the wrong link; this one needed no such request.
+    assert_eq!(t.world.lock().anonymous, 2);
+    let mut second = Person::new("Anna2", &t.world);
+    let link = second.connect_link().await;
+    let reply = browser.connect(&link).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(reply.body.contains("This GitHub account is blocked"));
+    let mut boss = Browser::new(&t.world, &t.bot, "boss");
+    second.connect(&mut boss).await;
+    second.expect("Which repository").await;
+    second.press("anna/blog");
+    second.expect("<b>anna/blog</b> cannot be connected").await;
+
+    // Unblocking finds it in the same way, now without the App.
+    let installations = std::mem::take(&mut t.world.lock().installations);
+    t.adam.say("/unblock anna/blog");
+    t.adam.expect("Not blocked anymore: <b>anna/blog</b>").await;
+    assert_eq!(t.world.lock().anonymous, 3);
+    t.adam.say("/block https://github.com/corp/team");
+    let text = t
+        .adam
+        .expect("Block the repository <b>corp/team</b>?")
+        .await;
+    assert!(text.contains("The owner is an organization"), "{text}");
+    t.adam.press("Cancel");
+    t.adam.expect("Nobody was blocked").await;
+
+    // By the ids. Each block is on its own.
+    t.world.lock().installations = installations;
+    t.adam.say("/block repo:77");
+    t.adam.expect("Its owner is not blocked").await;
+    t.adam.block("repo:2", "Block the repository 2?").await;
+    second.press("anna/blog");
+    second.expect("<b>anna/blog</b> cannot be connected").await;
+    let id = format!("github:{}", github_id("anna"));
+    t.adam.block(&id, &format!("Block the {owner}?")).await;
+    let link = second.connect_link().await;
+    let reply = browser.connect(&link).await;
+    assert!(reply.body.contains("This GitHub account is blocked"));
+    t.adam.say("/blocked");
+    t.adam.expect("Press to unblock").await;
+    t.adam.press(&format!("Unblock {owner}"));
+    t.adam.expect("Not blocked anymore").await;
+    t.adam.press("Unblock repository 2");
+    t.adam.expect("Not blocked anymore").await;
+    second.press("anna/blog");
+    second.expect("<b>anna/blog</b> is connected").await;
+
+    // Renamed since: the old name is in the database, the new one is on GitHub.
+    t.world.lock().repos.get_mut(&2).unwrap().name = "diary".into();
+    t.adam.say("/block https://anna.github.io/diary/trip/");
+    t.adam.expect("Block the space <b>anna/blog</b>?").await;
+
+    // The main site matches every address of the owner, except for other sites.
+    let main = repo("anna", "anna.github.io", &["anna", "boss"]);
+    t.world.lock().repos.insert(3, main);
+    // Named like a page of the main site, but has no site of its own.
+    let mut trip = repo("anna", "trip", &["anna"]);
+    trip.pages = None;
+    t.world.lock().repos.insert(4, trip);
+    let site = db::Repo {
+        id: 3,
+        owner: "anna".into(),
+        name: "anna.github.io".into(),
+    };
+    let (who, url) = (person(second.id), "https://anna.github.io");
+    db::connect_space(&t.db.pool, &who, 1, &site, 1, url, 5)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM spaces WHERE repo_id = 2")
+        .execute(&t.db.pool)
+        .await
+        .unwrap();
+    for (link, question) in [
+        (
+            "https://anna.github.io/diary/",
+            "the repository <b>anna/diary</b>?",
+        ),
+        (
+            "https://anna.github.io/trip/",
+            "the space <b>anna/anna.github.io</b>?",
+        ),
+        (
+            "https://anna.github.io",
+            "the space <b>anna/anna.github.io</b>?",
+        ),
+    ] {
+        t.adam.say(&format!("/block {link}"));
+        t.adam.expect(question).await;
+    }
+    t.world.lock().github_failure = Some((StatusCode::BAD_GATEWAY, "Bad Gateway"));
+    t.adam.say("/block https://anna.github.io/diary/");
+    t.adam.expect("the space <b>anna/anna.github.io</b>?").await;
     t.bot.stop().await;
     t.db.drop().await;
 }

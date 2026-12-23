@@ -125,7 +125,7 @@ A guideline; justified changes go in the report.
 - `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
 - `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id UNIQUE, username NULL, first_name, code_hash NULL, code_tries INT, created_at)` — one `/connect` attempt, 15 minutes
 - `connect_options(id UUID PK, tg_id, installation_id, repo_id, github_owner, github_repo, github_user_id, position INT, confirmed BOOL, created_at)` — repositories that the user administers, as GitHub said at the sign-in, 15 minutes. They can be connected only after the code from the browser (`confirmed`)
-- `blocks(target_kind CHECK IN ('person','repo'), target_id BIGINT, kind CHECK IN ('person','repo','github'), id BIGINT, created_at, PK(target_kind, target_id, kind, id))` — one decision of the administrator (the target) is one or several rows. Ids only, no foreign keys: a block outlives the person's data
+- `blocks(target_kind CHECK IN ('person','repo','github'), target_id BIGINT, kind CHECK IN ('person','repo','github'), id BIGINT, created_at, PK(target_kind, target_id, kind, id))` — one decision of the administrator (the target) is one or several rows. Ids only, no foreign keys: a block outlives the person's data
 - `connect_attempts(tg_id, created_at)` — for the limit on `/connect`, 1 hour
 
 **Migrations only add things** (tables, nullable columns, wider checks). The previous version of the bot has to work on the new schema, otherwise a deploy cannot be rolled back. For the same reason the bot starts even if the database has migrations that it does not know.
@@ -223,9 +223,11 @@ GitHub errors at any step: the user gets a clear message without technical detai
 ### 6.2. Blocks
 
 - `BOT_ADMIN` is one Telegram id. For everybody else the commands answer like any unknown command, and they are not in the menu.
-- `/block` and `/unblock` take a Telegram ID, `@username`, `owner/repo`, or a link to a page, a site or a repository. `/block` shows the target and asks to confirm. `/blocked` lists the blocks with buttons to lift them.
+- `/block` and `/unblock` take a Telegram ID, `@username`, `owner/repo`, a link to a page, a site or a repository, `repo:<id>` or `github:<id>` (ids on GitHub). `/block` shows the target and asks to confirm. `/blocked` lists the blocks with buttons to lift them.
 - **A blocked person** can use only `/forget_me` and `/privacy`. The repositories of all their spaces and the GitHub accounts that connected them are blocked with them. Other people's spaces, where they are a member, go on working.
 - **A blocked space** is blocked by GitHub's repository id, together with the GitHub account of its owner. Publishing and invites stop for everyone, old invites and buttons included. Deleting pages, `/list` and `/members` work. The owner's other spaces go on working.
+- **A repository that is not in the database**, for example after its owner's `/forget_me`: the bot asks GitHub for its id and the id of its owner and blocks both. For `<owner>.github.io/<name>/…` it looks for `<owner>/<name>`, then for `<owner>/<owner>.github.io`. It asks as the App if the App is installed there, otherwise without a token. If the owner is an organization, the bot warns that people sign in with their own accounts, which are not blocked. A site on a custom domain is found only while the space is in the database.
+- `repo:<id>` and `github:<id>` need no answer from GitHub. If there is no answer, the bot says where to find both ids.
 - `/connect` refuses a blocked person, GitHub account or repository. A blocked GitHub account is told so right after the sign-in, on the page.
 - The bot does not tell the blocked person or the owner by itself; they see it when they try. Published pages stay online.
 - Unblocking a target removes everything blocked together with it. A space blocked on its own and through its owner stays blocked until both blocks are lifted.

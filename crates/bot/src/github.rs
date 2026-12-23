@@ -91,7 +91,11 @@ struct RepoResponse {
 
 #[derive(Deserialize)]
 struct OwnerResponse {
+    id: i64,
     login: String,
+    /// `User` or `Organization`.
+    #[serde(rename = "type", default)]
+    kind: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -302,6 +306,65 @@ pub async fn owner_is_admin(gh: &Octocrab, space: &Membership) -> Result<bool> {
         bail!("GitHub answered about another account");
     }
     Ok(answer.permission == "admin")
+}
+
+/// A repository that may have nothing to do with the bot.
+pub struct AnyRepo {
+    pub repo: Repo,
+    pub owner_id: i64,
+    pub owner_is_organization: bool,
+    pub has_pages: bool,
+}
+
+/// Asks GitHub about a repository by its name. `None`: there is no such repository, or
+/// it is private and the App is not installed there.
+pub async fn look_up_repo(cfg: &Config, owner: &str, name: &str) -> Result<Option<AnyRepo>> {
+    #[derive(Deserialize)]
+    struct Installation {
+        id: i64,
+    }
+    async fn get(gh: &Octocrab, route: &str) -> octocrab::Result<AnyRepo> {
+        let r: RepoResponse = gh.get(route, None::<&()>).await?;
+        Ok(AnyRepo {
+            repo: r.repo(),
+            owner_id: r.owner.id,
+            owner_is_organization: r.owner.kind == "Organization",
+            has_pages: r.has_pages,
+        })
+    }
+    let route = format!("/repos/{owner}/{name}");
+
+    // As the App, which also sees private repositories. It stays installed after the
+    // owner has deleted their data from the bot.
+    let as_app = async {
+        let app = &cfg.github_app;
+        let gh = builder(&cfg.github_api_url)?
+            .app(app.id.into(), app.private_key.clone())
+            .build()?;
+        let installation: Installation =
+            gh.get(format!("{route}/installation"), None::<&()>).await?;
+        let gh = installation_client(cfg, installation.id, None)?;
+        Ok::<_, anyhow::Error>(get(&gh, &route).await?)
+    };
+    let refusal = match as_app.await {
+        Ok(repo) => return Ok(Some(repo)),
+        Err(e) => e,
+    };
+    // Not installed, or suspended: a public repository can be read without a token.
+    // GitHub allows few such requests.
+    let gh = builder(&cfg.github_api_url)?.build()?;
+    match get(&gh, &route).await {
+        Ok(repo) => Ok(Some(repo)),
+        Err(e) if matches!(status(&e), Some((StatusCode::NOT_FOUND, _))) => {
+            let refusal_status = refusal.downcast_ref().and_then(status);
+            match refusal_status {
+                Some((StatusCode::NOT_FOUND, _)) => Ok(None),
+                // The App may know more, but could not ask.
+                _ => Err(refusal).context("looking for a repository as the App"),
+            }
+        }
+        Err(e) => Err(e).context("looking for a repository"),
+    }
 }
 
 /// Whether the bot could publish to a repository.

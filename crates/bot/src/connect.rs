@@ -29,7 +29,9 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, User};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::{self, CodeOutcome, ConnectOption, ConnectOutcome, Connecting, Membership};
+use crate::db::{
+    self, BlockTarget, CodeOutcome, ConnectOption, ConnectOutcome, Connecting, Membership,
+};
 use crate::github::{self, PagesCheck, UserAccess};
 use crate::telegram::{random_code, tg_id, App, Tg};
 use crate::texts;
@@ -324,7 +326,7 @@ async fn try_callback(app: &App, browser: Option<&str>, answer: Answer) -> Resul
 
 /// Remembers the repositories that can be connected and shows the code for it.
 async fn offer(app: &App, who: &Connecting, browser: &str, access: UserAccess) -> Result<Response> {
-    if db::is_github_blocked(&app.db, access.user_id).await? {
+    if db::is_blocked(&app.db, BlockTarget::Github(access.user_id)).await? {
         let (title, body) = texts::web_github_blocked();
         return Ok(page(StatusCode::FORBIDDEN, title, &body));
     }

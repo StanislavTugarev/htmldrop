@@ -63,6 +63,8 @@ struct Fake {
     logins: HashMap<&'static str, Option<&'static str>>,
     /// Requests about somebody's rights in a repository.
     rights_checked: usize,
+    /// Requests without a token.
+    anonymous: usize,
     // Pages
     site: Files,
     deploys_broken: bool,
@@ -318,6 +320,22 @@ impl Fake {
             .repos
             .iter()
             .find(|(_, r)| r.owner == owner && r.name == name);
+        // The App looks for any repository, whether it is installed there or not.
+        let known = repo.map(|(id, r)| (*id, r.describe(*id, None)));
+        let answer = |found: Option<Value>| match found {
+            Some(found) => Some(Json(found).into_response()),
+            None => Some(github_error(StatusCode::NOT_FOUND, "Not Found")),
+        };
+        if route == "installation" {
+            assert_eq!(token.split('.').count(), 3, "a JWT is expected");
+            let mut all = self.installations.iter();
+            let installation = known.and_then(|(id, _)| all.find(|(_, r)| r.contains(&id)));
+            return answer(installation.map(|(id, _)| json!({ "id": id })));
+        }
+        if route.is_empty() && (token.is_empty() || token.ends_with("-all")) {
+            self.anonymous += usize::from(token.is_empty());
+            return answer(known.map(|(_, repo)| repo));
+        }
         let Some((id, repo)) = repo else {
             return Some(github_error(
                 StatusCode::MOVED_PERMANENTLY,
@@ -484,7 +502,11 @@ impl Fake {
 impl FakeRepo {
     fn describe(&self, id: u64, user: Option<&str>) -> Value {
         json!({
-            "id": id, "name": self.name, "owner": { "login": self.owner },
+            "id": id, "name": self.name,
+            "owner": {
+                "login": self.owner, "id": github_id(&self.owner),
+                "type": if self.admins.contains(&&*self.owner) { "User" } else { "Organization" },
+            },
             "archived": false, "has_pages": self.pages.is_some(),
             "permissions": { "admin": user.is_some_and(|u| self.admins.contains(&u)) },
         })
