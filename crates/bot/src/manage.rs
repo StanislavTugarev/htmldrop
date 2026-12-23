@@ -457,7 +457,7 @@ mod tests {
     use teloxide::types::ParseMode;
 
     use crate::config::tests::test_config;
-    use crate::db::tests::{bootstrap_cfg, test_pool, unique_id};
+    use crate::db::tests::{test_pool, test_space, unique_id};
     use crate::github::tests::{body_of, calls, fake_github};
 
     type Sent = Arc<Mutex<Vec<(String, Value)>>>;
@@ -534,7 +534,7 @@ mod tests {
         async fn new() -> Option<World> {
             let db = test_pool().await?;
             let owner = unique_id();
-            let space_id = db::bootstrap(&db, &bootstrap_cfg(owner)).await.unwrap();
+            let space_id = test_space(&db, owner).await;
             let (author, stranger) = (unique_id(), unique_id());
             for (tg_id, name) in [(author, "Author"), (stranger, "Stranger")] {
                 let code = random_id(20);
@@ -712,7 +712,7 @@ mod tests {
         let Some(w) = World::new().await else { return };
         let (bot, sent) = fake_telegram().await;
         let page = w.add_page("pages/x", "X").await;
-        // The config has no PAT for this space, so the GitHub client is an error.
+        // Nobody answers at the address of GitHub in the test config.
         assert!(db::claim_page_deletion(&w.app.db, page.id).await.unwrap());
         let (id, space) = (page.id, w.space(w.owner).await);
         let (chat, message) = (ChatId(1), MessageId(5));

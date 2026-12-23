@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.auth_kind,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  s.disconnected_at IS NOT NULL AS \"disconnected!\"\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.space_id = $1 AND m.tg_id = $2 AND s.disconnected_at IS NULL",
+  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS \"disconnected!\"\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.space_id = $1 AND m.tg_id = $2\n             AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL",
   "describe": {
     "columns": [
       {
@@ -60,17 +60,6 @@
       },
       {
         "ordinal": 5,
-        "name": "auth_kind",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "spaces",
-            "name": "auth_kind"
-          }
-        }
-      },
-      {
-        "ordinal": 6,
         "name": "repo_id",
         "type_info": "Int8",
         "origin": {
@@ -81,7 +70,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 6,
         "name": "installation_id",
         "type_info": "Int8",
         "origin": {
@@ -92,7 +81,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 7,
         "name": "pages_base_url",
         "type_info": "Text",
         "origin": {
@@ -103,7 +92,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 8,
         "name": "disconnected!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -121,12 +110,11 @@
       false,
       false,
       false,
-      false,
       true,
       true,
       false,
       null
     ]
   },
-  "hash": "53344d5f992622d22586530e1deb5293dfdfbe85daa8e053f864159a9f0aa3e2"
+  "hash": "786c173fc67de9de8a22a19f8e20a48f7a3a3525ae925ca4dd82fe86cec39a8d"
 }

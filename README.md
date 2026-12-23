@@ -49,20 +49,17 @@ To replace a page, send a new file and choose the same address.
 1. **Make a space.** Create a repository from [htmldrop-template](https://github.com/StanislavTugarev/htmldrop-template) and follow its README.
 2. **Deploy the bot.** [`deploy/README.md`](deploy/README.md) describes Google Cloud Run with a Postgres database on Neon, from an empty project to updates and rollbacks.
 
-The bot gets access to a repository in one of two ways:
-
-- **a fine-grained token** for one repository, set by the person who runs the bot (`BOOTSTRAP_*`);
-- **a GitHub App**, with which people connect their own repositories through `/connect` (`GITHUB_APP_*` and `SPACE_CREATORS`). Do not open it to everyone yet: [`SPEC.md`](SPEC.md) lists what has to be done first.
+The bot gets access to repositories through a GitHub App of yours. People listed in `SPACE_CREATORS` connect their own repositories with `/connect`. Do not open it to everyone yet: [`SPEC.md`](SPEC.md) lists what has to be done first.
 
 ## Development
 
-You need stable Rust, a Postgres database, a space, and a separate bot from [@BotFather](https://t.me/BotFather). Do not use the token of a deployed bot: starting it locally switches the deployed one off.
+You need stable Rust, a Postgres database, a space, a separate bot from [@BotFather](https://t.me/BotFather) and a separate GitHub App. Do not use the token of a deployed bot: starting it locally switches the deployed one off.
 
 ```bash
 cp .env.example .env
 ```
 
-Fill in `TELEGRAM_BOT_TOKEN`, `DATABASE_URL` and the five `BOOTSTRAP_*` variables, then start the bot. It creates its tables itself.
+Fill in `TELEGRAM_BOT_TOKEN`, `DATABASE_URL`, `PUBLIC_BASE_URL`, the five `GITHUB_APP_*` variables and your Telegram id in `SPACE_CREATORS`, then start the bot. It creates its tables itself. `/connect` needs an address that a browser can open, see [Local development](deploy/README.md#local-development).
 
 ```bash
 cargo run -p bot

@@ -5,7 +5,7 @@ use reqwest::redirect::Policy;
 use reqwest::Url;
 
 use super::*;
-use crate::config::{tests::test_key, GithubApp, SpaceCreators};
+use crate::config::SpaceCreators;
 use crate::github;
 
 const BOT_URL: &str = "https://bot.example";
@@ -129,7 +129,7 @@ struct Reply {
     body: String,
 }
 
-fn repo(owner: &str, name: &str, admins: &[&'static str]) -> FakeRepo {
+pub fn repo(owner: &str, name: &str, admins: &[&'static str]) -> FakeRepo {
     FakeRepo {
         owner: owner.into(),
         name: name.into(),
@@ -139,16 +139,7 @@ fn repo(owner: &str, name: &str, admins: &[&'static str]) -> FakeRepo {
     }
 }
 
-fn with_app(mut cfg: Config, creators: SpaceCreators) -> Arc<Config> {
-    cfg.github_web_url = cfg.github_api_url.clone();
-    cfg.github_app = Some(GithubApp {
-        id: 7,
-        slug: "htmldrop".into(),
-        private_key: octocrab::auth::EncodingKey::from_rsa_pem(test_key().as_bytes()).unwrap(),
-        client_id: "Iv1.test".into(),
-        client_secret: "app-secret".into(),
-        base_url: BOT_URL.into(),
-    });
+fn with_creators(mut cfg: Config, creators: SpaceCreators) -> Arc<Config> {
     cfg.space_creators = creators;
     Arc::new(cfg)
 }
@@ -169,8 +160,10 @@ impl Person {
     }
 }
 
+/// Spaces besides the one from `start_world`.
 async fn spaces(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM spaces WHERE auth_kind = 'app'")
+    sqlx::query_scalar("SELECT count(*) FROM spaces WHERE installation_id <> $1")
+        .bind(FIRST_INSTALLATION as i64)
         .fetch_one(pool)
         .await
         .unwrap()
@@ -185,7 +178,7 @@ async fn connects_a_repository_and_publishes() {
     let mut anna = Person::new("Anna", &world);
     anna.username = Some("anna_real");
     let mut boris = Person::new("Boris", &world);
-    let cfg = with_app(cfg, SpaceCreators::Only(vec![anna.id]));
+    let cfg = with_creators(cfg, SpaceCreators::Only(vec![anna.id]));
     let bot = Process::start(&db.url, &cfg, false).await;
 
     // Only SPACE_CREATORS get further than strangers.
@@ -232,7 +225,9 @@ async fn connects_a_repository_and_publishes() {
     world.lock().installations.insert(2, vec![100]);
     let reply = browser.back_from_installation().await;
     assert!(reply.body.contains("Go back to Telegram"), "{}", reply.body);
-    anna.expect("<b>anna/pages</b> is connected").await;
+    let text = anna.expect("<b>anna/pages</b> is connected").await;
+    let install = "/apps/htmldrop/installations/new\">on GitHub</a>";
+    assert!(text.contains(install), "{text}");
     assert_eq!(spaces(&db.pool).await, 1);
 
     // The attempt is over: neither the link nor the cookie work anymore.
@@ -289,7 +284,7 @@ async fn sign_in_link_from_another_browser_connects_nothing() {
         w.installations.insert(1, vec![100]);
         w.installations.insert(2, vec![200]);
     }
-    let cfg = with_app(cfg, SpaceCreators::Everyone);
+    let cfg = with_creators(cfg, SpaceCreators::Everyone);
     let bot = Process::start(&db.url, &cfg, false).await;
     let mut his = Browser::new(&world, &bot, "mallory");
     let mut hers = Browser::new(&world, &bot, "anna");
@@ -336,7 +331,7 @@ async fn several_spaces_and_repositories() {
     let Some(db) = OwnDb::create().await else {
         return;
     };
-    // Olga already owns the space with a token.
+    // Olga already owns a space.
     let (world, mut olga, cfg) = start_world(&db.pool).await;
     {
         let mut w = world.lock();
@@ -353,7 +348,7 @@ async fn several_spaces_and_repositories() {
         w.repos.insert(6, repo("sso", "team", &["olga"]));
         w.installations.insert(2, vec![6]);
     }
-    let cfg = with_app(cfg, SpaceCreators::Everyone);
+    let cfg = with_creators(cfg, SpaceCreators::Everyone);
     let bot = Process::start(&db.url, &cfg, false).await;
     let mut browser = Browser::new(&world, &bot, "olga");
 
@@ -363,7 +358,8 @@ async fn several_spaces_and_repositories() {
     let link = olga.connect_link().await;
     let reply = browser.connect(&link).await;
     assert!(reply.body.contains("Choose a repository in Telegram"));
-    olga.expect("Which repository").await;
+    let text = olga.expect("Which repository").await;
+    assert!(text.contains("Another repository?"), "{text}");
     olga.press("olga/no-pages");
     olga.expect("<b>olga/no-pages</b> is not connected").await;
     olga.press("olga/branch");
@@ -395,7 +391,7 @@ async fn several_spaces_and_repositories() {
     olga.expect("Address:").await;
     olga.press("Publish");
     olga.expect("Done").await;
-    assert_eq!(world.lock().pull_repos, ["olga/blog"]);
+    assert_eq!(world.lock().pull_repos.last().unwrap(), "olga/blog");
 
     // So do the commands.
     olga.say("/list");
@@ -417,20 +413,12 @@ async fn several_spaces_and_repositories() {
     olga.press("Yes, delete");
     olga.expect("no longer opens on the site").await;
 
-    // The space with a token cannot be disconnected, there is no button for it.
     olga.say("/spaces");
     let text = olga.expect("Your spaces").await;
     assert!(
         text.contains("olga/blog") && text.contains("test-owner/"),
         "{text}"
     );
-    let shown = world.lock().chats[&olga.id]
-        .values()
-        .last()
-        .unwrap()
-        .1
-        .clone();
-    assert_eq!(shown.as_array().unwrap().len(), 1, "{shown}");
     olga.press("Disconnect olga/blog");
     olga.expect("The site stays online").await;
     olga.press("Cancel");
@@ -455,7 +443,7 @@ async fn disconnected_and_lost_repositories() {
         w.installations.insert(1, vec![1]);
     }
     let creators = SpaceCreators::Only(vec![anna.id, boss.id]);
-    let bot = Process::start(&db.url, &with_app(cfg, creators), false).await;
+    let bot = Process::start(&db.url, &with_creators(cfg, creators), false).await;
     let mut annas = Browser::new(&world, &bot, "anna");
     let mut bosses = Browser::new(&world, &bot, "boss");
 
@@ -550,7 +538,7 @@ async fn temporary_github_errors_do_not_disconnect() {
         w.repos.insert(1, repo("anna", "pages", &["anna"]));
         w.installations.insert(1, vec![1]);
     }
-    let cfg = with_app(cfg, SpaceCreators::Everyone);
+    let cfg = with_creators(cfg, SpaceCreators::Everyone);
     let bot = Process::start(&db.url, &cfg, false).await;
     let link = anna.connect_link().await;
     Browser::new(&world, &bot, "anna").connect(&link).await;
@@ -590,7 +578,7 @@ async fn temporary_github_errors_do_not_disconnect() {
     for url in ["http://127.0.0.1:1", &silent] {
         let (_, _, mut cfg) = start_world(&db.pool).await;
         cfg.github_api_url = url.into();
-        let cfg = with_app(cfg, SpaceCreators::Everyone);
+        let cfg = with_creators(cfg, SpaceCreators::Everyone);
         assert!(github::find_repo(&cfg, &space).await.is_err(), "{url}");
     }
     let all = world.lock().installations.insert(1, vec![]);
@@ -609,50 +597,55 @@ async fn temporary_github_errors_do_not_disconnect() {
     db.drop().await;
 }
 
-/// The owner of the space with a PAT connects the same repository.
+/// Earlier versions could serve one repository with a token from the settings. Its
+/// space has no installation of the App.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repository_with_a_token_moves_to_the_app() {
+async fn space_with_a_token_goes_on_with_the_app() {
     let Some(db) = OwnDb::create().await else {
         return;
     };
     let (world, mut olga, cfg) = start_world(&db.pool).await;
-    let space = db::memberships(&db.pool, olga.id).await.unwrap().remove(0);
-    assert_eq!(space.repo_id, None);
-    crate::remember_repo_id(&db.pool, &cfg, space.space_id, olga.id)
-        .await
-        .unwrap();
-    {
-        let mut w = world.lock();
-        let name = &space.github_repo;
-        w.repos.insert(500, repo("test-owner", name, &["olga"]));
-        w.installations.insert(1, vec![500]);
-    }
-    let cfg = with_app(cfg, SpaceCreators::Everyone);
+    let mut max = Person::new("Max", &world);
+    let cfg = with_creators(cfg, SpaceCreators::Only(vec![olga.id]));
     let bot = Process::start(&db.url, &cfg, false).await;
     olga.publish("Trip").await;
+    olga.say("/invite");
+    let invite = olga.expect("start=inv_").await;
+    let code = invite.rsplit("start=").next().unwrap();
+    max.say(&format!("/start {code}"));
+    max.expect("You were added").await;
+    sqlx::query("UPDATE spaces SET auth_kind = 'pat', installation_id = NULL")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let space = db::memberships(&db.pool, olga.id).await.unwrap().remove(0);
+    assert!(space.disconnected);
+    // Buttons of old messages do not work either.
+    let by_button = db::membership(&db.pool, space.space_id, olga.id).await;
+    assert!(by_button.unwrap().is_none());
 
-    // While the token is in the settings, nothing changes.
-    let link = olga.connect_link().await;
-    Browser::new(&world, &bot, "olga").connect(&link).await;
-    olga.expect("already served by this bot with a token").await;
-    olga.say("/list");
-    olga.expect("1 total").await;
-    assert_eq!(world.lock().pull_repos.len(), 0, "published with the token");
-    bot.stop().await;
+    // Until it is connected, nobody can work with it.
+    max.send_page("Page", "x");
+    max.expect("disconnected from the bot").await;
+    olga.say("/spaces");
+    olga.expect("disconnected").await;
+    let button = format!("Disconnect {}", space.name());
+    assert!(olga.button(&button).is_none());
 
-    // Without it the same space goes on with the App.
-    let mut cfg = Arc::into_inner(cfg).unwrap();
-    cfg.bootstrap = None;
-    let bot = Process::start(&db.url, &Arc::new(cfg), false).await;
+    {
+        let mut w = world.lock();
+        let id = space.repo_id.unwrap() as u64;
+        w.repos.get_mut(&id).unwrap().admins.push("olga");
+    }
     let link = olga.connect_link().await;
     Browser::new(&world, &bot, "olga").connect(&link).await;
     olga.expect("Its pages and members are back").await;
-    olga.publish("Second").await;
-    assert_eq!(world.lock().pull_repos, [space.name()]);
-    olga.say("/list");
-    olga.expect("2 total").await;
     let now = db::memberships(&db.pool, olga.id).await.unwrap();
     assert_eq!((now.len(), now[0].space_id), (1, space.space_id));
+    olga.publish("Second").await;
+    olga.say("/list");
+    olga.expect("2 total").await;
+    max.publish("By Max").await;
     bot.stop().await;
     db.drop().await;
 }

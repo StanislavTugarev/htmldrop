@@ -1,4 +1,4 @@
-//! Postgres access: pool, migrations, bootstrap space and queries.
+//! Postgres access: pool, migrations and queries.
 
 use std::time::Duration;
 
@@ -8,8 +8,6 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
-
-use crate::config::Bootstrap;
 
 pub async fn connect(database_url: &str) -> Result<PgPool> {
     let pool = PgPoolOptions::new()
@@ -25,53 +23,6 @@ pub async fn connect(database_url: &str) -> Result<PgPool> {
     migrator.set_ignore_missing(true);
     migrator.run(&pool).await.context("running migrations")?;
     Ok(pool)
-}
-
-/// Upserts the phase 1 space from env and makes its owner a member with role `owner`.
-pub async fn bootstrap(pool: &PgPool, b: &Bootstrap) -> Result<Uuid> {
-    let mut tx = pool.begin().await?;
-    sqlx::query!(
-        "INSERT INTO users (tg_id) VALUES ($1) ON CONFLICT (tg_id) DO NOTHING",
-        b.owner_tg_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    let space_id = sqlx::query_scalar!(
-        r#"INSERT INTO spaces (id, owner_tg_id, github_owner, github_repo, auth_kind, pages_base_url)
-           VALUES ($1, $2, $3, $4, 'pat', $5)
-           ON CONFLICT (github_owner, github_repo) DO UPDATE
-           SET owner_tg_id = EXCLUDED.owner_tg_id,
-               auth_kind = 'pat',
-               installation_id = NULL,
-               disconnected_at = NULL,
-               pages_base_url = EXCLUDED.pages_base_url
-           RETURNING id"#,
-        Uuid::new_v4(),
-        b.owner_tg_id,
-        b.github_owner,
-        b.github_repo,
-        b.pages_base_url,
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    // If the owner changed in env, the previous owner stays in as a plain member.
-    sqlx::query!(
-        "UPDATE memberships SET role = 'member' WHERE space_id = $1 AND role = 'owner' AND tg_id <> $2",
-        space_id,
-        b.owner_tg_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        r#"INSERT INTO memberships (space_id, tg_id, role) VALUES ($1, $2, 'owner')
-           ON CONFLICT (space_id, tg_id) DO UPDATE SET role = 'owner'"#,
-        space_id,
-        b.owner_tg_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(space_id)
 }
 
 /// Refreshes the display name of a user who already exists (members only).
@@ -100,12 +51,12 @@ pub struct Membership {
     pub owner_tg_id: i64,
     pub github_owner: String,
     pub github_repo: String,
-    pub auth_kind: String,
-    /// GitHub's id of the repository, once the bot knows it.
+    /// GitHub's id of the repository.
     pub repo_id: Option<i64>,
     pub installation_id: Option<i64>,
     pub pages_base_url: String,
     /// The bot has no access to the repository until the owner connects it again.
+    /// This includes spaces of the versions that used a token instead of the App.
     pub disconnected: bool,
 }
 
@@ -133,9 +84,9 @@ impl Membership {
 pub async fn memberships(pool: &PgPool, tg_id: i64) -> Result<Vec<Membership>> {
     let rows = sqlx::query_as!(
         Membership,
-        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.auth_kind,
+        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,
                   s.repo_id, s.installation_id, s.pages_base_url,
-                  s.disconnected_at IS NOT NULL AS "disconnected!"
+                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS "disconnected!"
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.tg_id = $1
            ORDER BY m.created_at"#,
@@ -150,11 +101,12 @@ pub async fn memberships(pool: &PgPool, tg_id: i64) -> Result<Vec<Membership>> {
 pub async fn membership(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Option<Membership>> {
     let row = sqlx::query_as!(
         Membership,
-        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo, s.auth_kind,
+        r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,
                   s.repo_id, s.installation_id, s.pages_base_url,
-                  s.disconnected_at IS NOT NULL AS "disconnected!"
+                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS "disconnected!"
            FROM memberships m JOIN spaces s ON s.id = m.space_id
-           WHERE m.space_id = $1 AND m.tg_id = $2 AND s.disconnected_at IS NULL"#,
+           WHERE m.space_id = $1 AND m.tg_id = $2
+             AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL"#,
         space_id,
         tg_id
     )
@@ -169,9 +121,9 @@ pub async fn space_of(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Membe
     let row = sqlx::query_as!(
         Membership,
         r#"SELECT s.id AS space_id, COALESCE(m.role, 'member') AS "role!", s.owner_tg_id,
-                  s.github_owner, s.github_repo, s.auth_kind,
+                  s.github_owner, s.github_repo,
                   s.repo_id, s.installation_id, s.pages_base_url,
-                  s.disconnected_at IS NOT NULL AS "disconnected!"
+                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS "disconnected!"
            FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2
            WHERE s.id = $1"#,
         space_id,
@@ -1006,8 +958,6 @@ pub enum ConnectOutcome {
     },
     /// Another user's space works with this repository right now.
     TakenByOther,
-    /// The bot already serves this repository with a token from its settings.
-    ServedByToken,
 }
 
 /// Creates or restores the space of a repository. The caller has checked that
@@ -1022,31 +972,17 @@ pub async fn connect_space(
     repo: &Repo,
     installation_id: i64,
     pages_base_url: &str,
-    served_by_token: Option<&Bootstrap>,
 ) -> Result<ConnectOutcome> {
-    let by_token = |owner: &str, name: &str| {
-        served_by_token.is_some_and(|b| {
-            b.github_owner.eq_ignore_ascii_case(owner) && b.github_repo.eq_ignore_ascii_case(name)
-        })
-    };
     let mut tx = pool.begin().await?;
     let existing = sqlx::query!(
-        r#"SELECT id, owner_tg_id, github_owner, github_repo,
-                  (auth_kind = 'app' AND disconnected_at IS NULL
-                   AND installation_id = $2) IS TRUE AS "in_use!"
+        r#"SELECT id, owner_tg_id,
+                  (disconnected_at IS NULL AND installation_id = $2) IS TRUE AS "in_use!"
            FROM spaces WHERE repo_id = $1 FOR UPDATE"#,
         repo.id,
         installation_id
     )
     .fetch_optional(&mut *tx)
     .await?;
-    if by_token(&repo.owner, &repo.name)
-        || existing
-            .as_ref()
-            .is_some_and(|s| by_token(&s.github_owner, &s.github_repo))
-    {
-        return Ok(ConnectOutcome::ServedByToken);
-    }
 
     sqlx::query!(
         r#"INSERT INTO users (tg_id, username, first_name) VALUES ($1, $2, $3)
@@ -1172,8 +1108,7 @@ pub async fn rename_space(
 }
 
 /// Returns true to exactly one caller, who reports it. Does nothing if the space has
-/// been connected again through another installation. Spaces with a token from the
-/// settings cannot be disconnected.
+/// been connected again through another installation.
 pub async fn disconnect_space(
     pool: &PgPool,
     space_id: Uuid,
@@ -1181,25 +1116,13 @@ pub async fn disconnect_space(
 ) -> Result<bool> {
     let res = sqlx::query!(
         r#"UPDATE spaces SET disconnected_at = now()
-           WHERE id = $1 AND installation_id = $2
-             AND auth_kind = 'app' AND disconnected_at IS NULL"#,
+           WHERE id = $1 AND installation_id = $2 AND disconnected_at IS NULL"#,
         space_id,
         installation_id
     )
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
-}
-
-pub async fn set_repo_id(pool: &PgPool, space_id: Uuid, repo_id: i64) -> Result<()> {
-    sqlx::query!(
-        "UPDATE spaces SET repo_id = $2 WHERE id = $1",
-        space_id,
-        repo_id
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Database tests. They run only when `TEST_DATABASE_URL` points at a disposable
@@ -1218,34 +1141,9 @@ pub mod tests {
         i64::from_le_bytes(Uuid::new_v4().as_bytes()[..8].try_into().unwrap()).abs() / 2 + 1
     }
 
-    pub fn bootstrap_cfg(owner: i64) -> Bootstrap {
-        Bootstrap {
-            owner_tg_id: owner,
-            github_owner: "test-owner".into(),
-            github_repo: format!("repo-{}", Uuid::new_v4()),
-            github_token: "unused".into(),
-            pages_base_url: "https://test-owner.github.io/repo".into(),
-        }
-    }
-
-    #[tokio::test]
-    async fn bootstrap_is_idempotent_and_moves_ownership() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let (old_owner, new_owner) = (unique_id(), unique_id());
-        let mut b = bootstrap_cfg(old_owner);
-        let id1 = bootstrap(&pool, &b).await.unwrap();
-        let id2 = bootstrap(&pool, &b).await.unwrap();
-        assert_eq!(id1, id2);
-
-        b.owner_tg_id = new_owner;
-        bootstrap(&pool, &b).await.unwrap();
-        let old = membership(&pool, id1, old_owner).await.unwrap().unwrap();
-        let new = membership(&pool, id1, new_owner).await.unwrap().unwrap();
-        assert_eq!(old.role, "member");
-        assert!(new.is_owner());
-        assert_eq!(new.owner_tg_id, new_owner);
+    /// A new space of `owner` with a repository of its own.
+    pub async fn test_space(pool: &PgPool, owner: i64) -> Uuid {
+        new_space(connect_repo(pool, owner, &some_repo("repo"), 1).await)
     }
 
     #[tokio::test]
@@ -1254,7 +1152,7 @@ pub mod tests {
             return;
         };
         let owner = unique_id();
-        let space = bootstrap(&pool, &bootstrap_cfg(owner)).await.unwrap();
+        let space = test_space(&pool, owner).await;
         let code = format!("c{}", Uuid::new_v4().simple());
         create_invite(
             &pool,
@@ -1304,7 +1202,7 @@ pub mod tests {
             return;
         };
         let owner = unique_id();
-        let space = bootstrap(&pool, &bootstrap_cfg(owner)).await.unwrap();
+        let space = test_space(&pool, owner).await;
         let code = format!("c{}", Uuid::new_v4().simple());
         create_invite(
             &pool,
@@ -1335,7 +1233,7 @@ pub mod tests {
             return;
         };
         let owner = unique_id();
-        let space = bootstrap(&pool, &bootstrap_cfg(owner)).await.unwrap();
+        let space = test_space(&pool, owner).await;
         let new = |slug: &'static str| NewPending {
             tg_id: owner,
             space_id: space,
@@ -1464,7 +1362,7 @@ pub mod tests {
         );
     }
 
-    fn person(tg_id: i64) -> Connecting {
+    pub fn person(tg_id: i64) -> Connecting {
         Connecting {
             tg_id,
             username: None,
@@ -1478,9 +1376,8 @@ pub mod tests {
         who: i64,
         repo: &Repo,
         installation: i64,
-        token: Option<&Bootstrap>,
     ) -> ConnectOutcome {
-        connect_space(pool, &person(who), repo, installation, "https://s", token)
+        connect_space(pool, &person(who), repo, installation, "https://s")
             .await
             .unwrap()
     }
@@ -1511,7 +1408,7 @@ pub mod tests {
         };
         let (anna, member, boris) = (unique_id(), unique_id(), unique_id());
         let first = some_repo("site");
-        let old = new_space(connect_repo(&pool, anna, &first, 1, None).await);
+        let old = new_space(connect_repo(&pool, anna, &first, 1).await);
         let expires = Utc::now() + chrono::Duration::hours(1);
         let code = format!("c{}", Uuid::new_v4().simple());
         create_invite(&pool, &code, old, anna, expires, 1)
@@ -1530,7 +1427,7 @@ pub mod tests {
             owner: "owner".into(),
             name: first.name.to_uppercase(),
         };
-        let new = new_space(connect_repo(&pool, boris, &second, 2, None).await);
+        let new = new_space(connect_repo(&pool, boris, &second, 2).await);
         assert_ne!(new, old);
         assert_eq!(count_pages(&pool, new, None).await.unwrap(), 0);
         assert_eq!(members(&pool, new).await.unwrap().len(), 1);
@@ -1544,7 +1441,7 @@ pub mod tests {
             name: format!("{}-renamed", first.name),
             ..first
         };
-        let back = connect_repo(&pool, anna, &renamed, 1, None).await;
+        let back = connect_repo(&pool, anna, &renamed, 1).await;
         let expected = ConnectOutcome::Connected {
             space_id: old,
             restored: true,
@@ -1564,11 +1461,11 @@ pub mod tests {
         };
         let (anna, boris) = (unique_id(), unique_id());
         let repo = some_repo("site");
-        let old = new_space(connect_repo(&pool, anna, &repo, 1, None).await);
+        let old = new_space(connect_repo(&pool, anna, &repo, 1).await);
         upsert_page(&pool, old, "pages/x", true, "X", anna, Utc::now())
             .await
             .unwrap();
-        let taken = connect_repo(&pool, boris, &repo, 1, None).await;
+        let taken = connect_repo(&pool, boris, &repo, 1).await;
         assert_eq!(taken, ConnectOutcome::TakenByOther);
         assert!(memberships(&pool, boris).await.unwrap().is_empty());
 
@@ -1580,7 +1477,7 @@ pub mod tests {
             !disconnect_space(&pool, old, Some(1)).await.unwrap(),
             "reported once"
         );
-        let outcome = connect_repo(&pool, boris, &repo, 1, None).await;
+        let outcome = connect_repo(&pool, boris, &repo, 1).await;
         let ConnectOutcome::Connected {
             space_id: new,
             restored: false,
@@ -1595,39 +1492,10 @@ pub mod tests {
 
         // Now Boris is the owner. Anna gets it back only as a new space, and only
         // because the App was reinstalled, which takes an administrator.
-        let taken = connect_repo(&pool, anna, &repo, 1, None).await;
+        let taken = connect_repo(&pool, anna, &repo, 1).await;
         assert_eq!(taken, ConnectOutcome::TakenByOther);
-        let again = new_space(connect_repo(&pool, anna, &repo, 2, None).await);
+        let again = new_space(connect_repo(&pool, anna, &repo, 2).await);
         assert!(again != old && again != new);
         assert_eq!(count_pages(&pool, again, None).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn repository_with_a_token_moves_to_the_app_only_without_the_token() {
-        let Some(pool) = test_pool().await else {
-            return;
-        };
-        let owner = unique_id();
-        let token = bootstrap_cfg(owner);
-        let space = bootstrap(&pool, &token).await.unwrap();
-        let mut repo = Repo {
-            id: unique_id(),
-            owner: token.github_owner.to_uppercase(),
-            name: token.github_repo.clone(),
-        };
-        set_repo_id(&pool, space, repo.id).await.unwrap();
-        assert!(!disconnect_space(&pool, space, None).await.unwrap());
-        let by_name = connect_repo(&pool, owner, &repo, 1, Some(&token)).await;
-        assert_eq!(by_name, ConnectOutcome::ServedByToken);
-        repo.name.push_str("-renamed");
-        let by_id = connect_repo(&pool, owner, &repo, 1, Some(&token)).await;
-        assert_eq!(by_id, ConnectOutcome::ServedByToken);
-
-        let moved = connect_repo(&pool, owner, &repo, 1, None).await;
-        assert!(
-            matches!(moved, ConnectOutcome::Connected { space_id, restored: true, .. } if space_id == space)
-        );
-        let m = membership(&pool, space, owner).await.unwrap().unwrap();
-        assert_eq!((m.auth_kind.as_str(), m.installation_id), ("app", Some(1)));
     }
 }

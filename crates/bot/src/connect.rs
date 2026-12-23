@@ -11,7 +11,7 @@
 //! - Repositories come from GitHub with the user's own token, and only those where
 //!   the user is an administrator. `installation_id` in the URL is never used.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::extract::{Form, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,7 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, User};
 use uuid::Uuid;
 
-use crate::config::{Config, GithubApp};
+use crate::config::Config;
 use crate::db::{self, ConnectOption, ConnectOutcome, Connecting, Membership};
 use crate::github::{self, PagesCheck, UserAccess};
 use crate::telegram::{random_code, tg_id, App, Tg};
@@ -47,10 +47,6 @@ pub fn is_connect_callback(data: &str) -> bool {
         .any(|p| data.starts_with(p))
 }
 
-fn github_app(cfg: &Config) -> Result<&GithubApp> {
-    cfg.github_app.as_ref().context("no GitHub App configured")
-}
-
 /// `/connect`: sends a personal link.
 pub async fn on_connect(bot: &Tg, chat_id: ChatId, user: &User, app: &App) -> Result<()> {
     let who = Connecting {
@@ -65,7 +61,7 @@ pub async fn on_connect(bot: &Tg, chat_id: ChatId, user: &User, app: &App) -> Re
     }
     let link = random_code(SECRET_LEN);
     db::start_connect(&app.db, &link, &who).await?;
-    let url = format!("{}/github/connect?t={link}", github_app(&app.cfg)?.base_url);
+    let url = format!("{}/github/connect?t={link}", app.cfg.github_app.base_url);
     let button = InlineKeyboardButton::url(texts::CONNECT_BUTTON, Url::parse(&url)?);
     bot.send_message(chat_id, texts::connect_intro())
         .reply_markup(InlineKeyboardMarkup::new([[button]]))
@@ -126,7 +122,7 @@ fn redirect(url: &str) -> Response {
 }
 
 fn sign_in_url(cfg: &Config, state: &str) -> Result<String> {
-    let app = github_app(cfg)?;
+    let app = &cfg.github_app;
     let url = Url::parse_with_params(
         &format!("{}/login/oauth/authorize", cfg.github_web_url),
         [
@@ -138,12 +134,9 @@ fn sign_in_url(cfg: &Config, state: &str) -> Result<String> {
     Ok(url.into())
 }
 
-fn install_url(cfg: &Config) -> Result<String> {
-    let slug = &github_app(cfg)?.slug;
-    Ok(format!(
-        "{}/apps/{slug}/installations/new",
-        cfg.github_web_url
-    ))
+fn install_url(cfg: &Config) -> String {
+    let slug = &cfg.github_app.slug;
+    format!("{}/apps/{slug}/installations/new", cfg.github_web_url)
 }
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
@@ -185,7 +178,7 @@ async fn confirm(State(web): State<Web>, headers: HeaderMap, Form(link): Form<Li
 
 async fn try_confirm(app: &App, headers: &HeaderMap, link: &str) -> Result<Response> {
     // A form on somebody else's site must not confirm on the user's behalf.
-    let own = Url::parse(&github_app(&app.cfg)?.base_url)?.origin();
+    let own = Url::parse(&app.cfg.github_app.base_url)?.origin();
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if origin != Some(own.ascii_serialization().as_str()) {
         tracing::warn!(?origin, "confirmation from another site rejected");
@@ -256,7 +249,7 @@ async fn try_callback(web: &Web, browser: Option<&str>, answer: Answer) -> Resul
     };
     let access = github::user_access(&app.cfg, &code).await?;
     if !access.installed {
-        return Ok(redirect(&install_url(&app.cfg)?));
+        return Ok(redirect(&install_url(&app.cfg)));
     }
     offer(web, &who, access).await
 }
@@ -293,7 +286,7 @@ async fn offer(web: &Web, who: &Connecting, access: UserAccess) -> Result<Respon
                 .iter()
                 .map(|r| (r.repo.full_name(), r.admin))
                 .collect();
-            let (title, body) = texts::web_nothing_to_connect(&skipped, &install_url(&app.cfg)?);
+            let (title, body) = texts::web_nothing_to_connect(&skipped, &install_url(&app.cfg));
             // The attempt goes on: GitHub sends the user back to `setup`.
             return Ok(page(StatusCode::OK, title, &body));
         }
@@ -312,7 +305,8 @@ async fn offer(web: &Web, who: &Connecting, access: UserAccess) -> Result<Respon
                 let data = format!("{CB_OPTION}{}", o.id);
                 vec![InlineKeyboardButton::callback(o.repo.full_name(), data)]
             });
-            bot.send_message(chat_id, texts::choose_repo(options.len() > shown.len()))
+            let more = options.len() > shown.len();
+            bot.send_message(chat_id, texts::choose_repo(more, &install_url(&app.cfg)))
                 .reply_markup(InlineKeyboardMarkup::new(rows))
                 .await?;
             texts::WEB_CHOOSE
@@ -338,15 +332,7 @@ async fn connect_repo(
         PagesCheck::NoPages => return Ok(texts::connect_no_pages(&name)),
         PagesCheck::NoWorkflow => return Ok(texts::connect_no_workflow(&name)),
     };
-    let outcome = db::connect_space(
-        &app.db,
-        who,
-        repo,
-        option.installation_id,
-        &site,
-        app.cfg.bootstrap.as_ref(),
-    )
-    .await?;
+    let outcome = db::connect_space(&app.db, who, repo, option.installation_id, &site).await?;
     Ok(match outcome {
         ConnectOutcome::Connected {
             space_id,
@@ -360,10 +346,9 @@ async fn connect_repo(
                     .await
                     .ok();
             }
-            texts::connected(&name, &site, restored)
+            texts::connected(&name, &site, restored, &install_url(&app.cfg))
         }
         ConnectOutcome::TakenByOther => texts::connect_taken(&name),
-        ConnectOutcome::ServedByToken => texts::connect_by_token(&name),
     })
 }
 
@@ -378,7 +363,7 @@ pub async fn on_spaces(bot: &Tg, chat_id: ChatId, tg_id: i64, app: &App) -> Resu
 }
 
 fn can_disconnect(space: &Membership) -> bool {
-    space.is_owner() && space.auth_kind == "app" && !space.disconnected
+    space.is_owner() && !space.disconnected
 }
 
 async fn spaces_view(app: &App, tg_id: i64) -> Result<(String, InlineKeyboardMarkup)> {
@@ -471,9 +456,6 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
 /// the space as disconnected, tells its owner and returns true. If the repository
 /// was renamed, remembers the new name, so that the next attempt works.
 pub async fn lost_access(bot: &Tg, app: &App, space: &Membership) -> bool {
-    if space.auth_kind != "app" {
-        return false;
-    }
     match try_lost_access(bot, app, space).await {
         Ok(lost) => lost,
         Err(e) => {

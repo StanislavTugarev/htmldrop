@@ -32,30 +32,12 @@ fn builder(url: &str) -> Result<Builder> {
         .set_read_timeout(Some(READ_TIMEOUT)))
 }
 
-/// Returns a ready client for the space: the PAT from env or the GitHub App.
-/// The App's client gets a token for this one repository when it is first used.
+/// Returns a ready client for the space. It gets a token for this one repository
+/// when it is first used.
 pub fn client(cfg: &Config, space: &Membership) -> Result<Octocrab> {
-    match space.auth_kind.as_str() {
-        "pat" => {
-            let b = cfg
-                .bootstrap
-                .as_ref()
-                .filter(|b| {
-                    b.github_owner == space.github_owner && b.github_repo == space.github_repo
-                })
-                .context("no PAT configured for this space")?;
-            builder(&cfg.github_api_url)?
-                .personal_token(b.github_token.clone())
-                .build()
-                .context("building GitHub client")
-        }
-        "app" => {
-            let installation = space.installation_id.context("space has no installation")?;
-            let repo = space.repo_id.context("space has no repository id")?;
-            installation_client(cfg, installation, Some(repo))
-        }
-        other => bail!("unknown auth_kind '{other}'"),
-    }
+    let installation = space.installation_id.context("space has no installation")?;
+    let repo = space.repo_id.context("space has no repository id")?;
+    installation_client(cfg, installation, Some(repo))
 }
 
 /// A client for an installation of the GitHub App, limited to one repository if given.
@@ -64,10 +46,7 @@ pub fn installation_client(
     installation_id: i64,
     repo_id: Option<i64>,
 ) -> Result<Octocrab> {
-    let app = cfg
-        .github_app
-        .as_ref()
-        .context("no GitHub App configured")?;
+    let app = &cfg.github_app;
     let github = builder(&cfg.github_api_url)?
         .app(app.id.into(), app.private_key.clone())
         .build()
@@ -170,10 +149,7 @@ pub async fn user_access(cfg: &Config, code: &str) -> Result<UserAccess> {
         suspended_at: Option<String>,
     }
 
-    let app = cfg
-        .github_app
-        .as_ref()
-        .context("no GitHub App configured")?;
+    let app = &cfg.github_app;
     let web = builder(&cfg.github_web_url)?
         .add_header(ACCEPT, "application/json".to_string())
         .build()
@@ -326,20 +302,6 @@ pub async fn check_pages(gh: &Octocrab, repo: &Repo) -> Result<PagesCheck> {
         }
         Err(e) => Err(e).context("looking for the Pages workflow"),
     }
-}
-
-/// GitHub's id of the space's repository.
-pub async fn repo_id(gh: &Octocrab, space: &Membership) -> Result<i64> {
-    #[derive(Deserialize)]
-    struct Repo {
-        id: i64,
-    }
-    let route = format!("/repos/{}/{}", space.github_owner, space.github_repo);
-    let repo: Repo = gh
-        .get(route, None::<&()>)
-        .await
-        .context("reading repository id")?;
-    Ok(repo.id)
 }
 
 /// Who can see the files of a space's repository.
@@ -869,7 +831,6 @@ pub mod tests {
             owner_tg_id: 1,
             github_owner: owner.into(),
             github_repo: repo.into(),
-            auth_kind: "pat".into(),
             repo_id: None,
             installation_id: None,
             disconnected: false,

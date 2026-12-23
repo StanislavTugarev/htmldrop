@@ -50,11 +50,10 @@ pub struct App {
 const INVITE_TTL_DAYS: i64 = 7;
 const INVITE_MAX_USES_LIMIT: i32 = 100;
 
-pub async fn set_commands(bot: &Tg, can_connect: bool) -> Result<()> {
+pub async fn set_commands(bot: &Tg) -> Result<()> {
     bot.set_my_commands(
         texts::COMMANDS
             .iter()
-            .filter(|(command, _)| can_connect || *command != "connect")
             .map(|(command, description)| BotCommand::new(*command, *description))
             .collect::<Vec<_>>(),
     )
@@ -111,11 +110,9 @@ where
 {
     let stop_updates = updates.stop_token();
     let (stop_http, http_stopped) = mk_stop_token();
-    let router = router.route("/health", get(|| async { "ok" }));
-    let router = match app.cfg.github_app {
-        Some(_) => router.merge(connect::router(bot.clone(), app.clone())),
-        None => router,
-    };
+    let router = router
+        .route("/health", get(|| async { "ok" }))
+        .merge(connect::router(bot.clone(), app.clone()));
     let http = async {
         axum::serve(tcp, router)
             .with_graceful_shutdown(http_stopped)

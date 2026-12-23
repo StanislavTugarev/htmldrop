@@ -530,17 +530,26 @@ pub fn connect_intro() -> String {
     )
 }
 
-pub fn choose_repo(more: bool) -> String {
-    let more = if more {
-        "\n\nNot all repositories fit here, those with GitHub Pages go first. If yours is missing, give the GitHub App access only \
-         to the repositories you need and send /connect again."
-    } else {
-        ""
-    };
-    format!("Which repository should I connect?{more}")
+/// GitHub shows the bot only the repositories chosen for the App.
+fn another_repo(install_url: &str) -> String {
+    format!(
+        "Another repository? Give me access to it <a href=\"{}\">on GitHub</a>, then send /connect.",
+        esc(install_url)
+    )
 }
 
-pub fn connected(repo: &str, site_url: &str, restored: bool) -> String {
+pub fn choose_repo(more: bool, install_url: &str) -> String {
+    let hint = if more {
+        "Not all repositories fit here, those with GitHub Pages go first. If yours is missing, give the GitHub App access only \
+         to the repositories you need and send /connect again."
+            .to_string()
+    } else {
+        another_repo(install_url)
+    };
+    format!("Which repository should I connect?\n\n{hint}")
+}
+
+pub fn connected(repo: &str, site_url: &str, restored: bool, install_url: &str) -> String {
     let details = if restored {
         "Its pages and members are back."
     } else {
@@ -548,9 +557,10 @@ pub fn connected(repo: &str, site_url: &str, restored: bool) -> String {
          or /invite to add people."
     };
     format!(
-        "✅ <b>{}</b> is connected.\nSite: {}\n\n{details}",
+        "✅ <b>{}</b> is connected.\nSite: {}\n\n{details}\n\n{}",
         esc(repo),
-        esc(site_url)
+        esc(site_url),
+        another_repo(install_url)
     )
 }
 
@@ -584,13 +594,6 @@ pub fn connect_taken(repo: &str) -> String {
          If you cannot reach them: uninstall the bot's GitHub App in the settings of the \
          repository's owner on GitHub, then send /connect and install it again. That starts a new, \
          empty space.",
-        esc(repo)
-    )
-}
-
-pub fn connect_by_token(repo: &str) -> String {
-    format!(
-        "<b>{}</b> is already served by this bot with a token from its settings.",
         esc(repo)
     )
 }
@@ -749,12 +752,12 @@ mod tests {
         for text in [
             invite_joined(evil, evil),
             choose_space_for(evil),
-            connected(evil, evil, false),
+            connected(evil, evil, false, evil),
+            choose_repo(false, evil),
             connect_no_pages(evil),
             connect_no_workflow(evil),
             connect_taken(evil),
             connect_failed(evil),
-            connect_by_token(evil),
             space_taken_over(evil),
             space_lost(evil),
             space_lost_owner(evil),
