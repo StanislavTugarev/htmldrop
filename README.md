@@ -1,0 +1,103 @@
+# htmldrop
+
+[![CI](https://github.com/StanislavTugarev/htmldrop/actions/workflows/ci.yml/badge.svg)](https://github.com/StanislavTugarev/htmldrop/actions/workflows/ci.yml)
+
+A Telegram bot that publishes HTML pages to GitHub Pages. Send it an `.html` file, for example one made by Claude or another AI, press **Publish**, and get a link as soon as the page opens. The people you invite can publish too, without a GitHub account.
+
+> **GitHub Pages is public.** Anyone who has the link can open a page, even if the repository is private. Do not publish anything you are not ready to show to strangers.
+
+## How it works
+
+1. You send an `.html` file to the bot (up to 5 MB by default).
+2. The bot shows a preview: title, description, future address, warnings. You can change the address or make the page unlisted.
+3. After **Publish** the bot commits the page to a separate branch of your GitHub repository, opens a pull request and merges it.
+4. GitHub Actions deploys the site. The bot waits until the new version of the page really opens, then sends the link.
+
+The root of the site is a navigator: a list of the published pages, newest first.
+
+Your pages live in your own repository, called a **space**. The bot only adds commits to it, so every page has a history and the site does not depend on the bot.
+
+## Commands
+
+| Command | What it does | Who can use it |
+|---|---|---|
+| `/list` | published pages, with buttons to open and delete | members see their own pages, the owner sees all |
+| `/delete <address>` | delete a page | the page's author and the owner |
+| `/spaces` | your spaces; the owner can disconnect one here | members |
+| `/invite`, `/invite 5` | an invite link for one person or for five, valid for 7 days | the owner |
+| `/members` | list and remove members | the owner |
+| `/connect` | connect your GitHub repository | people listed in `SPACE_CREATORS` |
+| `/help` | what the bot can do | members |
+
+To replace a page, send a new file and choose the same address.
+
+## Good to know
+
+- **Unlisted is not private.** An unlisted page has a hard-to-guess address and is not in the navigator, but in a public repository it is visible in the file list and in the pull requests.
+- **Deleted is not erased.** A deleted page disappears from the site and stays in the git history.
+- **Search engines** are asked not to index the pages: the bot adds a `noindex` tag if a page has no `robots` tag of its own. Nothing else in the file is changed.
+- **Authors are not published.** Telegram ids and names are kept in the bot's database, never in the repository.
+
+## Getting started
+
+### Use the hosted bot
+
+[@htmldrop_bot](https://t.me/htmldrop_bot) is by invitation only: open an invite link from the owner of a space and send a file.
+
+### Run your own
+
+1. **Make a space.** Create a repository from [htmldrop-template](https://github.com/StanislavTugarev/htmldrop-template) and follow its README.
+2. **Deploy the bot.** [`deploy/README.md`](deploy/README.md) describes Google Cloud Run with a Postgres database on Neon, from an empty project to updates and rollbacks.
+
+The bot gets access to a repository in one of two ways:
+
+- **a fine-grained token** for one repository, set by the person who runs the bot (`BOOTSTRAP_*`);
+- **a GitHub App**, with which people connect their own repositories through `/connect` (`GITHUB_APP_*` and `SPACE_CREATORS`). Do not open it to everyone yet: [`SPEC.md`](SPEC.md) lists what has to be done first.
+
+## Development
+
+You need stable Rust, a Postgres database, a space, and a separate bot from [@BotFather](https://t.me/BotFather). Do not use the token of a deployed bot: starting it locally switches the deployed one off.
+
+```bash
+cp .env.example .env
+```
+
+Fill in `TELEGRAM_BOT_TOKEN`, `DATABASE_URL` and the five `BOOTSTRAP_*` variables, then start the bot. It creates its tables itself.
+
+```bash
+cargo run -p bot
+```
+
+The navigator generator needs no settings:
+
+```bash
+cargo run -p site --bin build-index -- --root template --out /tmp/htmldrop-site
+```
+
+### Checks
+
+CI runs the same three commands. The database tests, including the end-to-end ones with fake Telegram and GitHub servers, run only when `TEST_DATABASE_URL` points to a **disposable** Postgres database: the tests write to it.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+SQL queries are checked at compile time against the cache in `.sqlx/`. After changing a query or a migration, refresh it with a migrated database in `DATABASE_URL`:
+
+```bash
+SQLX_OFFLINE=false cargo sqlx prepare --workspace -- --all-targets
+```
+
+### Repository layout
+
+| Path | Contents |
+|---|---|
+| [`crates/bot`](crates/bot) | the bot: Telegram, GitHub, Postgres |
+| [`crates/site`](crates/site) | the navigator generator `build-index` and the types it shares with the bot |
+| [`template`](template) | source of the space template |
+| [`deploy`](deploy) | deployment guide |
+| [`SPEC.md`](SPEC.md) | the specification: behavior, decisions, backlog |
+
+Pushing a `v*` tag builds `build-index` and attaches it to a GitHub release. Spaces download it from there, pinned by version and checksum.
