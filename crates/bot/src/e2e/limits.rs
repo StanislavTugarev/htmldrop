@@ -65,7 +65,16 @@ impl Person {
         self.expect("no longer opens on the site").await;
     }
 
-    /// The administrator blocks or unblocks something and gets this answer.
+    async fn disconnect(&mut self, space: &str) {
+        self.say("/spaces");
+        self.expect("Your spaces").await;
+        self.press(&format!("Disconnect {space}"));
+        self.expect("Disconnect <b>").await;
+        self.press("Yes, disconnect");
+        self.expect("disconnected").await;
+    }
+
+    /// The administrator blocks something and gets this answer.
     async fn block(&mut self, arg: &str, details: &str) {
         self.say(&format!("/block {arg}"));
         self.expect(details).await;
@@ -407,18 +416,16 @@ async fn limits() {
     let mut browser = Browser::new(&t.world, &t.bot, "anna");
     t.anna.connect(&mut browser).await;
     t.anna.expect("at most 1 connected spaces").await;
-    t.anna.say("/spaces");
-    t.anna.expect("Your spaces").await;
-    t.anna.press("Disconnect corp/team");
-    t.anna.expect("Disconnect <b>corp/team</b>?").await;
-    t.anna.press("Yes, disconnect");
-    t.anna.expect("disconnected").await;
+    t.anna.disconnect("corp/team").await;
     t.anna.connect(&mut browser).await;
     t.anna.expect("Which repository").await;
+    t.anna.press("anna/blog");
+    t.anna.expect("<b>anna/blog</b> is connected").await;
+    t.anna.press("corp/team");
+    t.anna.expect("at most 1 connected spaces").await;
+    t.anna.disconnect("anna/blog").await;
     t.anna.press("corp/team");
     t.anna.expect("Its pages and members are back").await;
-    t.anna.press("anna/blog");
-    t.anna.expect("at most 1 connected spaces").await;
 
     // Attempts: `team` has made one, and two here.
     t.anna.connect_link().await;
