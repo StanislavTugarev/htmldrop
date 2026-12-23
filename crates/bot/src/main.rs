@@ -73,12 +73,7 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(cleanup_drafts(db.clone()));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        // Enough for http → https and a custom domain.
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-        .context("building HTTP client")?;
+    let http = deploy::http_client()?;
     let app = App {
         db,
         bot_username,
@@ -105,7 +100,7 @@ async fn main() -> Result<()> {
 
 /// Stores GitHub's id of the bootstrap repository once. With it the space can later
 /// be moved to the GitHub App without losing its pages.
-async fn remember_repo_id(
+pub async fn remember_repo_id(
     db: &sqlx::PgPool,
     cfg: &Config,
     space_id: uuid::Uuid,
