@@ -305,7 +305,8 @@ async fn offer(web: &Web, who: &Connecting, access: UserAccess) -> Result<Respon
                 let data = format!("{CB_OPTION}{}", o.id);
                 vec![InlineKeyboardButton::callback(o.repo.full_name(), data)]
             });
-            bot.send_message(chat_id, texts::choose_repo(options.len() > shown.len()))
+            let more = options.len() > shown.len();
+            bot.send_message(chat_id, texts::choose_repo(more, &install_url(&app.cfg)))
                 .reply_markup(InlineKeyboardMarkup::new(rows))
                 .await?;
             texts::WEB_CHOOSE
@@ -345,7 +346,7 @@ async fn connect_repo(
                     .await
                     .ok();
             }
-            texts::connected(&name, &site, restored)
+            texts::connected(&name, &site, restored, &install_url(&app.cfg))
         }
         ConnectOutcome::TakenByOther => texts::connect_taken(&name),
     })

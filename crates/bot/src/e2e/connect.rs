@@ -225,7 +225,9 @@ async fn connects_a_repository_and_publishes() {
     world.lock().installations.insert(2, vec![100]);
     let reply = browser.back_from_installation().await;
     assert!(reply.body.contains("Go back to Telegram"), "{}", reply.body);
-    anna.expect("<b>anna/pages</b> is connected").await;
+    let text = anna.expect("<b>anna/pages</b> is connected").await;
+    let install = "/apps/htmldrop/installations/new\">on GitHub</a>";
+    assert!(text.contains(install), "{text}");
     assert_eq!(spaces(&db.pool).await, 1);
 
     // The attempt is over: neither the link nor the cookie work anymore.
@@ -356,7 +358,8 @@ async fn several_spaces_and_repositories() {
     let link = olga.connect_link().await;
     let reply = browser.connect(&link).await;
     assert!(reply.body.contains("Choose a repository in Telegram"));
-    olga.expect("Which repository").await;
+    let text = olga.expect("Which repository").await;
+    assert!(text.contains("Another repository?"), "{text}");
     olga.press("olga/no-pages");
     olga.expect("<b>olga/no-pages</b> is not connected").await;
     olga.press("olga/branch");
