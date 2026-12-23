@@ -130,7 +130,7 @@ SPACE_CREATORS: "123456789"
 EOF
 ```
 
-`SPACE_CREATORS` is a comma-separated list of Telegram ids, or `"*"` for everyone. **Empty or missing means nobody.** Start with your own id and open the bot when you have tried it.
+`SPACE_CREATORS` is a comma-separated list of Telegram ids. **Empty or missing means nobody.** `"*"` means everyone; do not use it yet: `SPEC.md` lists what has to be done first (section 11, "Before `SPACE_CREATORS=*`").
 
 ## 5. Build
 
@@ -220,7 +220,7 @@ gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions 
 
 Then deploy again when the problem is fixed, and return to the newest revision with `--to-latest`.
 
-A rollback does not touch the database: migrations that have been applied stay. That is why they only add things, and why the bot starts on a schema newer than itself. **Versions before `7e9f23b` do not:** they stop with "migration 6 was previously applied but is missing". Before the first deploy of a version with migration 6, deploy `7e9f23b`, so that there is something to return to.
+A rollback does not touch the database: migrations that have been applied stay. That is why they only add things, and why the bot starts on a schema newer than itself. **Versions before `7e9f23b` do not:** they stop with "migration 6 was previously applied but is missing". Before the first deploy of a version with migration 6, deploy `7e9f23b` (or the merge commit of pull request 1, which has the same code), so that there is something to return to.
 
 ### Secrets
 

@@ -18,7 +18,7 @@ Key properties:
 - `teloxide` — Telegram (long polling for local development, webhook for production; the webhook goes through `teloxide::update_listeners::webhooks::axum_no_setup` so that it can be merged with our routes, and the bot calls `setWebhook` itself. Not `axum_to_router`: it calls `deleteWebhook` on shutdown, and a bot scaled to zero would never wake up)
 - `axum` — HTTP: Telegram webhook, `/health`, the GitHub App callback in phase 2
 - `octocrab` — GitHub API (supports both PAT and GitHub App). For endpoints it lacks, use its generic `get`/`post`/`patch` methods, not a separate HTTP client
-- `reqwest` — only for polling the published page. With `/connect` its address may be a custom domain of a stranger, so at most `MAX_HTML_BYTES` of the answer is read, and it is not kept in memory
+- `reqwest` — only for polling the published page. With `/connect` its address may be a custom domain of a stranger. So at most `MAX_HTML_BYTES` (plus the robots tag) of the answer is read and it is not kept in memory; a whole request takes at most 20 s; there are at most 3 redirects; and connections to internal addresses are refused, both for names (checked at every DNS lookup) and for addresses in redirects
 - `sqlx` (postgres, runtime tokio, rustls, migrate, uuid, chrono) — Postgres, migrations in `migrations/`, applied at startup with `sqlx::migrate!`
 - `serde`, `serde_json`, `anyhow`, `tracing`, `tracing-subscriber` (JSON logs in production), `uuid`, `chrono`, `sha2`, `rand`
 - `dotenvy` — loads an optional `.env` for local development
@@ -153,9 +153,13 @@ Phase 1: at startup the bootstrap space from env (`BOOTSTRAP_*`) is upserted int
    - **[Change slug]** → the bot treats the next text message as the slug (state in `pending_uploads`, validated by the same rule)
    - **[Make unlisted] / [Make listed]** — a toggle. When a page is made unlisted, the bot asks the GitHub API whether the repo is private; if it is public, the preview warns that the page is visible in the repo's file list
    - **[Cancel]**
-7. Slug conflicts (checked against the `pages` table):
+7. Slug conflicts (checked against the `pages` table, then against the repository):
    - a page with this path exists and this user is its author → the button reads "Update existing";
    - another author → publishing is unavailable, the slug has to be changed (the space owner may overwrite someone else's page — the "Overwrite" button is only for `owner`). Overwriting does not change the page's author: the owner's rights do not depend on authorship, and the author must not lose access to their page.
+   - there is no such page in the table, but the repository has files at this path in `main` (published by another bot, by hand, or before the space was connected) → the owner gets a warning and "Overwrite", a member has to change the slug;
+   - GitHub did not answer → nothing is published, the only way on is "Check again".
+
+   The check is repeated when the button is pressed, and once more on the commit that the new one is based on. "Publish" never overwrites: if a page has appeared in the meantime, the sender sees the warning first.
 8. Rate limit: at most `RATE_LIMIT_PER_HOUR` (20 by default) rows in `publications` per user per hour. Deletions count as rows but are never blocked by the limit.
 9. Before the commit: if `<head>` has no `<meta name="robots"`, insert `<meta name="robots" content="noindex, nofollow">` right after the opening `<head>` (without `<head>` — after `<html…>`; without that — after `<!doctype…>`, so the page stays in standards mode; otherwise at the start). The HTML is not changed in any other way. Why: `robots.txt` does not work for project pages (`user.github.io/repo/`), crawlers only look for it at the domain root, so indexing can only be prevented by a meta tag in every page.
 10. Git (one atomic commit through the Git Data API):
@@ -261,7 +265,7 @@ SPACE_CREATORS=                 # who can use /connect: empty = nobody, * = anyo
   - A different repository has taken the name → the old space is disconnected and keeps its id, so it can come back if the repository was only renamed.
   - The bootstrap repository → refused while the PAT is configured. Without it the owner can move the space to the App; for this the bot stores its `repo_id` at startup.
 - **Tokens:** the installation token is requested through octocrab for each operation and is limited to the space's repository. The user token is not stored.
-- After a GitHub error the bot checks whether the App still sees the repository. If not (uninstalled, suspended, repository deleted) — the space is marked as disconnected and the owner is notified. If the repository was renamed — the new name is stored and the next attempt works.
+- After a GitHub error the bot checks whether the App still sees the repository. If not (uninstalled, suspended, repository deleted) — the space is marked as disconnected and the owner is notified. If the repository was renamed — the new name is stored and the next attempt works. Only a definite answer disconnects a space: 404 for the installation, "suspended", or a complete list without the repository. 5xx, timeouts, rate limits and other errors never do.
 - `/spaces` — list of my spaces, role, "Disconnect" buttons (owner, with confirmation). Disconnecting stops all work with the repository and keeps pages and members.
 - With several spaces, `/list`, `/invite` and `/members` ask which one with buttons, `/delete` asks only if the page exists in several.
 - The bootstrap space with a PAT keeps working as before; it has no "Disconnect" button.
@@ -285,6 +289,15 @@ After each stage — stop and report.
 - **M5. Phase 2.** GitHub App, `/connect`, `/spaces`, multi-tenancy, a separate template repo.
 
 ## 11. Backlog (after M5, not now)
+
+### Before `SPACE_CREATORS=*`
+
+`/connect` must not be opened to everyone until both are done:
+
+- **A code from the browser.** After the GitHub sign-in the page shows a short code, and the user types it into the chat that started `/connect`. Now a victim who opens somebody else's link and presses "It's me" connects their repository to that person's Telegram; the only protection is the text on the page. With the code the attacker would also need what is on the victim's screen.
+- **Checking the administrator again.** The owner's rights on GitHub are checked only when connecting, so a former administrator keeps the space. Store the owner's GitHub user id, check their permission regularly and before dangerous actions, and disconnect the space when it is gone.
+
+### Everything else
 
 - **Three interface languages: en, es, ru.** The default comes from the user's Telegram `language_code`, with a manual switch (`/language`); the choice is stored in `users`. Command descriptions go through `setMyCommands` with `language_code`.
 - **Space management:** leaving a space yourself, the owner removing a member, switching the active space (complements `/spaces` from phase 2).
