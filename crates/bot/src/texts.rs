@@ -588,13 +588,6 @@ pub fn connect_taken(repo: &str) -> String {
     )
 }
 
-pub fn connect_by_token(repo: &str) -> String {
-    format!(
-        "<b>{}</b> is already served by this bot with a token from its settings.",
-        esc(repo)
-    )
-}
-
 /// To the previous owner when another administrator connects the repository.
 pub fn space_taken_over(repo: &str) -> String {
     format!(
@@ -754,7 +747,6 @@ mod tests {
             connect_no_workflow(evil),
             connect_taken(evil),
             connect_failed(evil),
-            connect_by_token(evil),
             space_taken_over(evil),
             space_lost(evil),
             space_lost_owner(evil),

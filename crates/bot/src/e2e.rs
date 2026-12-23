@@ -49,7 +49,7 @@ struct Fake {
     commits: Vec<usize>,
     branches: HashMap<String, usize>,
     pulls: Vec<(String, String)>,
-    /// Repositories of the GitHub App tests, by id. They share the files above.
+    /// Repositories by id. They share the files above.
     repos: BTreeMap<u64, FakeRepo>,
     /// Where each pull request was opened: "owner/name".
     pull_repos: Vec<String>,
@@ -287,9 +287,6 @@ impl Fake {
         let mut parts = route.splitn(3, '/');
         let (owner, name) = (parts.next().unwrap(), parts.next().unwrap());
         let route = parts.next().unwrap_or("");
-        if token == "unused" {
-            return None; // the bootstrap space with its PAT
-        }
         let repo = self
             .repos
             .iter()
@@ -346,7 +343,7 @@ impl Fake {
         let index = |v: &Value| v.as_str().unwrap().parse::<usize>().unwrap();
         let sha = |i: usize| json!({ "sha": i.to_string() });
         let answer = match (method.as_str(), route) {
-            ("GET", "") => json!({ "private": false, "id": 500 }),
+            ("GET", "") => json!({ "private": false }),
             ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
             ("GET", "git/trees/main") => {
                 let blobs = self.main().keys();
@@ -628,7 +625,10 @@ fn webhook_mode(mut cfg: Config) -> Arc<Config> {
     Arc::new(cfg)
 }
 
-/// Starts the fake services and creates a space owned by `owner`.
+/// The App's installation with the repository that `start_world` connects.
+const FIRST_INSTALLATION: u64 = 900;
+
+/// Starts the fake services and creates a space owned by Olga.
 async fn start_world(pool: &PgPool) -> (World, Person, Config) {
     let world = World(Arc::default());
     {
@@ -645,12 +645,25 @@ async fn start_world(pool: &PgPool) -> (World, Person, Config) {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     let olga = Person::new("Olga", &world);
-    let mut space = bootstrap_cfg(olga.id);
-    space.pages_base_url = format!("{address}/site");
-    db::bootstrap(pool, &space).await.unwrap();
+    let repo = db::Repo {
+        id: unique_id(),
+        owner: "test-owner".into(),
+        name: format!("repo-{}", uuid::Uuid::new_v4()),
+    };
+    {
+        let mut w = world.lock();
+        let id = repo.id as u64;
+        w.installations.insert(FIRST_INSTALLATION, vec![id]);
+        let fake = connect::repo(&repo.owner, &repo.name, &[]);
+        w.repos.insert(id, fake);
+    }
+    let (who, site) = (person(olga.id), format!("{address}/site"));
+    db::connect_space(pool, &who, &repo, FIRST_INSTALLATION as i64, &site)
+        .await
+        .unwrap();
     let mut cfg = test_config();
+    cfg.github_web_url = address.clone();
     cfg.github_api_url = address;
-    cfg.bootstrap = Some(space);
     (world, olga, cfg)
 }
 

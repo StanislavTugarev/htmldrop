@@ -27,7 +27,7 @@ gcloud artifacts repositories create bots --repository-format=docker --location=
 gcloud iam service-accounts create "$SERVICE"
 ```
 
-The new service account is what the bot runs as. It gets access to its four secrets and to nothing else.
+The new service account is what the bot runs as. It gets access to its five secrets and to nothing else.
 
 ### Budget alert
 
@@ -66,15 +66,9 @@ echo "Bot token:"; read -rs V; printf %s "$V" | add_secret telegram-bot-token; u
 echo "Neon connection string:"; read -rs V; printf %s "$V" | add_secret database-url; unset V
 ```
 
-```bash
-echo "GitHub PAT (Contents RW, Pull requests RW, the space repository only):"; read -rs V; printf %s "$V" | add_secret github-token; unset V
-```
+### GitHub App
 
-> **Write down when the PAT expires.** Fine-grained tokens usually have an expiry date, and from that day the bot can neither publish nor delete: every attempt ends with "GitHub returned an error". Put a reminder in your calendar a week earlier; [Updating](#updating) shows how to check the date and replace the token.
-
-### GitHub App (for `/connect`)
-
-Skip this part if the bot serves only your own repository with a PAT. Without the App `/connect` is switched off.
+The App is how the bot gets access to repositories.
 
 1. Open [github.com/settings/apps/new](https://github.com/settings/apps/new) and fill in, with the address from [Settings](#4-settings) instead of `<PUBLIC_BASE_URL>`:
    - **GitHub App name:** what people see when they give access, for example `htmldrop`. It has to be unique on GitHub and becomes the slug.
@@ -106,23 +100,12 @@ The bot has to know its own address before the first deploy. Cloud Run makes it 
 export PUBLIC_BASE_URL="https://$SERVICE-$(gcloud projects describe "$PROJECT" --format='value(projectNumber)').$REGION.run.app"
 ```
 
-Fill in the space (these values are not secret) and save them outside the repository:
+Put your own values here (they are not secret) and save them outside the repository:
 
 ```bash
 cat > ~/htmldrop-env.yaml <<EOF
 BOT_MODE: webhook
 PUBLIC_BASE_URL: "$PUBLIC_BASE_URL"
-BOOTSTRAP_OWNER_TG_ID: "123456789"
-BOOTSTRAP_GITHUB_OWNER: octocat
-BOOTSTRAP_GITHUB_REPO: my-pages
-BOOTSTRAP_PAGES_BASE_URL: https://octocat.github.io/my-pages
-EOF
-```
-
-If you have created the GitHub App, add it and choose who can use `/connect`:
-
-```bash
-cat >> ~/htmldrop-env.yaml <<EOF
 GITHUB_APP_ID: "123456"
 GITHUB_APP_SLUG: htmldrop
 GITHUB_APP_CLIENT_ID: Iv23...
@@ -130,7 +113,7 @@ SPACE_CREATORS: "123456789"
 EOF
 ```
 
-`SPACE_CREATORS` is a comma-separated list of Telegram ids. **Empty or missing means nobody.** `"*"` means everyone; do not use it yet: `SPEC.md` lists what has to be done first (section 11, "Before `SPACE_CREATORS=*`").
+`SPACE_CREATORS` says who can use `/connect`: a comma-separated list of Telegram ids, starting with yours. **Empty or missing means nobody.** `"*"` means everyone; do not use it yet: `SPEC.md` lists what has to be done first (section 11, "Before `SPACE_CREATORS=*`").
 
 ## 5. Build
 
@@ -162,10 +145,8 @@ gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" \
   --allow-unauthenticated \
   --no-cpu-throttling --min-instances 0 --max-instances 1 \
   --env-vars-file ~/htmldrop-env.yaml \
-  --set-secrets TELEGRAM_BOT_TOKEN=telegram-bot-token:latest,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:latest,DATABASE_URL=database-url:latest,BOOTSTRAP_GITHUB_TOKEN=github-token:latest
+  --set-secrets TELEGRAM_BOT_TOKEN=telegram-bot-token:latest,TELEGRAM_WEBHOOK_SECRET=telegram-webhook-secret:latest,DATABASE_URL=database-url:latest,GITHUB_APP_PRIVATE_KEY=github-app-private-key:latest,GITHUB_APP_CLIENT_SECRET=github-app-client-secret:latest
 ```
-
-With the GitHub App, add two more pairs to `--set-secrets`, after a comma: `GITHUB_APP_PRIVATE_KEY=github-app-private-key:latest,GITHUB_APP_CLIENT_SECRET=github-app-client-secret:latest`. The bot refuses to start with only a part of the `GITHUB_APP_*` settings.
 
 - `--no-cpu-throttling` is required. The bot answers Telegram at once and then commits the page and waits for the deploy in the background. By default Cloud Run takes the CPU away as soon as the response is sent, and that work would freeze.
 - `--min-instances 0` lets the bot sleep when nobody uses it. The next message wakes it up; the first answer takes a few seconds longer.
@@ -186,7 +167,7 @@ gcloud logging read "resource.type=cloud_run_revision AND resource.labels.servic
 
 (`gcloud run services logs read` crashes on some of the bot's log entries in gcloud 548.)
 
-Then send `/start` to the bot and publish a page. The first request must answer `ok`; the second one has no webhook secret and must get `401`:
+Then send `/connect` to the bot, connect your space and publish a page. The first request must answer `ok`; the second one has no webhook secret and must get `401`:
 
 ```bash
 curl "$PUBLIC_BASE_URL/health"
@@ -227,10 +208,20 @@ A rollback does not touch the database: migrations that have been applied stay. 
 To change a secret, add a version and deploy again; running instances keep the old value:
 
 ```bash
-echo "New GitHub PAT:"; read -rs V; printf %s "$V" | gcloud secrets versions add github-token --data-file=-; unset V
+echo "New client secret:"; read -rs V; printf %s "$V" | gcloud secrets versions add github-app-client-secret --data-file=-; unset V
 ```
 
-The expiry date of the PAT is shown on [github.com/settings/personal-access-tokens](https://github.com/settings/personal-access-tokens). Regenerate the token there or create a new one with the same permissions, then run the command above.
+The App's private key and client secret do not expire. If one of them leaks, make a new one on the App's page, store it as above, deploy, and then delete the old one on GitHub.
+
+### Moving from a personal token
+
+Versions up to `1393d58` could serve one repository with a personal access token (`BOOTSTRAP_*`). The token is not supported anymore. To move such a space:
+
+1. Deploy the version you already have without the `BOOTSTRAP_*` variables, but with the GitHub App settings.
+2. Send `/connect` as the owner of the space and give the App access to the same repository. The bot answers that the pages and members are back.
+3. Deploy the new version, then delete the token on GitHub and the `github-token` secret.
+
+If you deploy the new version first, the space is shown as disconnected until step 2 is done. Nothing is lost.
 
 ## Costs and limits
 
@@ -244,3 +235,5 @@ Set `BOT_MODE=polling`, use a separate bot token, and point `DATABASE_URL` in `.
 
 - a separate Neon branch of the same project: `neon branches create --name dev`, or the Neon console;
 - a local Postgres: `docker run -d --name htmldrop-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=htmldrop -p 5432:5432 postgres:17`, then `DATABASE_URL=postgres://postgres:dev@localhost:5432/htmldrop`.
+
+Create a separate GitHub App too: the production one sends browsers to the production bot. `/connect` needs an `https` address that your browser can open, so start a tunnel, for example `cloudflared tunnel --url http://localhost:8080`, and put its address into `PUBLIC_BASE_URL` and into the App's Redirect URI and Setup URL. The tunnel is needed only for connecting; afterwards the bot works without it.
