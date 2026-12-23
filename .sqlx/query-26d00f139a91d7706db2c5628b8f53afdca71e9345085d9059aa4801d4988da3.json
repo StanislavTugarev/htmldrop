@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.tg_id, s.github_owner, s.github_repo\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE s.id = ANY($1) AND m.tg_id <> $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "tg_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "github_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_repo"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "26d00f139a91d7706db2c5628b8f53afdca71e9345085d9059aa4801d4988da3"
+}

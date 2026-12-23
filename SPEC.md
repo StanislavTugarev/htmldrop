@@ -53,6 +53,9 @@ A Cargo workspace with two crates. The split keeps tokio, sqlx and teloxide out 
   pages/.gitkeep
   p/.gitkeep
   README.md         how to set up your own space
+  LICENSE           a copy of the one in the root
+/LICENSE            MIT, for everything in this repository
+/PRIVACY.md         data policy of the hosted bot
 ```
 
 The bot repository is public: template repos download the `build-index` binary from its releases without authorization.
@@ -122,6 +125,8 @@ A guideline; justified changes go in the report.
 - `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
 - `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id UNIQUE, username NULL, first_name, code_hash NULL, code_tries INT, created_at)` — one `/connect` attempt, 15 minutes
 - `connect_options(id UUID PK, tg_id, installation_id, repo_id, github_owner, github_repo, github_user_id, position INT, confirmed BOOL, created_at)` — repositories that the user administers, as GitHub said at the sign-in, 15 minutes. They can be connected only after the code from the browser (`confirmed`)
+- `blocks(target_kind CHECK IN ('person','repo'), target_id BIGINT, kind CHECK IN ('person','repo','github'), id BIGINT, created_at, PK(target_kind, target_id, kind, id))` — one decision of the administrator (the target) is one or several rows. Ids only, no foreign keys: a block outlives the person's data
+- `connect_attempts(tg_id, created_at)` — for the limit on `/connect`, 1 hour
 
 **Migrations only add things** (tables, nullable columns, wider checks). The previous version of the bot has to work on the new schema, otherwise a deploy cannot be rolled back. For the same reason the bot starts even if the database has migrations that it does not know.
 
@@ -131,7 +136,8 @@ A guideline; justified changes go in the report.
 ### Access
 
 - Any update from a user who is not in any space and may not connect repositories (section 8) gets a short "by invitation only" reply and nothing else. GitHub is not contacted.
-- `/start inv_<code>` — accept an invite: check the expiry and `uses < max_uses`, add to `memberships` as `member`, increment `uses`, say which space the user was added to. The owner is notified: "X joined".
+- Three things work for everyone, also without access: `/privacy`, `/forget_me` (section 6.1), and the code from the browser (section 8).
+- `/start inv_<code>` — accept an invite: check the expiry, `uses < max_uses` and that the space has room, add to `memberships` as `member`, increment `uses`, say which space the user was added to. The owner is notified: "X joined".
 
 ### Publishing (main flow)
 
@@ -146,7 +152,7 @@ A guideline; justified changes go in the report.
    - `title` — `<title>`, otherwise the file name without its extension;
    - `description` — `<meta name="description">`, otherwise `<meta name="claude:search">`, otherwise empty (cut to ~300 characters at a word boundary).
 5. Suggest a slug: transliterate `title` → lowercase → `[a-z0-9-]`, collapse hyphens, at most 60 characters, non-empty (fallback — `page-<6 random>`). Reserved slugs (`p`) are rejected: an auto-generated one gets the suffix `-1`, a typed one gets an error with an explanation. The list of reserved slugs is a constant in `site`, next to `public_url`.
-6. Save to `pending_uploads` and show a preview: title, description, future URL, warnings. Buttons:
+6. Save to `pending_uploads` (at most 5 drafts per person, a new one pushes out the oldest; if all drafts together would exceed `MAX_DRAFTS_BYTES`, the file is refused with "try again later") and show a preview: title, description, future URL, warnings. Buttons:
    - **[Publish]**
    - **[Change slug]** → the bot treats the next text message as the slug (state in `pending_uploads`, validated by the same rule)
    - **[Make unlisted] / [Make listed]** — a toggle. When a page is made unlisted, the bot asks the GitHub API whether the repo is private; if it is public, the preview warns that the page is visible in the repo's file list
@@ -185,6 +191,9 @@ GitHub errors at any step: the user gets a clear message without technical detai
 - `/invite` (owner) — create an invite: valid for 7 days, `max_uses` 1 by default, `/invite 5` — for 5 uses; the reply is a link `https://t.me/<bot_username>?start=inv_<code>`
 - `/members` (owner) — list of members with a "Remove from the space" button (with confirmation)
 - `/connect` — connect a repository, `/spaces` — my spaces (section 8)
+- `/privacy` — what the bot stores, in short, with a link to `PRIVACY.md`
+- `/forget_me` — delete the sender's data (section 6.1)
+- `/block`, `/unblock`, `/blocked` — only for `BOT_ADMIN` (section 6.2)
 
 ### Telegram details
 
@@ -192,6 +201,34 @@ GitHub errors at any step: the user gets a clear message without technical detai
 - `callback_data` ≤ 64 bytes: a short action prefix + a UUID (`pub:<uuid>`), not data.
 - Every callback re-checks permissions and freshness (the draft has not expired, the user is its author).
 - All user-facing bot texts are in English for now (other languages come with M9) and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
+
+### 6.1. Personal data
+
+- `PRIVACY.md` names the operator, the contact, the services that get data, the regions and the terms. It describes the hosted bot. `/privacy` is its short version, and the page of `/connect` links to it. They change together with what the bot stores.
+- `/forget_me` works for everyone, blocked people included. It shows what will be deleted and what stays, and asks to confirm.
+
+| Data | What happens |
+|---|---|
+| name, username, Telegram ID, memberships | deleted |
+| drafts, an unfinished `/connect` | deleted |
+| the person's rows in `publications` | deleted |
+| spaces they own | deleted from the database for everyone: members, invites, pages, publications |
+| their pages in other people's spaces | stay online, the space's owner becomes the author |
+
+- Members of the deleted spaces and owners who get pages are told, **without naming the person**.
+- What stays: repositories, sites, PRs and git history; the App's access to repositories (the bot gives the link to remove it); messages in Telegram; logs (30 days) and the database's history (6 hours); blocks; `connect_attempts` for an hour. The last two would otherwise be reset by deleting the data.
+- While something of the person or in their spaces is being published or deleted, nothing is deleted: "try again in about 10 minutes".
+- Expired drafts, `/connect` attempts and their counter are deleted at startup and every 10 minutes.
+
+### 6.2. Blocks
+
+- `BOT_ADMIN` is one Telegram id. For everybody else the commands answer like any unknown command, and they are not in the menu.
+- `/block` and `/unblock` take a Telegram ID, `@username`, `owner/repo`, or a link to a page, a site or a repository. `/block` shows the target and asks to confirm. `/blocked` lists the blocks with buttons to lift them.
+- **A blocked person** can use only `/forget_me` and `/privacy`. The repositories of all their spaces and the GitHub accounts that connected them are blocked with them. Other people's spaces, where they are a member, go on working.
+- **A blocked space** is blocked by GitHub's repository id, together with the GitHub account of its owner. Publishing and invites stop for everyone, old invites and buttons included. Deleting pages, `/list` and `/members` work. The owner's other spaces go on working.
+- `/connect` refuses a blocked person, GitHub account or repository. A blocked GitHub account is told so right after the sign-in, on the page.
+- The bot does not tell the blocked person or the owner by itself; they see it when they try. Published pages stay online.
+- Unblocking a target removes everything blocked together with it. A space blocked on its own and through its owner stays blocked until both blocks are lifted.
 
 ## 7. Run modes and deployment
 
@@ -225,6 +262,10 @@ DATABASE_URL=
 PORT=8080
 MAX_HTML_BYTES=5242880
 RATE_LIMIT_PER_HOUR=20
+MAX_SPACES_PER_PERSON=5         # connected ones; disconnected do not count
+MAX_MEMBERS_PER_SPACE=50        # with the owner; not more than 50: the list has to fit into a message
+CONNECTS_PER_HOUR=5             # /connect per person
+MAX_DRAFTS_BYTES=104857600      # all rows of pending_uploads together
 RUST_LOG=info
 
 GITHUB_APP_ID=
@@ -233,6 +274,7 @@ GITHUB_APP_PRIVATE_KEY=         # PEM
 GITHUB_APP_CLIENT_ID=
 GITHUB_APP_CLIENT_SECRET=
 SPACE_CREATORS=                 # who can use /connect: empty = nobody, * = anyone, or a comma-separated list of tg_id
+BOT_ADMIN=                      # tg_id of the person who can block, empty = nobody
 ```
 
 ## 8. GitHub App (multi-tenancy)
@@ -291,9 +333,10 @@ After each stage — stop and report.
 - **M5. Phase 2.** GitHub App, `/connect`, `/spaces`, multi-tenancy, a separate template repo.
 - **M6. Security of `/connect`.** The code from the browser and the repeated check of the owner's rights, both in section 8. `SPACE_CREATORS` stays a list.
 - **M6b. Before opening the bot to everyone.**
-  - Limits: spaces per person, members per space, `/connect` per hour.
-  - Blocking a person and blocking a space.
-  - A data policy, and a command that deletes the sender's own data.
+  - Limits: spaces per person, members per space, `/connect` per hour, drafts per person and their total size (section 7).
+  - Blocking a person and blocking a space (section 6.2).
+  - A data policy, and a command that deletes the sender's own data (section 6.1).
+  - The MIT license, for the code and for the template.
   - `SPACE_CREATORS=*` is allowed only after this stage, and only by a separate decision.
 - **M7. Spaces and pages.**
   - Leaving a space.

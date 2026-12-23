@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n             SELECT 1 FROM blocks\n             WHERE (kind = 'person' AND id = $1) OR (kind = 'github' AND id = $2)\n                OR (kind = 'repo' AND id = $3)\n           ) AS \"blocked!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "blocked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d691f93e0ed994b54f2a4568b4701744215ba1293005d20653dbdeefa458c312"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM pending_uploads WHERE id IN (\n             SELECT id FROM pending_uploads WHERE tg_id = $1 AND NOT publishing\n             ORDER BY created_at DESC OFFSET $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "492079960db9c33e1e27f50af69e68e46008a4107f1e1ab309ab05de73dc5258"
+}

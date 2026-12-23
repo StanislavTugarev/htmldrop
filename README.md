@@ -27,6 +27,8 @@ Your pages live in your own repository, called a **space**. The bot only adds co
 | `/invite`, `/invite 5` | an invite link for one person or for five, valid for 7 days | the owner |
 | `/members` | list and remove members | the owner |
 | `/connect` | connect your GitHub repository | people listed in `SPACE_CREATORS` |
+| `/privacy` | what the bot stores | everyone |
+| `/forget_me` | delete your data from the bot, with your spaces | everyone |
 | `/help` | what the bot can do | members |
 
 To replace a page, send a new file and choose the same address.
@@ -36,7 +38,8 @@ To replace a page, send a new file and choose the same address.
 - **Unlisted is not private.** An unlisted page has a hard-to-guess address and is not in the navigator, but in a public repository it is visible in the file list and in the pull requests.
 - **Deleted is not erased.** A deleted page disappears from the site and stays in the git history.
 - **Search engines** are asked not to index the pages: the bot adds a `noindex` tag if a page has no `robots` tag of its own. Nothing else in the file is changed.
-- **Authors are not published.** Telegram ids and names are kept in the bot's database, never in the repository.
+- **Authors are not published.** Telegram ids and names are kept in the bot's database, never in the repository. [`PRIVACY.md`](PRIVACY.md) says what the hosted bot stores and how to delete it.
+- **There are limits**, by default: 20 publications and 5 `/connect` per hour for a person, 5 connected spaces, 50 members in a space, 5 files waiting to be published.
 
 ## Getting started
 
@@ -49,7 +52,11 @@ To replace a page, send a new file and choose the same address.
 1. **Make a space.** Create a repository from [htmldrop-template](https://github.com/StanislavTugarev/htmldrop-template) and follow its README.
 2. **Deploy the bot.** [`deploy/README.md`](deploy/README.md) describes Google Cloud Run with a Postgres database on Neon, from an empty project to updates and rollbacks.
 
-The bot gets access to repositories through a GitHub App of yours. People listed in `SPACE_CREATORS` connect their own repositories with `/connect`. Do not open it to everyone yet: stage M6b in [`SPEC.md`](SPEC.md) lists what has to be done first.
+The bot gets access to repositories through a GitHub App of yours. People listed in `SPACE_CREATORS` connect their own repositories with `/connect`. Before you let other people in, read [Other people's data](deploy/README.md#other-peoples-data).
+
+## Contact
+
+Bugs and complaints about published pages: [GitHub Issues](https://github.com/StanislavTugarev/htmldrop/issues). They are public, please do not write anything personal there. Questions about your data or a block: [clanker.junker@gmail.com](mailto:clanker.junker@gmail.com).
 
 ## Development
 
@@ -98,3 +105,7 @@ SQLX_OFFLINE=false cargo sqlx prepare --workspace -- --all-targets
 | [`SPEC.md`](SPEC.md) | the specification: behavior, decisions, stages |
 
 Pushing a `v*` tag builds `build-index` and attaches it to a GitHub release. Spaces download it from there, pinned by version and checksum.
+
+## License
+
+[MIT](LICENSE). It covers the code and the space template, not the pages that people publish.

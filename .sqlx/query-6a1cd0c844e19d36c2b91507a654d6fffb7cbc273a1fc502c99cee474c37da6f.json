@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM connect_attempts WHERE created_at <= now() - interval '1 hour'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "6a1cd0c844e19d36c2b91507a654d6fffb7cbc273a1fc502c99cee474c37da6f"
+}

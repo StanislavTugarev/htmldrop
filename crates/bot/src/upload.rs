@@ -162,8 +162,15 @@ pub async fn on_document(
             slug: &slug,
             unlisted_id: &unlisted_id,
         },
+        app.cfg.max_drafts_bytes,
     )
     .await?;
+    let Some(id) = id else {
+        tracing::warn!("no room for another draft");
+        bot.send_message(msg.chat.id, texts::NO_ROOM_FOR_DRAFTS)
+            .await?;
+        return Ok(());
+    };
     tracing::info!(%id, tg_id, bytes = html.len(), "upload draft created");
 
     if spaces.len() > 1 {
@@ -427,6 +434,13 @@ async fn start_publish(
     message_id: MessageId,
     app: &App,
 ) -> Result<()> {
+    if space.blocked {
+        bot.answer_callback_query(q.id.clone())
+            .text(texts::SPACE_BLOCKED_BUTTON)
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    }
     let limit = app.cfg.rate_limit_per_hour;
     if db::publications_last_hour(&app.db, pending.tg_id).await? >= i64::from(limit) {
         bot.answer_callback_query(q.id.clone())

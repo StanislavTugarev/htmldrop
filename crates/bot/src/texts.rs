@@ -7,7 +7,7 @@
 use chrono::{DateTime, Utc};
 use site::escape_html as esc;
 
-use crate::db::Membership;
+use crate::db::{Membership, Person, PersonalData};
 use crate::github::RepoVisibility;
 use crate::page::{FileProblem, SlugProblem, Warning};
 use crate::upload::Target;
@@ -30,7 +30,26 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("members", "Space members (owner)"),
     ("spaces", "Your spaces"),
     ("connect", "Connect your repository"),
+    ("privacy", "What the bot stores"),
+    ("forget_me", "Delete your data"),
 ];
+
+/// Where to write about data and blocks.
+const CONTACT: &str = "clanker.junker@gmail.com";
+const PRIVACY_URL: &str = "https://github.com/StanislavTugarev/htmldrop/blob/main/PRIVACY.md";
+
+/// Names one per line. The rest is counted: a message has a limit.
+fn bullets(names: &[String]) -> String {
+    const SHOWN: usize = 20;
+    let mut text = String::new();
+    for name in names.iter().take(SHOWN) {
+        text.push_str(&format!("\n• <b>{}</b>", esc(name)));
+    }
+    if names.len() > SHOWN {
+        text.push_str(&format!("\n…and {} more", names.len() - SHOWN));
+    }
+    text
+}
 
 pub fn help(is_owner: bool, can_connect: bool) -> String {
     let mut text = String::from(
@@ -40,6 +59,8 @@ pub fn help(is_owner: bool, can_connect: bool) -> String {
          /list — published pages\n\
          /delete slug — delete a page\n\
          /spaces — your spaces\n\
+         /privacy — what I store\n\
+         /forget_me — delete your data\n\
          /help — this message",
     );
     if is_owner {
@@ -110,6 +131,9 @@ pub fn display_name(first_name: &str, username: Option<&str>, tg_id: i64) -> Str
 pub const INVITE_INVALID: &str = "This invite is not valid: it has expired or has no uses left. \
      Ask the space owner for a new one.";
 
+pub const SPACE_FULL: &str = "This space has no room for more members. Ask its owner to remove \
+     somebody, then open the link again: it still works.";
+
 pub const INVITE_FAILED: &str =
     "❌ Could not create an invite: GitHub returned an error. Please try again a bit later.";
 
@@ -134,7 +158,7 @@ pub fn member_joined(name: &str, space: &str) -> String {
     format!("{} joined <b>{}</b>.", esc(name), esc(space))
 }
 
-pub fn invite_usage(max_uses_limit: i32) -> String {
+pub fn invite_usage(max_uses_limit: u32) -> String {
     format!(
         "Usage: /invite or /invite N, where N is the number of uses from 1 to {max_uses_limit}."
     )
@@ -162,7 +186,9 @@ pub fn members_header(space: &str) -> String {
 
 pub fn members_line(name: &str, is_owner: bool) -> String {
     let role = if is_owner { " — owner" } else { "" };
-    format!("\n• {}{}", esc(name), role)
+    // The list of a full space has to fit into one message.
+    let name: String = name.chars().take(70).collect();
+    format!("\n• {}{}", esc(&name), role)
 }
 
 /// Button text: plain text, not HTML.
@@ -336,7 +362,9 @@ pub fn publish_cancelled(title: &str) -> String {
 // --- Publishing ----------------------------------------------------------
 
 pub const STALE_DRAFT: &str =
-    "This draft has expired or is already published. Send the file again.";
+    "This draft has expired, is already published or gave way to newer ones. Send the file again.";
+pub const NO_ROOM_FOR_DRAFTS: &str =
+    "I have too many files waiting to be published right now. Please try again later.";
 pub const PUBLISH_FAILED: &str =
     "❌ Could not publish: GitHub returned an error. Please try again a bit later.";
 pub const ALREADY_PUBLISHING: &str = "Already publishing.";
@@ -621,6 +649,26 @@ pub fn connect_taken(repo: &str) -> String {
     )
 }
 
+pub fn connect_limited(limit: u32) -> String {
+    format!("At most {limit} attempts to connect per hour. Please try again later.")
+}
+
+pub fn too_many_spaces(repo: &str, limit: u32) -> String {
+    format!(
+        "❌ <b>{}</b> is not connected: you can have at most {limit} connected spaces. Disconnect \
+         one in /spaces, then send /connect again.",
+        esc(repo)
+    )
+}
+
+pub fn connect_blocked(repo: &str) -> String {
+    format!(
+        "⛔ <b>{}</b> cannot be connected: the repository or your account is blocked in this bot. \
+         Questions: {CONTACT}",
+        esc(repo)
+    )
+}
+
 /// To the previous owner when another administrator connects the repository.
 pub fn space_taken_over(repo: &str) -> String {
     format!(
@@ -668,6 +716,8 @@ pub fn spaces(spaces: &[Membership], can_connect: bool) -> String {
         let role = if s.is_owner() { "owner" } else { "member" };
         let site = if s.disconnected {
             "disconnected".to_string()
+        } else if s.blocked {
+            format!("{}\n⛔ blocked", esc(&s.pages_base_url))
         } else {
             esc(&s.pages_base_url)
         };
@@ -693,7 +743,237 @@ pub fn disconnect_confirm(repo: &str) -> String {
     )
 }
 
+// --- Blocks --------------------------------------------------------------
+
+pub fn blocked_person() -> String {
+    format!(
+        "⛔ Your access to this bot is closed.\n\nQuestions: {CONTACT}\n/forget_me — delete your data"
+    )
+}
+
+pub const BLOCKED_BUTTON: &str = "Your access to this bot is closed.";
+pub const SPACE_BLOCKED_BUTTON: &str = "This space is blocked: nothing can be published there.";
+
+pub fn space_blocked(space: &str) -> String {
+    format!(
+        "⛔ <b>{}</b> is blocked: publishing and invites are stopped. You can still delete pages, \
+         see /list.\n\nQuestions: {CONTACT}",
+        esc(space)
+    )
+}
+
+// To the bot's administrator only.
+
+pub const BLOCK_CONFIRM_BUTTON: &str = "Yes, block";
+pub const BLOCK_CANCELLED: &str = "Nobody was blocked.";
+pub const BLOCK_YOURSELF: &str = "This is you. I will not block you.";
+pub const BLOCK_USAGE: &str = "Send /block or /unblock with one of these:\n\
+     • a Telegram ID — a person\n\
+     • @username — a person known to the bot\n\
+     • owner/repository — a space\n\
+     • a link to a page, a site or a repository — a space\n\n\
+     /blocked — who and what is blocked";
+
+pub fn block_not_found(arg: &str) -> String {
+    format!(
+        "I don't know {}. A person can also be given by the Telegram ID.",
+        esc(arg)
+    )
+}
+
+/// Plain text, not HTML.
+pub fn person_with_id(first_name: &str, username: Option<&str>, tg_id: i64) -> String {
+    if first_name.is_empty() && username.is_none() {
+        return format!("Telegram ID {tg_id}");
+    }
+    let name = display_name(first_name, username, tg_id);
+    format!("{name}, Telegram ID {tg_id}")
+}
+
+/// Plain text, not HTML.
+pub fn unknown_repo(repo_id: i64) -> String {
+    format!("repository {repo_id}")
+}
+
+pub fn several_people(people: &[Person]) -> String {
+    let mut text = String::from("Several people have used this name. Send the ID:");
+    for p in people.iter().take(20) {
+        let name = person_with_id(&p.first_name, p.username.as_deref(), p.tg_id);
+        text.push_str(&format!("\n• {}", esc(&name)));
+    }
+    text
+}
+
+pub fn block_person_confirm(name: &str, spaces: &[String]) -> String {
+    let spaces = if spaces.is_empty() {
+        "They own no spaces.".to_string()
+    } else {
+        format!(
+            "Their spaces will be blocked too, for all members, and their GitHub accounts will not \
+             be able to connect repositories:{}",
+            bullets(spaces)
+        )
+    };
+    format!(
+        "Block <b>{}</b>?\n\nOnly deleting their own data will work for them. {spaces}\n\nPublished \
+         pages stay online.",
+        esc(name)
+    )
+}
+
+/// `owner` is empty if nobody owns the space anymore.
+pub fn block_space_confirm(name: &str, owner: &str) -> String {
+    let owner = if owner.is_empty() {
+        String::new()
+    } else {
+        format!("Owner: {}\n\n", esc(owner))
+    };
+    format!(
+        "Block the space <b>{}</b>?\n\n{owner}Publishing and invites will stop for everyone, deleting \
+         pages keeps working. The owner's GitHub account will not be able to connect \
+         repositories, their other spaces keep working. Published pages stay online.",
+        esc(name)
+    )
+}
+
+pub fn blocked(name: &str) -> String {
+    format!(
+        "⛔ Blocked: <b>{}</b>\n\n/blocked — the whole list",
+        esc(name)
+    )
+}
+
+pub fn unblocked(name: &str) -> String {
+    format!("✅ Not blocked anymore: <b>{}</b>", esc(name))
+}
+
+pub fn not_blocked(name: &str) -> String {
+    format!("<b>{}</b> is not blocked.", esc(name))
+}
+
+pub fn still_blocked(name: &str) -> String {
+    format!(
+        "<b>{}</b> is blocked together with its owner. Unblock the owner: /blocked",
+        esc(name)
+    )
+}
+
+pub fn blocked_list(empty: bool) -> &'static str {
+    if empty {
+        "Nobody and nothing is blocked."
+    } else {
+        "Blocked, newest first. Press to unblock:"
+    }
+}
+
+/// Button text: plain text, not HTML.
+pub fn unblock_button(name: &str) -> String {
+    format!("Unblock {name}")
+}
+
+// --- Personal data -------------------------------------------------------
+
+/// A short version of PRIVACY.md. Keep them in step.
+pub fn privacy() -> String {
+    format!(
+        "<b>What I store</b>\n\
+         • your Telegram ID, name and username\n\
+         • your spaces and their members, pages (title, address, author) and a log of publications\n\
+         • the ID of the GitHub account that you connected\n\
+         • a file that you sent, until you publish it or for about an hour\n\n\
+         I do not store other messages, GitHub passwords or tokens. Published pages are in the \
+         space's GitHub repository, without your Telegram ID and name.\n\n\
+         /forget_me — delete your data\n\
+         <a href=\"{PRIVACY_URL}\">Full text</a>\n\
+         Questions about data and blocks: {CONTACT}"
+    )
+}
+
+pub const FORGET_CONFIRM_BUTTON: &str = "Yes, delete my data";
+pub const FORGET_CANCELLED: &str = "Nothing was deleted.";
+pub const NOTHING_TO_FORGET: &str = "I have no data about you. See /privacy.";
+/// An alert, at most 200 characters.
+pub const FORGET_BUSY: &str =
+    "A page of yours or in your space is being published or deleted right \
+     now. Try again in about 10 minutes. Nothing was deleted.";
+
+pub fn forget_confirm(data: &PersonalData, installations_url: &str) -> String {
+    let mut text = String::from(
+        "<b>Delete your data from the bot?</b> This cannot be undone.\n\n\
+         I will delete your name, username and Telegram ID, your place in all spaces, drafts and \
+         the log of your publications.",
+    );
+    if !data.spaces.is_empty() {
+        text.push_str(&format!(
+            "\n\nYour spaces will be deleted from the bot for everyone, with their members, invites \
+             and lists of pages:{}",
+            bullets(&data.spaces)
+        ));
+    }
+    if data.pages_elsewhere > 0 {
+        text.push_str(&format!(
+            "\n\n⚠️ Your pages in other people's spaces: {}. They stay online and will belong to the \
+             space's owner. To take them down, delete them first: /list.",
+            data.pages_elsewhere
+        ));
+    }
+    text.push_str(
+        "\n\n<b>What stays:</b>\n\
+         • repositories, sites, pull requests and git history on GitHub. Your Telegram ID and name \
+         are not there\n",
+    );
+    if !data.spaces.is_empty() {
+        text.push_str(&format!(
+            "• my access to your repositories: take it away <a href=\"{}\">on GitHub</a>\n",
+            esc(installations_url)
+        ));
+    }
+    text.push_str(
+        "• messages in Telegram, also those that others have received\n\
+         • your Telegram ID in the server's logs, for 30 days\n\
+         • the database's history, for 6 hours\n\
+         • if you are blocked: the IDs of what is blocked\n\
+         • when you sent /connect, for an hour",
+    );
+    text
+}
+
+pub fn forgotten(installations_url: &str) -> String {
+    format!(
+        "✅ Your data is deleted.\n\nIf you have connected repositories, take my access to them away \
+         <a href=\"{}\">on GitHub</a>.",
+        esc(installations_url)
+    )
+}
+
+/// To the members of a space whose owner has deleted their data. Does not say so.
+pub fn space_closed(space: &str) -> String {
+    format!(
+        "ℹ️ The space <b>{}</b> is closed. You cannot publish or delete pages there through the bot \
+         anymore. The published pages stay online.",
+        esc(space)
+    )
+}
+
+/// To the owner of a space with pages of somebody who has deleted their data.
+pub fn pages_are_yours(space: &str, pages: i64) -> String {
+    format!(
+        "ℹ️ An author in <b>{}</b> has deleted their data from the bot. Their pages are yours now: \
+         {pages}. See /list.",
+        esc(space)
+    )
+}
+
 // --- Web pages of /connect: (title, HTML body) ---------------------------
+
+/// The GitHub account that has signed in is blocked.
+pub fn web_github_blocked() -> (&'static str, String) {
+    let body = format!(
+        "<p>Repositories cannot be connected with this GitHub account. Nothing was connected.</p>\
+         <p>Questions: {CONTACT}</p>"
+    );
+    ("This GitHub account is blocked", body)
+}
 
 pub const WEB_EXPIRED: (&str, &str) = (
     "This link does not work",
@@ -745,7 +1025,8 @@ pub fn web_confirm(account: &str, link: &str) -> (&'static str, String) {
          <input type=\"hidden\" name=\"t\" value=\"{}\">\
          <button class=\"button\">It's me, continue to GitHub</button></form>\
          <p class=\"note\">Next, GitHub asks you to sign in and to choose repositories for the \
-         bot. Then you will see a code to send to the bot.</p>",
+         bot. Then you will see a code to send to the bot. \
+         <a href=\"{PRIVACY_URL}\">What the bot stores</a></p>",
         esc(account),
         esc(link)
     );
@@ -800,6 +1081,25 @@ mod tests {
             space_taken_over(evil),
             space_lost(evil),
             space_lost_owner(evil),
+            too_many_spaces(evil, 5),
+            connect_blocked(evil),
+            space_blocked(evil),
+            block_not_found(evil),
+            several_people(&[Person {
+                tg_id: 1,
+                username: None,
+                first_name: evil.into(),
+            }]),
+            block_person_confirm(evil, &[]),
+            block_person_confirm("x", &[evil.into()]),
+            block_space_confirm(evil, ""),
+            block_space_confirm("x", evil),
+            blocked(evil),
+            unblocked(evil),
+            not_blocked(evil),
+            still_blocked(evil),
+            space_closed(evil),
+            pages_are_yours(evil, 1),
             disconnect_confirm(evil),
             web_confirm(&account(Some(evil), "", 1), "t").1,
             web_confirm(&account(None, evil, 1), "t").1,

@@ -880,6 +880,7 @@ pub mod tests {
             installation_id: None,
             disconnected: false,
             owner_github_id: None,
+            blocked: false,
             admin_checked: true,
             pages_base_url: "https://o.github.io/r".into(),
         }

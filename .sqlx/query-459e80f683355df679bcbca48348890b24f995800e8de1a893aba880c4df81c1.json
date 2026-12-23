@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH moved AS (\n             UPDATE pages p SET author_tg_id = s.owner_tg_id\n             FROM spaces s WHERE s.id = p.space_id AND p.author_tg_id = $1\n             RETURNING p.space_id\n           )\n           SELECT s.owner_tg_id, s.github_owner, s.github_repo, count(*) AS \"pages!\"\n           FROM moved JOIN spaces s ON s.id = moved.space_id\n           WHERE s.repo_id IS NOT NULL\n           GROUP BY s.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "owner_tg_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "github_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_repo"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "pages!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "459e80f683355df679bcbca48348890b24f995800e8de1a893aba880c4df81c1"
+}

@@ -70,7 +70,12 @@ pub async fn on_connect(bot: &Tg, chat_id: ChatId, user: &User, app: &App) -> Re
         return Ok(());
     }
     let link = random_code(SECRET_LEN);
-    db::start_connect(&app.db, &link, &who).await?;
+    let limit = app.cfg.connects_per_hour;
+    if !db::start_connect(&app.db, &link, &who, limit).await? {
+        bot.send_message(chat_id, texts::connect_limited(limit))
+            .await?;
+        return Ok(());
+    }
     let url = format!("{}/github/connect?t={link}", app.cfg.github_app.base_url);
     let button = InlineKeyboardButton::url(texts::CONNECT_BUTTON, Url::parse(&url)?);
     bot.send_message(chat_id, texts::connect_intro())
@@ -319,6 +324,10 @@ async fn try_callback(app: &App, browser: Option<&str>, answer: Answer) -> Resul
 
 /// Remembers the repositories that can be connected and shows the code for it.
 async fn offer(app: &App, who: &Connecting, browser: &str, access: UserAccess) -> Result<Response> {
+    if db::is_github_blocked(&app.db, access.user_id).await? {
+        let (title, body) = texts::web_github_blocked();
+        return Ok(page(StatusCode::FORBIDDEN, title, &body));
+    }
     let spaces = db::memberships(&app.db, who.tg_id).await?;
     let connected: Vec<_> = spaces
         .iter()
@@ -404,6 +413,7 @@ async fn connect_repo(
         repo,
         option.installation_id,
         &site,
+        app.cfg.max_spaces_per_person,
     )
     .await?;
     Ok(match outcome {
@@ -422,6 +432,8 @@ async fn connect_repo(
             texts::connected(&name, &site, restored, &install_url(&app.cfg))
         }
         ConnectOutcome::TakenByOther => texts::connect_taken(&name),
+        ConnectOutcome::Blocked => texts::connect_blocked(&name),
+        ConnectOutcome::TooMany => texts::too_many_spaces(&name, app.cfg.max_spaces_per_person),
     })
 }
 

@@ -110,10 +110,24 @@ GITHUB_APP_ID: "123456"
 GITHUB_APP_SLUG: htmldrop
 GITHUB_APP_CLIENT_ID: Iv23...
 SPACE_CREATORS: "123456789"
+BOT_ADMIN: "123456789"
 EOF
 ```
 
-`SPACE_CREATORS` says who can use `/connect`: a comma-separated list of Telegram ids, starting with yours. **Empty or missing means nobody.** `"*"` means everyone; do not use it yet: `SPEC.md` lists what has to be done first (stage M6b).
+`SPACE_CREATORS` says who can use `/connect`: a comma-separated list of Telegram ids, starting with yours. **Empty or missing means nobody.** `"*"` means everyone; before you use it, set `BOT_ADMIN` and read [Other people's data](#other-peoples-data).
+
+`BOT_ADMIN` is one Telegram id, yours. Only this person can block people and spaces, see [Blocking](#blocking). Without it nobody can.
+
+The limits have defaults, add them only to change something:
+
+| Variable | Default | Limit |
+|---|---|---|
+| `RATE_LIMIT_PER_HOUR` | 20 | publications by one person per hour |
+| `CONNECTS_PER_HOUR` | 5 | `/connect` by one person per hour |
+| `MAX_SPACES_PER_PERSON` | 5 | connected spaces of one person |
+| `MAX_MEMBERS_PER_SPACE` | 50 | members of a space with its owner, 50 at most |
+| `MAX_HTML_BYTES` | 5242880 | size of one file |
+| `MAX_DRAFTS_BYTES` | 104857600 | size of all files that wait to be published; keep it well below the size of your database |
 
 ## 5. Build
 
@@ -183,6 +197,35 @@ If the bot is silent, ask Telegram what it sees (`last_error_message`):
 echo "Bot token:"; read -rs V; curl -s "https://api.telegram.org/bot$V/getWebhookInfo"; unset V
 ```
 
+## Blocking
+
+These commands work only for `BOT_ADMIN`. They are not in the menu, and for everyone else the bot does not know them.
+
+- `/block` and `/unblock` take a Telegram id, `@username`, `owner/repository`, or a link to a page, a site or a repository. The bot shows who or what it is and asks to confirm a block.
+- `/blocked` lists the blocks, with buttons to lift them.
+
+| | Blocked person | Blocked space |
+|---|---|---|
+| What stops | everything except `/forget_me` and `/privacy`; publishing and invites in all their spaces | publishing and invites, for everyone |
+| What still works | spaces of other people, where they were a member | deleting pages, the list of members |
+| Cannot connect repositories | the person and the GitHub accounts of their spaces | the GitHub account of its owner; nobody can connect this repository |
+
+Published pages stay online: the bot does not change other people's repositories on its own. A harmful page can be [reported to GitHub](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam). A block is stored by ids, so renaming, a new `/connect` or `/forget_me` does not lift it.
+
+## Other people's data
+
+The bot stores data of the people who use it, and you answer for it. `/privacy` and [`PRIVACY.md`](../PRIVACY.md) describe the hosted bot. If you run your own, write your own policy (operator, contact, services, regions) and change `CONTACT`, `PRIVACY_URL` and the terms in `privacy` and `forget_confirm` in [`texts.rs`](../crates/bot/src/texts.rs).
+
+How long the logs and the database's history are kept is set in Google Cloud and Neon, not in the bot:
+
+```bash
+gcloud logging buckets list --location=global
+```
+
+```bash
+neon projects get <project id> -o json
+```
+
 ## Updating
 
 Repeat step 5 and step 6. The new instance takes over deploys that the old one was still waiting for.
@@ -216,6 +259,10 @@ The App's private key and client secret do not expire. If one of them leaks, mak
 ### Updating from versions before M6
 
 Those versions did not remember which GitHub account connected a repository. After the update such spaces are shown as disconnected, and nobody can publish there. The owner of each space sends `/connect` once, and its pages and members are back. After a rollback the previous version works with all of them as before.
+
+### Rolling back to versions before M6b
+
+They do not know about blocks and limits: until you return to the newer version, blocked people can use the bot again. Nothing is lost, the blocks are in force again after that.
 
 ### Moving from a personal token
 
