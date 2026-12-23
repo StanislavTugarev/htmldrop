@@ -39,3 +39,7 @@ BUILD_INDEX_SHA256: …
 ```
 
 The generator runs with this repository's token, so we do not use `latest`. To upgrade it, replace both lines with the values from the notes of the [htmldrop release](https://github.com/StanislavTugarev/htmldrop/releases) you want.
+
+## License
+
+[`LICENSE`](LICENSE) (MIT) covers the files that came with the template, not your pages. The rights to your pages stay with you: if you want to say so, or to choose a license for them, add it here.
