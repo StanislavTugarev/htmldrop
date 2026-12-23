@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE connect_requests SET state_hash = $2\n           WHERE browser_hash = $1 AND created_at > now() - $3::text::interval",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e634c2d5addbbd98f8804545d5a0444e46f2a4e612c89156258a90a973abce38"
+}

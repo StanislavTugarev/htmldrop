@@ -7,6 +7,7 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use uuid::Uuid;
 
+use crate::connect;
 use crate::db::{self, Deploy, Membership, NewPublication, Page};
 use crate::deploy;
 use crate::github::{self, Change, FileChange};
@@ -42,6 +43,11 @@ fn page_url(page: &Page, space: &Membership) -> Result<String> {
 fn url_button(label: String, url: &str) -> Result<InlineKeyboardButton> {
     let url = reqwest::Url::parse(url).with_context(|| format!("invalid page URL {url}"))?;
     Ok(InlineKeyboardButton::url(label, url))
+}
+
+/// Callback data that shows the space's list from the start.
+pub fn list_callback(space: &Membership) -> String {
+    format!("{CB_LIST}{}:0", space.space_id)
 }
 
 /// `/list`: the sender's pages, or all pages of the space for its owner.
@@ -118,11 +124,12 @@ async fn list_view(
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
 
-/// `/delete <slug|id>`: finds the page and asks for confirmation.
+/// `/delete <slug|id>`: finds the page in the sender's spaces and asks for
+/// confirmation, or for the space if several have such a page.
 pub async fn on_delete_command(
     bot: &Tg,
     chat_id: ChatId,
-    space: &Membership,
+    spaces: &[Membership],
     tg_id: i64,
     arg: &str,
     app: &App,
@@ -132,16 +139,34 @@ pub async fn on_delete_command(
         return Ok(());
     }
     let name = arg.to_lowercase();
-    let mut page = db::page(&app.db, space.space_id, &format!("pages/{name}")).await?;
-    if page.is_none() {
-        page = db::page(&app.db, space.space_id, &format!("p/{name}")).await?;
+    let mut found = Vec::new();
+    for space in spaces {
+        let mut page = db::page(&app.db, space.space_id, &format!("pages/{name}")).await?;
+        if page.is_none() {
+            page = db::page(&app.db, space.space_id, &format!("p/{name}")).await?;
+        }
+        // Someone else's page gets the same answer as a missing one, so that
+        // members cannot probe for unlisted ids.
+        if let Some(page) = page.filter(|p| can_delete(p, space, tg_id)) {
+            found.push((page, space));
+        }
     }
-    // Someone else's page gets the same answer as a missing one, so that
-    // members cannot probe for unlisted ids.
-    match page.filter(|p| can_delete(p, space, tg_id)) {
-        Some(page) => ask_to_confirm(bot, chat_id, &page, space, None).await,
-        None => {
+    match &found[..] {
+        [] => {
             bot.send_message(chat_id, texts::page_not_found(arg))
+                .await?;
+            Ok(())
+        }
+        [(page, space)] => ask_to_confirm(bot, chat_id, page, space, None).await,
+        _ => {
+            let rows = found.iter().map(|(page, space)| {
+                vec![InlineKeyboardButton::callback(
+                    space.name(),
+                    format!("{CB_ASK}{}", page.id),
+                )]
+            });
+            bot.send_message(chat_id, texts::CHOOSE_SPACE)
+                .reply_markup(InlineKeyboardMarkup::new(rows))
                 .await?;
             Ok(())
         }
@@ -207,7 +232,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             .split_once(':')
             .context("malformed list callback data")?;
         let Some(space) = db::membership(&app.db, space_id.parse()?, tg_id).await? else {
-            alert(texts::ACCESS_DENIED).await?;
+            alert(texts::SPACE_UNAVAILABLE).await?;
             return Ok(());
         };
         bot.answer_callback_query(q.id.clone()).await?;
@@ -303,6 +328,12 @@ async fn run_delete(
     if let Err(e) = db::release_page_deletion(&app.db, page.id).await {
         tracing::error!(error = ?e, "failed to release page after a failed deletion");
     }
+    if connect::lost_access(bot, app, space).await {
+        bot.edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
+            .await
+            .ok();
+        return None;
+    }
     // Give the buttons back so the user can retry.
     let edit = Some((message_id, texts::DELETE_FAILED));
     if let Err(e) = ask_to_confirm(bot, chat_id, &page, space, edit).await {
@@ -348,6 +379,7 @@ async fn delete_page(
             branch: &format!("delete/{tail}-{}", random_id(6)),
             title: &format!("Delete: {}", page.title),
             body: &format!("Deleted via htmldrop\n\nPath: `{}`", page.path),
+            new_dir: None,
             files: files
                 .into_iter()
                 .map(|path| FileChange {
@@ -642,7 +674,7 @@ mod tests {
 
         for (tg_id, allowed) in [(w.stranger, false), (w.author, true), (w.owner, true)] {
             let space = w.space(tg_id).await;
-            on_delete_command(&bot, ChatId(1), &space, tg_id, "ABCDEFGHIJ", &w.app)
+            on_delete_command(&bot, ChatId(1), &[space], tg_id, "ABCDEFGHIJ", &w.app)
                 .await
                 .unwrap();
             let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();

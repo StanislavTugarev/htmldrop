@@ -4,17 +4,36 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use octocrab::Octocrab;
+use axum::http::{header::ACCEPT, StatusCode};
+use octocrab::{
+    DefaultOctocrabBuilderConfig, NoAuth, NoSvc, NotLayerReady, Octocrab, OctocrabBuilder,
+};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::Config;
-use crate::db::Membership;
+use crate::db::{Membership, Repo};
 
 const BASE_BRANCH: &str = "main";
 
-/// Returns a ready client for the space: PAT from env (phase 1) or the GitHub
-/// App installation (phase 2).
+const READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(30)
+};
+
+type Builder = OctocrabBuilder<NoSvc, DefaultOctocrabBuilderConfig, NoAuth, NotLayerReady>;
+
+fn builder(url: &str) -> Result<Builder> {
+    Ok(Octocrab::builder()
+        .base_uri(url)
+        .context("invalid GitHub URL")?
+        .set_connect_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(READ_TIMEOUT)))
+}
+
+/// Returns a ready client for the space: the PAT from env or the GitHub App.
+/// The App's client gets a token for this one repository when it is first used.
 pub fn client(cfg: &Config, space: &Membership) -> Result<Octocrab> {
     match space.auth_kind.as_str() {
         "pat" => {
@@ -25,18 +44,302 @@ pub fn client(cfg: &Config, space: &Membership) -> Result<Octocrab> {
                     b.github_owner == space.github_owner && b.github_repo == space.github_repo
                 })
                 .context("no PAT configured for this space")?;
-            Octocrab::builder()
-                .base_uri(cfg.github_api_url.as_str())
-                .context("invalid GitHub API URL")?
+            builder(&cfg.github_api_url)?
                 .personal_token(b.github_token.clone())
-                .set_connect_timeout(Some(Duration::from_secs(10)))
-                .set_read_timeout(Some(Duration::from_secs(30)))
                 .build()
                 .context("building GitHub client")
         }
-        "app" => bail!("GitHub App spaces are not supported yet (stage M5)"),
+        "app" => {
+            let installation = space.installation_id.context("space has no installation")?;
+            let repo = space.repo_id.context("space has no repository id")?;
+            installation_client(cfg, installation, Some(repo))
+        }
         other => bail!("unknown auth_kind '{other}'"),
     }
+}
+
+/// A client for an installation of the GitHub App, limited to one repository if given.
+pub fn installation_client(
+    cfg: &Config,
+    installation_id: i64,
+    repo_id: Option<i64>,
+) -> Result<Octocrab> {
+    let app = cfg
+        .github_app
+        .as_ref()
+        .context("no GitHub App configured")?;
+    let github = builder(&cfg.github_api_url)?
+        .app(app.id.into(), app.private_key.clone())
+        .build()
+        .context("building GitHub App client")?;
+    let mut installation = github.installation_builder(u64::try_from(installation_id)?.into());
+    if let Some(id) = repo_id {
+        installation = installation.repository_ids(vec![u64::try_from(id)?.into()]);
+    }
+    installation
+        .build()
+        .context("building GitHub installation client")
+}
+
+fn status(e: &octocrab::Error) -> Option<(StatusCode, &str)> {
+    match e {
+        octocrab::Error::GitHub { source, .. } => Some((source.status_code, &source.message)),
+        _ => None,
+    }
+}
+
+const PER_PAGE: usize = 100;
+const MAX_PAGES: usize = 10;
+
+#[derive(Deserialize)]
+struct RepoPage {
+    total_count: usize,
+    repositories: Vec<RepoResponse>,
+}
+
+#[derive(Deserialize)]
+struct RepoResponse {
+    id: i64,
+    name: String,
+    owner: OwnerResponse,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    has_pages: bool,
+    #[serde(default)]
+    permissions: PermissionsResponse,
+}
+
+#[derive(Deserialize)]
+struct OwnerResponse {
+    login: String,
+}
+
+#[derive(Deserialize, Default)]
+struct PermissionsResponse {
+    #[serde(default)]
+    admin: bool,
+}
+
+impl RepoResponse {
+    fn repo(&self) -> Repo {
+        Repo {
+            id: self.id,
+            owner: self.owner.login.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+async fn repo_page(gh: &Octocrab, route: &str, page: usize) -> octocrab::Result<RepoPage> {
+    let query = [("per_page", PER_PAGE), ("page", page)];
+    gh.get(route, Some(&query)).await
+}
+
+/// A repository that both the user and the GitHub App can access.
+pub struct UserRepo {
+    pub repo: Repo,
+    pub installation_id: i64,
+    /// The user's own right on GitHub, not the App's.
+    pub admin: bool,
+    pub has_pages: bool,
+}
+
+pub struct UserAccess {
+    /// Whether the user can see any installation of the App.
+    pub installed: bool,
+    pub repos: Vec<UserRepo>,
+}
+
+/// Exchanges an OAuth code for a token and lists what its user can access. The
+/// token is dropped afterwards. The code must come with a verified state.
+pub async fn user_access(cfg: &Config, code: &str) -> Result<UserAccess> {
+    #[derive(Deserialize)]
+    struct Token {
+        access_token: Option<String>,
+        error: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Installations {
+        installations: Vec<Installation>,
+    }
+    #[derive(Deserialize)]
+    struct Installation {
+        id: i64,
+        app_id: u64,
+        suspended_at: Option<String>,
+    }
+
+    let app = cfg
+        .github_app
+        .as_ref()
+        .context("no GitHub App configured")?;
+    let web = builder(&cfg.github_web_url)?
+        .add_header(ACCEPT, "application/json".to_string())
+        .build()
+        .context("building GitHub web client")?;
+    let body = json!({
+        "client_id": app.client_id,
+        "client_secret": app.client_secret,
+        "code": code,
+    });
+    let token: Token = web
+        .post("/login/oauth/access_token", Some(&body))
+        .await
+        .context("exchanging the OAuth code")?;
+    // GitHub answers 200 to a bad code too.
+    let Some(access_token) = token.access_token else {
+        bail!(
+            "GitHub refused the OAuth code: {}",
+            token.error.unwrap_or_default()
+        );
+    };
+
+    let gh = builder(&cfg.github_api_url)?
+        .personal_token(access_token)
+        .build()
+        .context("building GitHub user client")?;
+    let Installations { installations } = gh
+        .get("/user/installations", Some(&[("per_page", PER_PAGE)]))
+        .await
+        .context("listing the user's installations")?;
+    let installations: Vec<_> = installations
+        .into_iter()
+        .filter(|i| i.app_id == app.id && i.suspended_at.is_none())
+        .collect();
+    let mut access = UserAccess {
+        installed: !installations.is_empty(),
+        repos: Vec::new(),
+    };
+    for installation in installations {
+        let route = format!("/user/installations/{}/repositories", installation.id);
+        for page in 1..=MAX_PAGES {
+            let repos = match repo_page(&gh, &route, page).await {
+                Ok(answer) => answer.repositories,
+                // An organization may refuse, for example without a fresh SSO sign-in.
+                // That must not get in the way of the user's other repositories.
+                Err(e)
+                    if matches!(
+                        status(&e),
+                        Some((StatusCode::FORBIDDEN | StatusCode::NOT_FOUND, _))
+                    ) =>
+                {
+                    tracing::warn!(error = ?e, installation = installation.id,
+                        "cannot list repositories of an installation");
+                    break;
+                }
+                Err(e) => return Err(e).context("listing the user's repositories"),
+            };
+            access
+                .repos
+                .extend(repos.iter().filter(|r| !r.archived).map(|r| UserRepo {
+                    repo: r.repo(),
+                    installation_id: installation.id,
+                    admin: r.permissions.admin,
+                    has_pages: r.has_pages,
+                }));
+            if repos.len() < PER_PAGE {
+                break;
+            }
+        }
+    }
+    Ok(access)
+}
+
+/// Looks for the space's repository among those the GitHub App can access. The
+/// name may be new. `None` means that the App has lost access: it was uninstalled
+/// or suspended, or the repository was deleted or taken out of the installation.
+///
+/// `None` disconnects the space, so it takes a definite answer from GitHub. Outages,
+/// timeouts, rate limits and incomplete lists are errors.
+pub async fn find_repo(cfg: &Config, space: &Membership) -> Result<Option<Repo>> {
+    let installation = space.installation_id.context("space has no installation")?;
+    let gh = installation_client(cfg, installation, None)?;
+    let mut seen = 0;
+    for page in 1..=MAX_PAGES {
+        match repo_page(&gh, "/installation/repositories", page).await {
+            Ok(answer) => {
+                let repos = answer.repositories;
+                if let Some(r) = repos.iter().find(|r| Some(r.id) == space.repo_id) {
+                    return Ok(Some(r.repo()));
+                }
+                seen += repos.len();
+                if seen >= answer.total_count {
+                    return Ok(None);
+                }
+                if repos.is_empty() {
+                    bail!("GitHub returned an incomplete list of repositories");
+                }
+            }
+            Err(e) => {
+                return match status(&e) {
+                    Some((StatusCode::NOT_FOUND, _)) => Ok(None),
+                    Some((StatusCode::FORBIDDEN, m)) if m.contains("suspended") => Ok(None),
+                    _ => Err(e).context("listing the installation's repositories"),
+                };
+            }
+        }
+    }
+    bail!("too many repositories in the installation")
+}
+
+/// Whether the bot could publish to a repository.
+#[derive(Debug, PartialEq)]
+pub enum PagesCheck {
+    /// The address of the site, without a trailing slash.
+    Ready(String),
+    /// Pages is off, or deploys from a branch instead of GitHub Actions.
+    NoPages,
+    /// The deploy workflow from the template is missing on `main`.
+    NoWorkflow,
+}
+
+pub async fn check_pages(gh: &Octocrab, repo: &Repo) -> Result<PagesCheck> {
+    #[derive(Deserialize)]
+    struct Pages {
+        html_url: Option<String>,
+        build_type: Option<String>,
+    }
+    let base = format!("/repos/{}/{}", repo.owner, repo.name);
+    let pages: Result<Pages, _> = gh.get(format!("{base}/pages"), None::<&()>).await;
+    let url = match pages {
+        Ok(Pages {
+            html_url: Some(url),
+            build_type: Some(kind),
+        }) if kind == "workflow" => url,
+        Ok(_) => return Ok(PagesCheck::NoPages),
+        Err(e) if matches!(status(&e), Some((StatusCode::NOT_FOUND, _))) => {
+            return Ok(PagesCheck::NoPages)
+        }
+        Err(e) => return Err(e).context("reading Pages settings"),
+    };
+    let workflow: Result<serde_json::Value, _> = gh
+        .get(
+            format!("{base}/contents/.github/workflows/pages.yml"),
+            Some(&[("ref", BASE_BRANCH)]),
+        )
+        .await;
+    match workflow {
+        Ok(_) => Ok(PagesCheck::Ready(url.trim_end_matches('/').to_string())),
+        Err(e) if matches!(status(&e), Some((StatusCode::NOT_FOUND, _))) => {
+            Ok(PagesCheck::NoWorkflow)
+        }
+        Err(e) => Err(e).context("looking for the Pages workflow"),
+    }
+}
+
+/// GitHub's id of the space's repository.
+pub async fn repo_id(gh: &Octocrab, space: &Membership) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct Repo {
+        id: i64,
+    }
+    let route = format!("/repos/{}/{}", space.github_owner, space.github_repo);
+    let repo: Repo = gh
+        .get(route, None::<&()>)
+        .await
+        .context("reading repository id")?;
+    Ok(repo.id)
 }
 
 /// Who can see the files of a space's repository.
@@ -66,8 +369,14 @@ pub async fn repo_visibility(gh: &Octocrab, space: &Membership) -> RepoVisibilit
     }
 }
 
-/// Paths of all files under `dir` on `main`; empty if the directory is gone.
+/// Paths of all files under `dir` on `main`; empty if there is no such directory.
 pub async fn files_under(gh: &Octocrab, space: &Membership, dir: &str) -> Result<Vec<String>> {
+    let repo = format!("/repos/{}/{}", space.github_owner, space.github_repo);
+    files_at(gh, &repo, BASE_BRANCH, dir).await
+}
+
+/// The same for any branch or commit. An error never looks like an empty answer.
+async fn files_at(gh: &Octocrab, repo: &str, git_ref: &str, dir: &str) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Tree {
         tree: Vec<Entry>,
@@ -79,12 +388,11 @@ pub async fn files_under(gh: &Octocrab, space: &Membership, dir: &str) -> Result
         #[serde(rename = "type")]
         kind: String,
     }
-    let route = format!(
-        "/repos/{}/{}/git/trees/{BASE_BRANCH}",
-        space.github_owner, space.github_repo
-    );
     let tree: Tree = gh
-        .get(route, Some(&[("recursive", "1")]))
+        .get(
+            format!("{repo}/git/trees/{git_ref}"),
+            Some(&[("recursive", "1")]),
+        )
         .await
         .context("listing repository files")?;
     if tree.truncated {
@@ -114,7 +422,21 @@ pub struct Change<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub files: Vec<FileChange>,
+    /// A directory that must not exist yet; otherwise the error is `AddressTaken`.
+    pub new_dir: Option<&'a str>,
 }
+
+/// The repository already has files where a new page was going to be.
+#[derive(Debug)]
+pub struct AddressTaken;
+
+impl std::fmt::Display for AddressTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the repository already has files at this address")
+    }
+}
+
+impl std::error::Error for AddressTaken {}
 
 pub struct Merged {
     pub pr_number: u64,
@@ -185,6 +507,13 @@ async fn try_commit_via_pr(
         .get(format!("{repo}/git/ref/heads/{BASE_BRANCH}"), None::<&()>)
         .await
         .context("reading main branch")?;
+    // Checked on the very commit that ours is based on. If somebody adds the same
+    // files after it, the merge is a conflict and fails.
+    if let Some(dir) = c.new_dir {
+        if !files_at(gh, &repo, &head.object.sha, dir).await?.is_empty() {
+            return Err(AddressTaken.into());
+        }
+    }
     let head_commit: CommitResponse = gh
         .get(
             format!("{repo}/git/commits/{}", head.object.sha),
@@ -347,7 +676,7 @@ pub mod tests {
             match (method.as_str(), path.as_str()) {
                 ("GET", "/repos/o/r") => ok(json!({ "private": false })),
                 ("GET", "/repos/o/private") => ok(json!({ "private": true })),
-                ("GET", "/repos/o/r/git/trees/main") => ok(json!({
+                ("GET", "/repos/o/r/git/trees/main" | "/repos/o/r/git/trees/head") => ok(json!({
                     "truncated": false,
                     "tree": [
                         { "path": "pages/x", "type": "tree" },
@@ -404,6 +733,7 @@ pub mod tests {
             branch: "publish/x-abc123",
             title: "Publish: X",
             body: "Published via htmldrop",
+            new_dir: None,
             files: vec![
                 FileChange {
                     path: "pages/x/index.html".into(),
@@ -489,6 +819,30 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_page_never_replaces_files() {
+        for (dir, taken) in [("pages/x", true), ("pages/new", false)] {
+            let (gh, log) = fake_github(false).await;
+            let mut change = change();
+            change.new_dir = Some(dir);
+            let result = commit_via_pr(&gh, &change).await;
+            let error = result.err();
+            assert_eq!(
+                error.is_some_and(|e| e.downcast_ref::<AddressTaken>().is_some()),
+                taken
+            );
+            let written = calls(&log).iter().any(|c| !c.starts_with("GET"));
+            assert_eq!(written, !taken, "{dir}");
+        }
+        // Without an answer nothing is written either.
+        let (gh, log) = fake_github(false).await;
+        let mut change = change();
+        change.repo = "missing";
+        change.new_dir = Some("pages/new");
+        assert!(commit_via_pr(&gh, &change).await.is_err());
+        assert!(calls(&log).iter().all(|c| c.starts_with("GET")));
+    }
+
+    #[tokio::test]
     async fn failed_merge_closes_the_pr_and_deletes_the_branch() {
         let (gh, log) = fake_github(true).await;
         assert!(commit_via_pr(&gh, &change()).await.is_err());
@@ -516,6 +870,9 @@ pub mod tests {
             github_owner: owner.into(),
             github_repo: repo.into(),
             auth_kind: "pat".into(),
+            repo_id: None,
+            installation_id: None,
+            disconnected: false,
             pages_base_url: "https://o.github.io/r".into(),
         }
     }
@@ -573,6 +930,7 @@ pub mod tests {
             branch: &format!("publish/it-{id}"),
             title: "Publish: integration test",
             body: "Published via htmldrop integration test",
+            new_dir: None,
             files: vec![FileChange {
                 path: path.clone(),
                 content: Some(format!("<!doctype html><title>{id}</title>")),

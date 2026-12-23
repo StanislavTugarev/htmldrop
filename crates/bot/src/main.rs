@@ -1,4 +1,5 @@
 mod config;
+mod connect;
 mod db;
 mod deploy;
 #[cfg(test)]
@@ -19,7 +20,7 @@ use teloxide::types::ParseMode;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{BotMode, Config};
+use crate::config::{BotMode, Config, SpaceCreators};
 use crate::telegram::App;
 
 #[tokio::main]
@@ -41,8 +42,21 @@ async fn main() -> Result<()> {
         Some(b) => {
             let space_id = db::bootstrap(&db, b).await?;
             tracing::info!(%space_id, owner = %b.github_owner, repo = %b.github_repo, "bootstrap space ready");
+            if let Err(e) = remember_repo_id(&db, &cfg, space_id, b.owner_tg_id).await {
+                tracing::warn!(error = ?e, "failed to learn the bootstrap repository's id");
+            }
         }
-        None => tracing::warn!("BOOTSTRAP_* not set: no space exists, nobody can use the bot"),
+        None => tracing::info!("BOOTSTRAP_* not set: spaces come only from /connect"),
+    }
+    match (&cfg.github_app, &cfg.space_creators) {
+        (None, _) => tracing::info!("GITHUB_APP_* not set: /connect is off"),
+        (Some(_), SpaceCreators::Everyone) => tracing::info!("anyone can connect repositories"),
+        (Some(_), SpaceCreators::Only(ids)) => {
+            tracing::info!(
+                people = ids.len(),
+                "only SPACE_CREATORS can connect repositories"
+            );
+        }
     }
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port))
@@ -54,15 +68,12 @@ async fn main() -> Result<()> {
     let me = bot.get_me().await.context("calling Telegram getMe")?;
     let bot_username = me.username().to_string();
     tracing::info!(bot = %bot_username, "connected to Telegram");
-    if let Err(e) = telegram::set_commands(&bot).await {
+    if let Err(e) = telegram::set_commands(&bot, cfg.github_app.is_some()).await {
         tracing::warn!(error = ?e, "failed to set bot command list");
     }
 
     tokio::spawn(cleanup_drafts(db.clone()));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("building HTTP client")?;
+    let http = deploy::http_client()?;
     let app = App {
         db,
         bot_username,
@@ -84,6 +95,22 @@ async fn main() -> Result<()> {
     tokio::spawn(deploy::resume(bot.clone(), app.clone()));
     telegram::run(bot, app, listener, shutdown).await?;
     tracing::info!("stopped");
+    Ok(())
+}
+
+/// Stores GitHub's id of the bootstrap repository once. With it the space can later
+/// be moved to the GitHub App without losing its pages.
+pub async fn remember_repo_id(
+    db: &sqlx::PgPool,
+    cfg: &Config,
+    space_id: uuid::Uuid,
+    owner: i64,
+) -> Result<()> {
+    let space = db::space_of(db, space_id, owner).await?;
+    if space.repo_id.is_none() {
+        let id = github::repo_id(&github::client(cfg, &space)?, &space).await?;
+        db::set_repo_id(db, space_id, id).await?;
+    }
     Ok(())
 }
 

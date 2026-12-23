@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_tg_id, github_owner, github_repo,\n                  (auth_kind = 'app' AND disconnected_at IS NULL\n                   AND installation_id = $2) IS TRUE AS \"in_use!\"\n           FROM spaces WHERE repo_id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "owner_tg_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "github_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_repo"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "in_use!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "781394ee2e6b12ce030a795149e29bd20e42de3a13965dbec5036f838f5d2b71"
+}

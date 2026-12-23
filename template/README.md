@@ -1,6 +1,6 @@
 # htmldrop space
 
-This repository stores the pages published by the htmldrop Telegram bot and serves them on GitHub Pages. The site root is a navigator with the list of published pages.
+This repository was made from [htmldrop-template](https://github.com/StanislavTugarev/htmldrop-template). It stores the pages published by the htmldrop Telegram bot and serves them on GitHub Pages. The site root is a navigator with the list of published pages.
 
 > **Warning: GitHub Pages is public.** Anyone who has the link can open a page, even if the repository itself is private. Do not publish anything you are not ready to show to strangers.
 
@@ -15,12 +15,12 @@ This repository stores the pages published by the htmldrop Telegram bot and serv
 2. In the new repository open **Settings → Pages** and set **Source** to **GitHub Actions**.
 3. Open **Actions** and run the **Deploy Pages** workflow by hand (**Run workflow**). When it finishes, an empty navigator opens at `https://<owner>.github.io/<repo>/`.
 4. Give the bot access to the repository.
-   - **Phase 1 (your own bot, a token):** in **Settings → Developer settings → Personal access tokens → Fine-grained tokens** create a token:
+   - **With the shared bot:** send `/connect` to [@htmldrop_bot](https://t.me/htmldrop_bot). It opens a page that names your Telegram account, then GitHub asks you to sign in and to install the bot's GitHub App. Choose **Only select repositories** and this repository. You have to be its administrator.
+   - **With your own bot and a token:** in **Settings → Developer settings → Personal access tokens → Fine-grained tokens** create a token:
      - *Repository access:* **Only select repositories** → this repository;
      - *Permissions:* **Contents: Read and write**, **Pull requests: Read and write**. Nothing else is needed.
 
      Give the token and the repository details to whoever runs the bot (the `BOOTSTRAP_*` variables).
-   - **Phase 2 (the shared bot):** install the bot's GitHub App on this repository using the link from the `/connect` command.
 5. The navigator's title and subtitle are set in `site.json`.
 
 ## How the repository is organized
@@ -40,7 +40,7 @@ Publishing goes through a pull request: the bot commits the page to a separate b
 The version and checksum of `build-index` are pinned in `.github/workflows/pages.yml`:
 
 ```yaml
-BUILD_INDEX_VERSION: v0.1.0
+BUILD_INDEX_VERSION: v0.1.1
 BUILD_INDEX_SHA256: …
 ```
 

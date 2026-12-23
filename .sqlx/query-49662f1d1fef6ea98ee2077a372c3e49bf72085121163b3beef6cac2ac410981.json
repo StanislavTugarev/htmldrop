@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT space_id, (expires_at > now() AND uses < max_uses) AS \"usable!\"\n           FROM invites WHERE code = $1 FOR UPDATE",
+  "query": "SELECT i.space_id, (i.expires_at > now() AND i.uses < i.max_uses\n                               AND s.disconnected_at IS NULL) AS \"usable!\"\n           FROM invites i JOIN spaces s ON s.id = i.space_id\n           WHERE i.code = $1 FOR UPDATE OF i",
   "describe": {
     "columns": [
       {
@@ -31,5 +31,5 @@
       null
     ]
   },
-  "hash": "5906dffe814f21f52e69a7f3aeaef467c319f94e7d29674d1b770d297a9bf645"
+  "hash": "49662f1d1fef6ea98ee2077a372c3e49bf72085121163b3beef6cac2ac410981"
 }
