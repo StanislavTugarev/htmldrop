@@ -758,7 +758,7 @@ async fn repositories_wait_for_the_code() {
 
     let link = olga.connect_link().await;
     let sign_in = browser.confirm(&link).await;
-    let old = "UPDATE connect_requests SET created_at = now() - interval '14 minutes'";
+    let old = "UPDATE connect_requests SET created_at = created_at - interval '14 minutes'";
     sqlx::raw_sql(old).execute(&db.pool).await.unwrap();
     let reply = browser.open(&sign_in).await;
     let code = reply.code();
