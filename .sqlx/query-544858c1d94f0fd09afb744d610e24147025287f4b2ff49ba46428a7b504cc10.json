@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO connect_options\n                 (id, tg_id, installation_id, repo_id, github_owner, github_repo,\n                  github_user_id, position)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "544858c1d94f0fd09afb744d610e24147025287f4b2ff49ba46428a7b504cc10"
+}

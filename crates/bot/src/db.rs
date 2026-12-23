@@ -55,9 +55,14 @@ pub struct Membership {
     pub repo_id: Option<i64>,
     pub installation_id: Option<i64>,
     pub pages_base_url: String,
-    /// The bot has no access to the repository until the owner connects it again.
-    /// This includes spaces of the versions that used a token instead of the App.
+    /// The bot does not work with the repository until the owner connects it again.
+    /// This includes spaces of earlier versions, without an installation of the App
+    /// or without the owner's GitHub account.
     pub disconnected: bool,
+    /// The owner's account on GitHub.
+    pub owner_github_id: Option<i64>,
+    /// GitHub has said lately that the owner is an administrator.
+    pub admin_checked: bool,
 }
 
 impl Membership {
@@ -86,7 +91,10 @@ pub async fn memberships(pool: &PgPool, tg_id: i64) -> Result<Vec<Membership>> {
         Membership,
         r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,
                   s.repo_id, s.installation_id, s.pages_base_url,
-                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS "disconnected!"
+                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL
+                   OR s.owner_github_id IS NULL) AS "disconnected!",
+                  s.owner_github_id,
+                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!"
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.tg_id = $1
            ORDER BY m.created_at"#,
@@ -103,10 +111,14 @@ pub async fn membership(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Opt
         Membership,
         r#"SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,
                   s.repo_id, s.installation_id, s.pages_base_url,
-                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS "disconnected!"
+                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL
+                   OR s.owner_github_id IS NULL) AS "disconnected!",
+                  s.owner_github_id,
+                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!"
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.space_id = $1 AND m.tg_id = $2
-             AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL"#,
+             AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL
+             AND s.owner_github_id IS NOT NULL"#,
         space_id,
         tg_id
     )
@@ -123,7 +135,10 @@ pub async fn space_of(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Membe
         r#"SELECT s.id AS space_id, COALESCE(m.role, 'member') AS "role!", s.owner_tg_id,
                   s.github_owner, s.github_repo,
                   s.repo_id, s.installation_id, s.pages_base_url,
-                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS "disconnected!"
+                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL
+                   OR s.owner_github_id IS NULL) AS "disconnected!",
+                  s.owner_github_id,
+                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!"
            FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2
            WHERE s.id = $1"#,
         space_id,
@@ -173,7 +188,8 @@ pub async fn accept_invite(
     let mut tx = pool.begin().await?;
     let invite = sqlx::query!(
         r#"SELECT i.space_id, (i.expires_at > now() AND i.uses < i.max_uses
-                               AND s.disconnected_at IS NULL) AS "usable!"
+                               AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL
+                               AND s.owner_github_id IS NOT NULL) AS "usable!"
            FROM invites i JOIN spaces s ON s.id = i.space_id
            WHERE i.code = $1 FOR UPDATE OF i"#,
         code
@@ -865,13 +881,6 @@ pub async fn take_connect_state(
     Ok(row)
 }
 
-pub async fn finish_connect(pool: &PgPool, tg_id: i64) -> Result<()> {
-    sqlx::query!("DELETE FROM connect_requests WHERE tg_id = $1", tg_id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repo {
     pub id: i64,
@@ -885,20 +894,43 @@ impl Repo {
     }
 }
 
-/// A repository the user administers on GitHub, as checked a moment ago.
+/// A repository the user administers on GitHub, as checked at the sign-in.
+#[derive(Debug, PartialEq)]
 pub struct ConnectOption {
     pub id: Uuid,
     pub repo: Repo,
     pub installation_id: i64,
+    /// The account that signed in to GitHub.
+    pub github_user_id: i64,
 }
 
-/// Replaces the user's choices with new ones.
-pub async fn set_connect_options(
+/// Wrong codes allowed in one attempt.
+const CODE_TRIES: i32 = 5;
+
+/// Remembers what GitHub said at the sign-in until the user sends the code to the
+/// bot. The code gets the full time from now on. Returns false if the attempt is
+/// over, for example because the user has started another one.
+pub async fn expect_code(
     pool: &PgPool,
-    tg_id: i64,
+    browser: &str,
+    code_hash: &[u8],
     options: &[ConnectOption],
-) -> Result<()> {
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    // `code_tries` stays: a new sign-in does not give more tries.
+    let tg_id = sqlx::query_scalar!(
+        r#"UPDATE connect_requests SET code_hash = $2, created_at = now()
+           WHERE browser_hash = $1 AND created_at > now() - $3::text::interval
+           RETURNING tg_id"#,
+        secret_hash(browser),
+        code_hash,
+        CONNECT_TTL
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(tg_id) = tg_id else {
+        return Ok(false);
+    };
     sqlx::query!(
         r#"DELETE FROM connect_options
            WHERE tg_id = $1 OR created_at <= now() - $2::text::interval"#,
@@ -907,29 +939,144 @@ pub async fn set_connect_options(
     )
     .execute(&mut *tx)
     .await?;
-    for o in options {
+    for (o, position) in options.iter().zip(0..) {
         sqlx::query!(
             r#"INSERT INTO connect_options
-                 (id, tg_id, installation_id, repo_id, github_owner, github_repo)
-               VALUES ($1, $2, $3, $4, $5, $6)"#,
+                 (id, tg_id, installation_id, repo_id, github_owner, github_repo,
+                  github_user_id, position)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
             o.id,
             tg_id,
             o.installation_id,
             o.repo.id,
             o.repo.owner,
-            o.repo.name
+            o.repo.name,
+            o.github_user_id,
+            position
         )
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
+    Ok(true)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CodeOutcome {
+    /// The attempt is finished; its repositories can be connected now.
+    Accepted(Vec<ConnectOption>),
+    /// With no tries left the attempt is cancelled.
+    Wrong { tries_left: i32 },
+    /// The code of somebody else's attempt, which is cancelled now.
+    Foreign,
+    /// Nobody has an attempt with this code, and the sender is not asked for one.
+    NotExpected,
+}
+
+/// Checks a code that `tg_id` has sent to the bot.
+pub async fn take_code(pool: &PgPool, tg_id: i64, code_hash: &[u8]) -> Result<CodeOutcome> {
+    let mut tx = pool.begin().await?;
+    // The lock makes parallel tries count one by one.
+    let own = sqlx::query!(
+        r#"SELECT code_hash = $2 AS "matches!", code_tries FROM connect_requests
+           WHERE tg_id = $1 AND code_hash IS NOT NULL
+             AND created_at > now() - $3::text::interval
+           FOR UPDATE"#,
+        tg_id,
+        code_hash,
+        CONNECT_TTL
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let outcome = match own {
+        Some(own) if own.matches => {
+            sqlx::query!("DELETE FROM connect_requests WHERE tg_id = $1", tg_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query!(
+                r#"UPDATE connect_options SET confirmed = true, created_at = now()
+                   WHERE tg_id = $1"#,
+                tg_id
+            )
+            .execute(&mut *tx)
+            .await?;
+            let rows = sqlx::query!(
+                r#"SELECT id, installation_id, repo_id, github_owner, github_repo,
+                          github_user_id AS "github_user_id!"
+                   FROM connect_options WHERE tg_id = $1 ORDER BY position"#,
+                tg_id
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let options = rows.into_iter().map(|r| ConnectOption {
+                id: r.id,
+                repo: Repo {
+                    id: r.repo_id,
+                    owner: r.github_owner,
+                    name: r.github_repo,
+                },
+                installation_id: r.installation_id,
+                github_user_id: r.github_user_id,
+            });
+            CodeOutcome::Accepted(options.collect())
+        }
+        own => {
+            let foreign = sqlx::query_scalar!(
+                r#"DELETE FROM connect_requests
+                   WHERE code_hash = $2 AND tg_id <> $1
+                     AND created_at > now() - $3::text::interval
+                   RETURNING tg_id"#,
+                tg_id,
+                code_hash,
+                CONNECT_TTL
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            match own {
+                _ if !foreign.is_empty() => {
+                    forget_options(&mut tx, &foreign).await?;
+                    CodeOutcome::Foreign
+                }
+                Some(own) => {
+                    let tries_left = CODE_TRIES - own.code_tries - 1;
+                    if tries_left > 0 {
+                        sqlx::query!(
+                            "UPDATE connect_requests SET code_tries = code_tries + 1 WHERE tg_id = $1",
+                            tg_id
+                        )
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query!("DELETE FROM connect_requests WHERE tg_id = $1", tg_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        forget_options(&mut tx, &[tg_id]).await?;
+                    }
+                    CodeOutcome::Wrong { tries_left }
+                }
+                None => CodeOutcome::NotExpected,
+            }
+        }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+async fn forget_options(tx: &mut Transaction<'_, Postgres>, tg_ids: &[i64]) -> Result<()> {
+    sqlx::query!("DELETE FROM connect_options WHERE tg_id = ANY($1)", tg_ids)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
+/// A repository that the user may connect: they have sent the code.
 pub async fn connect_option(pool: &PgPool, id: Uuid, tg_id: i64) -> Result<Option<ConnectOption>> {
     let row = sqlx::query!(
-        r#"SELECT installation_id, repo_id, github_owner, github_repo FROM connect_options
-           WHERE id = $1 AND tg_id = $2 AND created_at > now() - $3::text::interval"#,
+        r#"SELECT installation_id, repo_id, github_owner, github_repo,
+                  github_user_id AS "github_user_id!"
+           FROM connect_options
+           WHERE id = $1 AND tg_id = $2 AND confirmed
+             AND created_at > now() - $3::text::interval"#,
         id,
         tg_id,
         CONNECT_TTL
@@ -944,6 +1091,7 @@ pub async fn connect_option(pool: &PgPool, id: Uuid, tg_id: i64) -> Result<Optio
             name: r.github_repo,
         },
         installation_id: r.installation_id,
+        github_user_id: r.github_user_id,
     }))
 }
 
@@ -961,7 +1109,7 @@ pub enum ConnectOutcome {
 }
 
 /// Creates or restores the space of a repository. The caller has checked that
-/// `who` administers it on GitHub.
+/// `who` administers it on GitHub as `github_user_id`.
 ///
 /// The space is found by GitHub's id, never by name: after a repository is deleted
 /// anyone may take its name. Pages and members come back only to the previous
@@ -969,6 +1117,7 @@ pub enum ConnectOutcome {
 pub async fn connect_space(
     pool: &PgPool,
     who: &Connecting,
+    github_user_id: i64,
     repo: &Repo,
     installation_id: i64,
     pages_base_url: &str,
@@ -976,7 +1125,8 @@ pub async fn connect_space(
     let mut tx = pool.begin().await?;
     let existing = sqlx::query!(
         r#"SELECT id, owner_tg_id,
-                  (disconnected_at IS NULL AND installation_id = $2) IS TRUE AS "in_use!"
+                  (disconnected_at IS NULL AND installation_id = $2
+                   AND owner_github_id IS NOT NULL) IS TRUE AS "in_use!"
            FROM spaces WHERE repo_id = $1 FOR UPDATE"#,
         repo.id,
         installation_id
@@ -1001,13 +1151,15 @@ pub async fn connect_space(
             sqlx::query!(
                 r#"UPDATE spaces
                    SET github_owner = $2, github_repo = $3, auth_kind = 'app',
-                       installation_id = $4, pages_base_url = $5, disconnected_at = NULL
+                       installation_id = $4, pages_base_url = $5, disconnected_at = NULL,
+                       owner_github_id = $6, admin_checked_at = now()
                    WHERE id = $1"#,
                 space.id,
                 repo.owner,
                 repo.name,
                 installation_id,
-                pages_base_url
+                pages_base_url,
+                github_user_id
             )
             .execute(&mut *tx)
             .await?;
@@ -1041,15 +1193,17 @@ pub async fn connect_space(
     free_name(&mut tx, repo, space_id).await?;
     sqlx::query!(
         r#"INSERT INTO spaces (id, owner_tg_id, github_owner, github_repo, auth_kind,
-                               installation_id, repo_id, pages_base_url)
-           VALUES ($1, $2, $3, $4, 'app', $5, $6, $7)"#,
+                               installation_id, repo_id, pages_base_url,
+                               owner_github_id, admin_checked_at)
+           VALUES ($1, $2, $3, $4, 'app', $5, $6, $7, $8, now())"#,
         space_id,
         who.tg_id,
         repo.owner,
         repo.name,
         installation_id,
         repo.id,
-        pages_base_url
+        pages_base_url,
+        github_user_id
     )
     .execute(&mut *tx)
     .await?;
@@ -1119,6 +1273,33 @@ pub async fn disconnect_space(
            WHERE id = $1 AND installation_id = $2 AND disconnected_at IS NULL"#,
         space_id,
         installation_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// GitHub has just said that the owner is an administrator.
+pub async fn admin_confirmed(pool: &PgPool, space: &Membership) -> Result<()> {
+    sqlx::query!(
+        "UPDATE spaces SET admin_checked_at = now() WHERE id = $1 AND owner_github_id = $2",
+        space.space_id,
+        space.owner_github_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The owner is not an administrator anymore. Returns true to exactly one caller,
+/// who reports it. Does nothing if the space has been connected again meanwhile.
+pub async fn disconnect_former_admin(pool: &PgPool, space: &Membership) -> Result<bool> {
+    let res = sqlx::query!(
+        r#"UPDATE spaces SET disconnected_at = now()
+           WHERE id = $1 AND owner_github_id = $2 AND disconnected_at IS NULL
+             AND (admin_checked_at > now() - interval '24 hours') IS NOT TRUE"#,
+        space.space_id,
+        space.owner_github_id
     )
     .execute(pool)
     .await?;
@@ -1377,7 +1558,7 @@ pub mod tests {
         repo: &Repo,
         installation: i64,
     ) -> ConnectOutcome {
-        connect_space(pool, &person(who), repo, installation, "https://s")
+        connect_space(pool, &person(who), who, repo, installation, "https://s")
             .await
             .unwrap()
     }
@@ -1497,5 +1678,92 @@ pub mod tests {
         let again = new_space(connect_repo(&pool, anna, &repo, 2).await);
         assert!(again != old && again != new);
         assert_eq!(count_pages(&pool, again, None).await.unwrap(), 0);
+    }
+
+    /// Such a space counts as disconnected, for its owner and for other administrators.
+    #[tokio::test]
+    async fn a_space_without_a_github_owner_is_not_in_use() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let (anna, boris) = (unique_id(), unique_id());
+        let repo = some_repo("site");
+        let old = new_space(connect_repo(&pool, anna, &repo, 1).await);
+        sqlx::query("UPDATE spaces SET owner_github_id = NULL WHERE id = $1")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(memberships(&pool, anna).await.unwrap()[0].disconnected);
+        assert!(membership(&pool, old, anna).await.unwrap().is_none());
+        let outcome = connect_repo(&pool, boris, &repo, 1).await;
+        assert!(
+            matches!(outcome, ConnectOutcome::Connected { previous_owner: Some(p), .. } if p == anna)
+        );
+    }
+
+    /// Two processes start an attempt of the same person at once, as in a rollout.
+    #[tokio::test]
+    async fn a_person_has_one_attempt_at_a_time() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let anna = person(unique_id());
+        let start = |link: &str| {
+            let (pool, anna, link) = (pool.clone(), anna.clone(), format!("{}-{link}", anna.tg_id));
+            async move { start_connect(&pool, &link, &anna).await.is_ok() }
+        };
+        let results = tokio::join!(start("a"), start("b"), start("c"), start("d"));
+        assert!(results.0 || results.1 || results.2 || results.3);
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM connect_requests WHERE tg_id = $1")
+                .bind(anna.tg_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+    }
+
+    /// GitHub's answer may be older than what has happened meanwhile.
+    #[tokio::test]
+    async fn an_old_answer_about_rights_does_not_disconnect() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let anna = unique_id();
+        let repo = some_repo("site");
+        let id = new_space(connect_repo(&pool, anna, &repo, 1).await);
+        let space = || async { membership(&pool, id, anna).await.unwrap().unwrap() };
+        let make_old = || async {
+            sqlx::query("UPDATE spaces SET admin_checked_at = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        };
+        assert!(space().await.admin_checked);
+        make_old().await;
+        let old = space().await;
+        assert!(!old.admin_checked);
+
+        // Connected again: with the same account, then with another one.
+        connect_repo(&pool, anna, &repo, 1).await;
+        assert!(!disconnect_former_admin(&pool, &old).await.unwrap());
+        connect_space(&pool, &person(anna), 77, &repo, 1, "https://s")
+            .await
+            .unwrap();
+        make_old().await;
+        assert!(!disconnect_former_admin(&pool, &old).await.unwrap());
+        admin_confirmed(&pool, &old).await.unwrap();
+        let new = space().await;
+        assert!(!new.admin_checked, "it was about another account");
+
+        admin_confirmed(&pool, &new).await.unwrap();
+        assert!(space().await.admin_checked);
+        make_old().await;
+        assert!(disconnect_former_admin(&pool, &new).await.unwrap());
+        let again = disconnect_former_admin(&pool, &new).await.unwrap();
+        assert!(!again, "reported once");
+        assert!(membership(&pool, id, anna).await.unwrap().is_none());
     }
 }

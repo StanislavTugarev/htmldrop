@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS \"disconnected!\"\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.space_id = $1 AND m.tg_id = $2\n             AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL",
+  "query": "SELECT s.id AS space_id, COALESCE(m.role, 'member') AS \"role!\", s.owner_tg_id,\n                  s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL\n                   OR s.owner_github_id IS NULL) AS \"disconnected!\",\n                  s.owner_github_id,\n                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS \"admin_checked!\"\n           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2\n           WHERE s.id = $1",
   "describe": {
     "columns": [
       {
@@ -16,14 +16,9 @@
       },
       {
         "ordinal": 1,
-        "name": "role",
+        "name": "role!",
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memberships",
-            "name": "role"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 2,
@@ -96,6 +91,23 @@
         "name": "disconnected!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "owner_github_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "owner_github_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "admin_checked!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -106,15 +118,17 @@
     },
     "nullable": [
       false,
-      false,
+      null,
       false,
       false,
       false,
       true,
       true,
       false,
+      null,
+      true,
       null
     ]
   },
-  "hash": "786c173fc67de9de8a22a19f8e20a48f7a3a3525ae925ca4dd82fe86cec39a8d"
+  "hash": "75001b35d09029c089363cbfbfa82d337d225d889e2c7df102015e4f15a23d81"
 }

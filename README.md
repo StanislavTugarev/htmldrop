@@ -49,7 +49,7 @@ To replace a page, send a new file and choose the same address.
 1. **Make a space.** Create a repository from [htmldrop-template](https://github.com/StanislavTugarev/htmldrop-template) and follow its README.
 2. **Deploy the bot.** [`deploy/README.md`](deploy/README.md) describes Google Cloud Run with a Postgres database on Neon, from an empty project to updates and rollbacks.
 
-The bot gets access to repositories through a GitHub App of yours. People listed in `SPACE_CREATORS` connect their own repositories with `/connect`. Do not open it to everyone yet: [`SPEC.md`](SPEC.md) lists what has to be done first.
+The bot gets access to repositories through a GitHub App of yours. People listed in `SPACE_CREATORS` connect their own repositories with `/connect`. Do not open it to everyone yet: stage M6b in [`SPEC.md`](SPEC.md) lists what has to be done first.
 
 ## Development
 
@@ -95,6 +95,6 @@ SQLX_OFFLINE=false cargo sqlx prepare --workspace -- --all-targets
 | [`crates/site`](crates/site) | the navigator generator `build-index` and the types it shares with the bot |
 | [`template`](template) | source of the space template |
 | [`deploy`](deploy) | deployment guide |
-| [`SPEC.md`](SPEC.md) | the specification: behavior, decisions, backlog |
+| [`SPEC.md`](SPEC.md) | the specification: behavior, decisions, stages |
 
 Pushing a `v*` tag builds `build-index` and attaches it to a GitHub release. Spaces download it from there, pinned by version and checksum.

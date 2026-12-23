@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_tg_id,\n                  (disconnected_at IS NULL AND installation_id = $2) IS TRUE AS \"in_use!\"\n           FROM spaces WHERE repo_id = $1 FOR UPDATE",
+  "query": "SELECT id, owner_tg_id,\n                  (disconnected_at IS NULL AND installation_id = $2\n                   AND owner_github_id IS NOT NULL) IS TRUE AS \"in_use!\"\n           FROM spaces WHERE repo_id = $1 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -44,5 +44,5 @@
       null
     ]
   },
-  "hash": "970de299f0e0e5792326acc0438674da94e5cbb58e8cde74b582f4f26b87558d"
+  "hash": "2fe14f6f365268378a5e466b1f558e0c6f405589e1114d3e2a6448006310b188"
 }

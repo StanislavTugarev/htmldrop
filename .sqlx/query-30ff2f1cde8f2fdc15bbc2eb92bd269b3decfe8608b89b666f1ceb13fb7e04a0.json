@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM connect_requests\n                   WHERE code_hash = $2 AND tg_id <> $1\n                     AND created_at > now() - $3::text::interval\n                   RETURNING tg_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connect_requests",
+            "name": "tg_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "30ff2f1cde8f2fdc15bbc2eb92bd269b3decfe8608b89b666f1ceb13fb7e04a0"
+}

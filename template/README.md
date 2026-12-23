@@ -14,7 +14,7 @@ This repository was made from [htmldrop-template](https://github.com/StanislavTu
 1. Press **Use this template → Create a new repository**. Pick a name, for example `pages`. The repository can be public or private, but on GitHub's free plan Pages works only for public repositories.
 2. In the new repository open **Settings → Pages** and set **Source** to **GitHub Actions**.
 3. Open **Actions** and run the **Deploy Pages** workflow by hand (**Run workflow**). When it finishes, an empty navigator opens at `https://<owner>.github.io/<repo>/`. The run that GitHub started for the initial commit is marked as skipped: Pages was still off at that moment.
-4. Send `/connect` to the bot, for example [@htmldrop_bot](https://t.me/htmldrop_bot). It opens a page that names your Telegram account, then GitHub asks you to sign in and to install the bot's GitHub App. Choose **Only select repositories** and this repository. You have to be its administrator, and whoever runs the bot has to allow you to connect repositories.
+4. Send `/connect` to the bot, for example [@htmldrop_bot](https://t.me/htmldrop_bot). It opens a page that names your Telegram account, then GitHub asks you to sign in and to install the bot's GitHub App. Choose **Only select repositories** and this repository. Then the page shows a code: press the button under it, or type the code into the chat with the bot. **Do not send this code to anyone else.** You have to be an administrator of the repository and stay one: if you lose this right, the bot stops working with the repository until an administrator connects it. Whoever runs the bot has to allow you to connect repositories.
 5. The navigator's title and subtitle are set in `site.json`.
 
 ## How the repository is organized

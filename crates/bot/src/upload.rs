@@ -490,7 +490,11 @@ async fn run_publish(
     chat_id: ChatId,
     message_id: MessageId,
 ) -> Option<Deploy> {
-    let e = match publish(app, &pending, space, target, chat_id, message_id).await {
+    let result = match connect::ensure_admin(bot, app, space).await {
+        Ok(()) => publish(app, &pending, space, target, chat_id, message_id).await,
+        Err(e) => Err(e),
+    };
+    let e = match result {
         Ok((deploy, url)) => {
             let text = texts::waiting_for_deploy(&pending.title, &url);
             deploy::edit_status(bot, &deploy, text).await;

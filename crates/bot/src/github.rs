@@ -115,6 +115,12 @@ async fn repo_page(gh: &Octocrab, route: &str, page: usize) -> octocrab::Result<
     gh.get(route, Some(&query)).await
 }
 
+#[derive(Deserialize)]
+struct Account {
+    id: i64,
+    login: String,
+}
+
 /// A repository that both the user and the GitHub App can access.
 pub struct UserRepo {
     pub repo: Repo,
@@ -125,6 +131,8 @@ pub struct UserRepo {
 }
 
 pub struct UserAccess {
+    /// GitHub's id of the user.
+    pub user_id: i64,
     /// Whether the user can see any installation of the App.
     pub installed: bool,
     pub repos: Vec<UserRepo>,
@@ -175,6 +183,10 @@ pub async fn user_access(cfg: &Config, code: &str) -> Result<UserAccess> {
         .personal_token(access_token)
         .build()
         .context("building GitHub user client")?;
+    let user: Account = gh
+        .get("/user", None::<&()>)
+        .await
+        .context("reading the user's account")?;
     let Installations { installations } = gh
         .get("/user/installations", Some(&[("per_page", PER_PAGE)]))
         .await
@@ -184,6 +196,7 @@ pub async fn user_access(cfg: &Config, code: &str) -> Result<UserAccess> {
         .filter(|i| i.app_id == app.id && i.suspended_at.is_none())
         .collect();
     let mut access = UserAccess {
+        user_id: user.id,
         installed: !installations.is_empty(),
         repos: Vec::new(),
     };
@@ -257,6 +270,38 @@ pub async fn find_repo(cfg: &Config, space: &Membership) -> Result<Option<Repo>>
         }
     }
     bail!("too many repositories in the installation")
+}
+
+/// Whether the space's owner still administers its repository. Needs no permission
+/// of the App besides Metadata, which every App has.
+///
+/// `false` disconnects the space, so it takes a definite answer from GitHub:
+/// another role, or no such account. Everything else is an error.
+pub async fn owner_is_admin(gh: &Octocrab, space: &Membership) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Answer {
+        /// `admin`, `write`, `read` or `none`; other roles are mapped to these.
+        permission: String,
+        user: Option<Account>,
+    }
+    let id = space.owner_github_id.context("space has no GitHub owner")?;
+    // The next request wants a login, and logins change.
+    let owner: Result<Account, _> = gh.get(format!("/user/{id}"), None::<&()>).await;
+    let login = match owner {
+        Ok(owner) => owner.login,
+        Err(e) if matches!(status(&e), Some((StatusCode::NOT_FOUND, _))) => return Ok(false),
+        Err(e) => return Err(e).context("looking for the owner's GitHub account"),
+    };
+    let (owner, repo) = (&space.github_owner, &space.github_repo);
+    let route = format!("/repos/{owner}/{repo}/collaborators/{login}/permission");
+    let answer: Answer = gh
+        .get(route, None::<&()>)
+        .await
+        .context("checking the owner's rights")?;
+    if answer.user.map(|u| u.id) != Some(id) {
+        bail!("GitHub answered about another account");
+    }
+    Ok(answer.permission == "admin")
 }
 
 /// Whether the bot could publish to a repository.
@@ -834,6 +879,8 @@ pub mod tests {
             repo_id: None,
             installation_id: None,
             disconnected: false,
+            owner_github_id: None,
+            admin_checked: true,
             pages_base_url: "https://o.github.io/r".into(),
         }
     }
