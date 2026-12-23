@@ -379,6 +379,7 @@ async fn delete_page(
             branch: &format!("delete/{tail}-{}", random_id(6)),
             title: &format!("Delete: {}", page.title),
             body: &format!("Deleted via htmldrop\n\nPath: `{}`", page.path),
+            new_dir: None,
             files: files
                 .into_iter()
                 .map(|path| FileChange {

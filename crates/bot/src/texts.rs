@@ -282,19 +282,28 @@ pub fn preview(p: &Preview) -> String {
         Target::Overwrite => text.push_str(
             "\n⚠️ Someone else's page is published at this address. As the space owner you can overwrite it.",
         ),
+        Target::OverwriteUnknown => text.push_str(
+            "\n⚠️ The repository already has a page at this address that was not published through \
+             me. As the space owner you can overwrite it; the old version stays in the git history.",
+        ),
         Target::Blocked => text.push_str(
             "\n⛔ This address is taken by someone else's page. Press “Change slug” and pick another one.",
+        ),
+        Target::Unchecked => text.push_str(
+            "\n⛔ GitHub did not answer, so I do not know whether this address is free. I publish \
+             only after checking it.",
         ),
     }
     text
 }
 
-/// Main button of the preview; `None` when publishing is not allowed.
+/// Main button of the preview; `None` when another address is needed.
 pub fn publish_button(target: Target) -> Option<&'static str> {
     match target {
         Target::New => Some("Publish"),
         Target::Update => Some("Update existing"),
-        Target::Overwrite => Some("Overwrite"),
+        Target::Overwrite | Target::OverwriteUnknown => Some("Overwrite"),
+        Target::Unchecked => Some("Check again"),
         Target::Blocked => None,
     }
 }
@@ -329,6 +338,11 @@ pub const PUBLISH_FAILED: &str =
     "❌ Could not publish: GitHub returned an error. Please try again a bit later.";
 pub const ALREADY_PUBLISHING: &str = "Already publishing.";
 pub const SLUG_TAKEN: &str = "This address is taken by someone else's page. Change the slug.";
+
+pub const ADDRESS_TAKEN_NOW: &str =
+    "There is already a page at this address. Nothing was published.";
+pub const ADDRESS_UNCHECKED: &str =
+    "GitHub did not answer, so I could not check the address. Nothing was published.";
 
 pub fn rate_limited(limit: u32) -> String {
     format!("At most {limit} publications per hour. Please try again later.")

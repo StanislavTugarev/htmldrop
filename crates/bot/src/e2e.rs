@@ -61,6 +61,10 @@ struct Fake {
     site: Files,
     deploys_broken: bool,
     slow_merges: bool,
+    /// What GitHub answers to every request about files and installations.
+    github_failure: Option<(StatusCode, &'static str)>,
+    /// GitHub says that there are more repositories than it lists.
+    incomplete_lists: bool,
 }
 
 struct FakeRepo {
@@ -100,9 +104,16 @@ async fn serve(
         .iter()
         .any(|p| path.starts_with(p))
     {
-        return w.lock().github_app(&path, token, &json_body);
+        let mut w = w.lock();
+        if let (Some((status, text)), false) = (w.github_failure, path.starts_with("/login/")) {
+            return github_error(status, text);
+        }
+        return w.github_app(&path, token, &json_body);
     }
     if let Some(route) = path.strip_prefix("/repos/") {
+        if let Some((status, text)) = w.lock().github_failure {
+            return github_error(status, text);
+        }
         let host = headers.get("host").unwrap().to_str().unwrap();
         if let Some(answer) = w.lock().app_repo(&method, route, token, host) {
             return answer;
@@ -206,7 +217,8 @@ impl Fake {
                 .iter()
                 .map(|id| w.repos[id].describe(*id, user))
                 .collect();
-            Json(json!({ "total_count": repos.len(), "repositories": repos })).into_response()
+            let total = repos.len() + usize::from(w.incomplete_lists);
+            Json(json!({ "total_count": total, "repositories": repos })).into_response()
         };
         let parts: Vec<_> = path.trim_matches('/').split('/').collect();
         match parts[..] {
@@ -275,8 +287,8 @@ impl Fake {
         let mut parts = route.splitn(3, '/');
         let (owner, name) = (parts.next().unwrap(), parts.next().unwrap());
         let route = parts.next().unwrap_or("");
-        if owner == "test-owner" {
-            return None;
+        if token == "unused" {
+            return None; // the bootstrap space with its PAT
         }
         let repo = self
             .repos
@@ -318,6 +330,13 @@ impl Fake {
         }
     }
 
+    /// Someone commits a page by hand, or another bot does.
+    fn add_page_behind_the_back(&mut self, slug: &str) {
+        let tree = self.commits[self.branches["main"]];
+        let path = format!("pages/{slug}/index.html");
+        self.trees[tree].insert(path, "not from this bot".into());
+    }
+
     fn main(&self) -> &Files {
         &self.trees[self.commits[self.branches["main"]]]
     }
@@ -327,11 +346,20 @@ impl Fake {
         let index = |v: &Value| v.as_str().unwrap().parse::<usize>().unwrap();
         let sha = |i: usize| json!({ "sha": i.to_string() });
         let answer = match (method.as_str(), route) {
-            ("GET", "") => json!({ "private": false }),
+            ("GET", "") => json!({ "private": false, "id": 500 }),
             ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
             ("GET", "git/trees/main") => {
                 let blobs = self.main().keys();
                 let tree: Vec<_> = blobs
+                    .map(|p| json!({ "path": p, "type": "blob" }))
+                    .collect();
+                json!({ "truncated": false, "tree": tree })
+            }
+            ("GET", r) if r.starts_with("git/trees/") => {
+                // By the commit, as a new page is checked.
+                let commit: usize = r["git/trees/".len()..].parse().unwrap();
+                let files = self.trees[self.commits[commit]].keys();
+                let tree: Vec<_> = files
                     .map(|p| json!({ "path": p, "type": "blob" }))
                     .collect();
                 json!({ "truncated": false, "tree": tree })
@@ -1041,4 +1069,80 @@ async fn starts_on_a_newer_schema() {
     .unwrap();
     db::connect(&db.url).await.unwrap().close().await;
     db.drop().await;
+}
+
+/// The repository has pages that are not in the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_pages_are_not_replaced_silently() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (world, mut olga, cfg) = start_world(&pool).await;
+    let mut max = Person::new("Max", &world);
+    let bot = Process::start(&database_url(), &Arc::new(cfg), false).await;
+    olga.say("/invite");
+    let invite = olga.expect("start=inv_").await;
+    max.say(&format!(
+        "/start {}",
+        invite.rsplit("start=").next().unwrap()
+    ));
+    max.expect("You were added").await;
+    let content = |slug: &str| {
+        let path = format!("pages/{slug}/index.html");
+        world.lock().main()[&path].clone()
+    };
+
+    // A member has to choose another address.
+    world.lock().add_page_behind_the_back("old");
+    max.send_page("Old", "by Max");
+    max.expect("taken by someone else's page").await;
+    assert!(max.button("Publish").is_none() && max.button("Overwrite").is_none());
+    // The owner is warned and may overwrite.
+    olga.send_page("Old", "by Olga");
+    olga.expect("was not published through me").await;
+    assert!(olga.button("Publish").is_none());
+    assert_eq!(content("old"), "not from this bot");
+    olga.press("Overwrite");
+    olga.expect("Done").await;
+    assert!(content("old").contains("by Olga"));
+
+    // The page appears between the preview and the press.
+    max.send_page("Fresh", "by Max");
+    max.expect("Address:").await;
+    olga.send_page("Fresh", "by Olga");
+    olga.expect("Address:").await;
+    world.lock().add_page_behind_the_back("fresh");
+    max.press("Publish");
+    max.expect("This address is taken").await;
+    max.expect("taken by someone else's page").await;
+    olga.press("Publish");
+    olga.expect("already a page at this address. Nothing was published")
+        .await;
+    olga.expect("was not published through me").await;
+    assert_eq!(content("fresh"), "not from this bot");
+    assert_eq!(world.lock().pulls.len(), 1, "only the first overwrite");
+    olga.press("Overwrite");
+    olga.expect("Done").await;
+
+    // GitHub is silent: at the preview, and later at the press.
+    let down = Some((StatusCode::BAD_GATEWAY, "Bad Gateway"));
+    world.lock().github_failure = down;
+    max.send_page("Later", "by Max");
+    max.expect("GitHub did not answer").await;
+    assert!(max.button("Publish").is_none());
+    world.lock().github_failure = None;
+    max.press("Check again");
+    max.expect("Address:").await;
+    world.lock().github_failure = down;
+    max.press("Publish");
+    max.expect("could not check the address. Nothing was published")
+        .await;
+    max.expect("GitHub did not answer").await;
+    world.lock().github_failure = None;
+    assert_eq!(world.lock().pulls.len(), 2);
+    max.press("Check again");
+    max.expect("Address:").await;
+    max.press("Publish");
+    max.expect("Done").await;
+    bot.stop().await;
 }

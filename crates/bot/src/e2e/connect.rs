@@ -6,6 +6,7 @@ use reqwest::Url;
 
 use super::*;
 use crate::config::{tests::test_key, GithubApp, SpaceCreators};
+use crate::github;
 
 const BOT_URL: &str = "https://bot.example";
 
@@ -498,22 +499,20 @@ async fn disconnected_and_lost_repositories() {
     max.say("/list");
     max.expect("in <b>corp/team-new</b>, 1 total").await;
 
-    // Renamed under a working space: the first attempt fails, the next one works.
+    // Renamed under a working space: the bot notices and goes on.
     world.lock().repos.get_mut(&1).unwrap().name = "team-newer".into();
     max.send_page("Notes", "notes");
+    max.expect("GitHub did not answer").await;
+    max.press("Check again");
     max.expect("Address:").await;
-    max.press("Publish");
-    max.expect("Could not publish").await;
     max.press("Publish");
     max.expect("Done").await;
     assert_eq!(world.lock().pull_repos.last().unwrap(), "corp/team-newer");
     anna.expect("Max published a page").await;
 
-    // The App is uninstalled: the bot finds out when it tries to publish.
+    // The App is uninstalled: the bot finds out when it is needed.
     let installations = std::mem::take(&mut world.lock().installations);
     max.send_page("Lost", "lost");
-    max.expect("Address:").await;
-    max.press("Publish");
     max.expect("I have no access to <b>corp/team-newer</b>")
         .await;
     anna.expect("I have lost access to <b>corp/team-newer</b>")
@@ -534,6 +533,126 @@ async fn disconnected_and_lost_repositories() {
     max.expect("by invitation only").await;
     anna.say("/spaces");
     anna.expect("You have no spaces yet").await;
+    bot.stop().await;
+    db.drop().await;
+}
+
+/// Only a definite answer from GitHub disconnects a space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_github_errors_do_not_disconnect() {
+    let Some(db) = OwnDb::create().await else {
+        return;
+    };
+    let (world, _, cfg) = start_world(&db.pool).await;
+    let mut anna = Person::new("Anna", &world);
+    {
+        let mut w = world.lock();
+        w.repos.insert(1, repo("anna", "pages", &["anna"]));
+        w.installations.insert(1, vec![1]);
+    }
+    let cfg = with_app(cfg, SpaceCreators::Everyone);
+    let bot = Process::start(&db.url, &cfg, false).await;
+    let link = anna.connect_link().await;
+    Browser::new(&world, &bot, "anna").connect(&link).await;
+    anna.expect("is connected").await;
+    let connected = || async {
+        let spaces = db::memberships(&db.pool, anna.id).await.unwrap();
+        !spaces[0].disconnected
+    };
+
+    for (status, text) in [
+        (500, "Server Error"),
+        (502, "Bad Gateway"),
+        (503, "Service Unavailable"),
+        (429, "Too Many Requests"),
+        (403, "API rate limit exceeded for installation ID 1."),
+        (403, "You have exceeded a secondary rate limit."),
+        (401, "Bad credentials"),
+    ] {
+        let status = StatusCode::from_u16(status).unwrap();
+        world.lock().github_failure = Some((status, text));
+        let mut anna = Person {
+            id: anna.id,
+            read: anna.world.lock().log[&anna.id].len(),
+            ..Person::new("Anna", &world)
+        };
+        anna.send_page("Page", "x");
+        anna.expect("GitHub did not answer").await;
+        assert!(connected().await, "{status} {text}");
+    }
+    world.lock().github_failure = None;
+
+    // No connection, no answer, and a list without the repository that admits to
+    // being incomplete.
+    let space = db::memberships(&db.pool, anna.id).await.unwrap().remove(0);
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}", silent.local_addr().unwrap());
+    for url in ["http://127.0.0.1:1", &silent] {
+        let (_, _, mut cfg) = start_world(&db.pool).await;
+        cfg.github_api_url = url.into();
+        let cfg = with_app(cfg, SpaceCreators::Everyone);
+        assert!(github::find_repo(&cfg, &space).await.is_err(), "{url}");
+    }
+    let all = world.lock().installations.insert(1, vec![]);
+    world.lock().incomplete_lists = true;
+    assert!(github::find_repo(&cfg, &space).await.is_err());
+    // The same list, complete, is a definite answer. So is a suspended App.
+    world.lock().incomplete_lists = false;
+    assert_eq!(github::find_repo(&cfg, &space).await.unwrap(), None);
+    world.lock().installations.insert(1, all.unwrap());
+    assert!(github::find_repo(&cfg, &space).await.unwrap().is_some());
+    let suspended = "This installation has been suspended";
+    world.lock().github_failure = Some((StatusCode::FORBIDDEN, suspended));
+    assert_eq!(github::find_repo(&cfg, &space).await.unwrap(), None);
+    assert!(connected().await);
+    bot.stop().await;
+    db.drop().await;
+}
+
+/// The owner of the space with a PAT connects the same repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repository_with_a_token_moves_to_the_app() {
+    let Some(db) = OwnDb::create().await else {
+        return;
+    };
+    let (world, mut olga, cfg) = start_world(&db.pool).await;
+    let space = db::memberships(&db.pool, olga.id).await.unwrap().remove(0);
+    assert_eq!(space.repo_id, None);
+    crate::remember_repo_id(&db.pool, &cfg, space.space_id, olga.id)
+        .await
+        .unwrap();
+    {
+        let mut w = world.lock();
+        let name = &space.github_repo;
+        w.repos.insert(500, repo("test-owner", name, &["olga"]));
+        w.installations.insert(1, vec![500]);
+    }
+    let cfg = with_app(cfg, SpaceCreators::Everyone);
+    let bot = Process::start(&db.url, &cfg, false).await;
+    olga.publish("Trip").await;
+
+    // While the token is in the settings, nothing changes.
+    let link = olga.connect_link().await;
+    Browser::new(&world, &bot, "olga").connect(&link).await;
+    olga.expect("already served by this bot with a token").await;
+    olga.say("/list");
+    olga.expect("1 total").await;
+    assert_eq!(world.lock().pull_repos.len(), 0, "published with the token");
+    bot.stop().await;
+
+    // Without it the same space goes on with the App.
+    let mut cfg = Arc::into_inner(cfg).unwrap();
+    cfg.bootstrap = None;
+    let bot = Process::start(&db.url, &Arc::new(cfg), false).await;
+    let link = olga.connect_link().await;
+    Browser::new(&world, &bot, "olga").connect(&link).await;
+    olga.expect("Its pages and members are back").await;
+    olga.publish("Second").await;
+    assert_eq!(world.lock().pull_repos, [space.name()]);
+    olga.say("/list");
+    olga.expect("2 total").await;
+    let now = db::memberships(&db.pool, olga.id).await.unwrap();
+    assert_eq!((now.len(), now[0].space_id), (1, space.space_id));
     bot.stop().await;
     db.drop().await;
 }

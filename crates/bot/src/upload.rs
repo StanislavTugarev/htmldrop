@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::connect;
 use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Pending};
 use crate::deploy;
-use crate::github::{self, Change, FileChange, RepoVisibility};
+use crate::github::{self, AddressTaken, Change, FileChange, RepoVisibility};
 use crate::page;
 use crate::telegram::{space_buttons, tg_id, App, Tg};
 use crate::texts;
@@ -20,15 +20,25 @@ use crate::texts;
 // Callback data: prefix + draft id. Every handler re-reads the draft and the
 // sender's membership, so a stale or forwarded button cannot do harm.
 const CB_PUBLISH: &str = "pub:";
+const CB_OVERWRITE: &str = "ovr:"; // publish over a page the sender was warned about
+const CB_CHECK: &str = "chk:"; // look at the address again
 const CB_SLUG: &str = "slg:";
 const CB_VISIBILITY: &str = "vis:";
 const CB_CANCEL: &str = "cnl:";
 const CB_SPACE: &str = "sps:"; // sps:<draft>:<start of the space id>
 
 pub fn is_upload_callback(data: &str) -> bool {
-    [CB_PUBLISH, CB_SLUG, CB_VISIBILITY, CB_CANCEL, CB_SPACE]
-        .iter()
-        .any(|p| data.starts_with(p))
+    [
+        CB_PUBLISH,
+        CB_OVERWRITE,
+        CB_CHECK,
+        CB_SLUG,
+        CB_VISIBILITY,
+        CB_CANCEL,
+        CB_SPACE,
+    ]
+    .iter()
+    .any(|p| data.starts_with(p))
 }
 
 /// What publishing the draft at its current path would do.
@@ -39,22 +49,50 @@ pub enum Target {
     Update,
     /// Someone else's page is there and the sender is the space owner.
     Overwrite,
-    /// Someone else's page is there; the sender must pick another slug.
+    /// The repository has files there that the bot knows nothing about, for example
+    /// from another bot or added by hand. The sender is the space owner.
+    OverwriteUnknown,
+    /// Someone else's page or unknown files are there; the sender must pick another slug.
     Blocked,
+    /// GitHub did not say whether the address is free, so nothing may be published.
+    Unchecked,
 }
 
 impl Target {
     fn is_update(self) -> bool {
-        matches!(self, Target::Update | Target::Overwrite)
+        self == Target::Update || self.is_overwrite()
+    }
+
+    /// Needs a warning first.
+    fn is_overwrite(self) -> bool {
+        matches!(self, Target::Overwrite | Target::OverwriteUnknown)
     }
 }
 
 async fn target(app: &App, p: &Pending, space: &Membership) -> Result<Target> {
-    Ok(match db::page(&app.db, p.space_id, &p.repo_path()).await? {
-        None => Target::New,
-        Some(page) if page.author_tg_id == p.tg_id => Target::Update,
-        Some(_) if space.is_owner() => Target::Overwrite,
-        Some(_) => Target::Blocked,
+    let path = p.repo_path();
+    if let Some(page) = db::page(&app.db, p.space_id, &path).await? {
+        return Ok(if page.author_tg_id == p.tg_id {
+            Target::Update
+        } else if space.is_owner() {
+            Target::Overwrite
+        } else {
+            Target::Blocked
+        });
+    }
+    // The bot may not know every page: ask the repository itself.
+    let files = async {
+        let gh = github::client(&app.cfg, space)?;
+        github::files_under(&gh, space, &path).await
+    };
+    Ok(match files.await {
+        Ok(files) if files.is_empty() => Target::New,
+        Ok(_) if space.is_owner() => Target::OverwriteUnknown,
+        Ok(_) => Target::Blocked,
+        Err(e) => {
+            tracing::warn!(error = ?e, path, "failed to check whether an address is free");
+            Target::Unchecked
+        }
     })
 }
 
@@ -183,7 +221,7 @@ async fn send_preview(
     space: &Membership,
     app: &App,
 ) -> Result<()> {
-    let (text, keyboard) = preview(pending, space, app, None).await?;
+    let (text, keyboard) = preview(bot, pending, space, app, None).await?;
     let sent = bot
         .send_message(chat_id, text)
         .reply_markup(keyboard)
@@ -194,6 +232,7 @@ async fn send_preview(
 
 /// Preview text and buttons for a draft, optionally prefixed with a notice.
 async fn preview(
+    bot: &Tg,
     p: &Pending,
     space: &Membership,
     app: &App,
@@ -203,6 +242,10 @@ async fn preview(
     let url = site::public_url(&space.pages_base_url, &path)
         .with_context(|| format!("no public URL for {path}"))?;
     let target = target(app, p, space).await?;
+    if target == Target::Unchecked && connect::lost_access(bot, app, space).await {
+        let text = texts::space_lost(&space.name());
+        return Ok((text, InlineKeyboardMarkup::default()));
+    }
     // Unlisted pages are only hidden if nobody can browse the repository.
     let repo_visibility = if p.listed {
         None
@@ -232,9 +275,14 @@ async fn preview(
     let mut rows = Vec::new();
     let publish_label = texts::publish_button(target);
     if let Some(label) = publish_label {
+        let action = match target {
+            Target::Unchecked => CB_CHECK,
+            t if t.is_overwrite() => CB_OVERWRITE,
+            _ => CB_PUBLISH,
+        };
         rows.push(vec![InlineKeyboardButton::callback(
             label,
-            format!("{CB_PUBLISH}{id}"),
+            format!("{action}{id}"),
         )]);
     }
     let mut second = Vec::new();
@@ -304,10 +352,19 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             let pending = db::pending(&app.db, id, tg_id)
                 .await?
                 .context("draft vanished")?;
-            let (text, keyboard) = preview(&pending, &space, app, None).await?;
+            let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
             bot.edit_message_text(chat_id, message_id, text)
                 .reply_markup(keyboard)
                 .await?;
+        }
+        CB_CHECK => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
+            // Telegram refuses an edit that changes nothing: GitHub is still silent.
+            bot.edit_message_text(chat_id, message_id, text)
+                .reply_markup(keyboard)
+                .await
+                .ok();
         }
         CB_SLUG => {
             db::set_awaiting_slug(&app.db, id, tg_id).await?;
@@ -315,7 +372,10 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             bot.send_message(chat_id, texts::ask_slug(page::SLUG_MAX_LEN, &pending.slug))
                 .await?;
         }
-        CB_PUBLISH => start_publish(bot, q, pending, space, chat_id, message_id, app).await?,
+        CB_PUBLISH | CB_OVERWRITE => {
+            let warned = prefix == CB_OVERWRITE;
+            start_publish(bot, q, pending, space, warned, chat_id, message_id, app).await?
+        }
         _ => {
             bot.answer_callback_query(q.id.clone()).await?;
         }
@@ -348,18 +408,21 @@ async fn choose_space(
         .await?
         .context("draft vanished")?;
     bot.answer_callback_query(q.id.clone()).await?;
-    let (text, keyboard) = preview(&pending, space, app, None).await?;
+    let (text, keyboard) = preview(bot, &pending, space, app, None).await?;
     bot.edit_message_text(chat_id, message_id, text)
         .reply_markup(keyboard)
         .await?;
     db::set_pending_message(&app.db, pending.id, chat_id.0, message_id.0).await
 }
 
+/// `warned` is whether the sender has seen that they are overwriting a page.
+#[allow(clippy::too_many_arguments)]
 async fn start_publish(
     bot: &Tg,
     q: &CallbackQuery,
     pending: Pending,
     space: Membership,
+    warned: bool,
     chat_id: ChatId,
     message_id: MessageId,
     app: &App,
@@ -375,12 +438,18 @@ async fn start_publish(
     // Re-checked here, not only when the button was drawn: the page may have
     // appeared since, or the sender may have lost the owner role.
     let target = target(app, &pending, &space).await?;
-    if target == Target::Blocked {
+    let refusal = match target {
+        Target::Blocked => Some(texts::SLUG_TAKEN),
+        Target::Unchecked => Some(texts::ADDRESS_UNCHECKED),
+        t if t.is_overwrite() && !warned => Some(texts::ADDRESS_TAKEN_NOW),
+        _ => None,
+    };
+    if let Some(refusal) = refusal {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::SLUG_TAKEN)
+            .text(refusal)
             .show_alert(true)
             .await?;
-        let (text, keyboard) = preview(&pending, &space, app, None).await?;
+        let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
         bot.edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
             .await
@@ -440,7 +509,11 @@ async fn run_publish(
         return None;
     }
     // Give the buttons back so the user can retry.
-    let edited = match preview(&pending, space, app, Some(texts::PUBLISH_FAILED)).await {
+    let notice = match e.downcast_ref::<AddressTaken>() {
+        Some(_) => texts::ADDRESS_TAKEN_NOW,
+        None => texts::PUBLISH_FAILED,
+    };
+    let edited = match preview(bot, &pending, space, app, Some(notice)).await {
         Ok((text, keyboard)) => bot
             .edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
@@ -448,7 +521,7 @@ async fn run_publish(
             .map(drop),
         Err(e) => {
             tracing::error!(error = ?e, "failed to render preview after error");
-            bot.edit_message_text(chat_id, message_id, texts::PUBLISH_FAILED)
+            bot.edit_message_text(chat_id, message_id, notice)
                 .await
                 .map(drop)
         }
@@ -525,6 +598,8 @@ async fn publish(
                 branch: &branch,
                 title: &title,
                 body: &body,
+                // The last look, on the commit that ours goes on top of.
+                new_dir: (target == Target::New).then_some(path.as_str()),
                 files: vec![
                     FileChange {
                         path: format!("{path}/index.html"),
@@ -573,6 +648,8 @@ mod tests {
         let key = space_key(&crate::github::tests::space("o", "r"));
         for (prefix, extra) in [
             (CB_PUBLISH, String::new()),
+            (CB_OVERWRITE, String::new()),
+            (CB_CHECK, String::new()),
             (CB_SLUG, String::new()),
             (CB_VISIBILITY, String::new()),
             (CB_CANCEL, String::new()),
