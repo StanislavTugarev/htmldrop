@@ -1455,8 +1455,11 @@ pub async fn disconnect_former_admin(pool: &PgPool, space: &Membership) -> Resul
 pub enum BlockTarget {
     /// A Telegram id. Blocks the person's spaces and the GitHub accounts of those too.
     Person(i64),
-    /// GitHub's id of a space's repository. Blocks the owner's GitHub account too.
+    /// GitHub's id of a repository. If it has a space, blocks the GitHub account of
+    /// its owner too.
     Repo(i64),
+    /// GitHub's id of an account.
+    Github(i64),
 }
 
 impl BlockTarget {
@@ -1465,13 +1468,15 @@ impl BlockTarget {
         match self {
             BlockTarget::Person(id) => ("person", id),
             BlockTarget::Repo(id) => ("repo", id),
+            BlockTarget::Github(id) => ("github", id),
         }
     }
 }
 
 /// Blocks the target and everything that goes with it. The person's unfinished
-/// `/connect` is cancelled.
-pub async fn block(pool: &PgPool, target: BlockTarget) -> Result<()> {
+/// `/connect` is cancelled. `github_owner` is an account to block with the target, if
+/// the database does not know the owner of a repository.
+pub async fn block(pool: &PgPool, target: BlockTarget, github_owner: Option<i64>) -> Result<()> {
     let (kind, id) = target.key();
     let mut tx = pool.begin().await?;
     if let BlockTarget::Person(tg_id) = target {
@@ -1494,9 +1499,11 @@ pub async fn block(pool: &PgPool, target: BlockTarget) -> Result<()> {
            UNION SELECT $1, $2, 'repo', repo_id FROM hit WHERE repo_id IS NOT NULL
            UNION SELECT $1, $2, 'github', owner_github_id FROM hit
                  WHERE owner_github_id IS NOT NULL
+           UNION SELECT $1, $2, 'github', $3 WHERE $3::bigint IS NOT NULL
            ON CONFLICT DO NOTHING"#,
         kind,
-        id
+        id,
+        github_owner
     )
     .execute(&mut *tx)
     .await?;
@@ -1520,14 +1527,6 @@ pub async fn unblock(pool: &PgPool, target: BlockTarget) -> Result<bool> {
 
 pub async fn is_blocked(pool: &PgPool, target: BlockTarget) -> Result<bool> {
     let (kind, id) = target.key();
-    has_block(pool, kind, id).await
-}
-
-pub async fn is_github_blocked(pool: &PgPool, github_user_id: i64) -> Result<bool> {
-    has_block(pool, "github", github_user_id).await
-}
-
-async fn has_block(pool: &PgPool, kind: &str, id: i64) -> Result<bool> {
     let blocked = sqlx::query_scalar!(
         r#"SELECT EXISTS (SELECT 1 FROM blocks WHERE kind = $1 AND id = $2) AS "blocked!""#,
         kind,
@@ -1550,6 +1549,7 @@ pub async fn blocked_targets(pool: &PgPool, limit: i64) -> Result<Vec<BlockTarge
     .await?;
     let target = |kind: &str, id| match kind {
         "person" => BlockTarget::Person(id),
+        "github" => BlockTarget::Github(id),
         _ => BlockTarget::Repo(id),
     };
     Ok(rows
@@ -2270,22 +2270,22 @@ pub mod tests {
         let repo = some_repo("site");
         new_space(connect_repo(&pool, anna, &repo, 1).await);
         let (person, space) = (BlockTarget::Person(anna), BlockTarget::Repo(repo.id));
-        block(&pool, space).await.unwrap();
-        block(&pool, person).await.unwrap();
-        block(&pool, person).await.unwrap();
+        block(&pool, space, None).await.unwrap();
+        block(&pool, person, None).await.unwrap();
+        block(&pool, person, None).await.unwrap();
         assert!(unblock(&pool, person).await.unwrap());
         assert!(!unblock(&pool, person).await.unwrap());
         assert!(!is_blocked(&pool, person).await.unwrap());
         assert!(is_blocked(&pool, space).await.unwrap());
-        assert!(is_github_blocked(&pool, anna).await.unwrap());
+        assert!(is_blocked(&pool, BlockTarget::Github(anna)).await.unwrap());
         assert!(memberships(&pool, anna).await.unwrap()[0].blocked);
         let again = connect_repo(&pool, anna, &repo, 1).await;
         assert_eq!(again, ConnectOutcome::Blocked);
         assert!(unblock(&pool, space).await.unwrap());
-        assert!(!is_github_blocked(&pool, anna).await.unwrap());
+        assert!(!is_blocked(&pool, BlockTarget::Github(anna)).await.unwrap());
 
         // Blocked while a repository was being connected.
-        block(&pool, person).await.unwrap();
+        block(&pool, person, None).await.unwrap();
         let other = connect_repo(&pool, anna, &some_repo("other"), 1).await;
         assert_eq!(other, ConnectOutcome::Blocked);
     }

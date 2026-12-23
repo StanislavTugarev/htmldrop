@@ -202,6 +202,8 @@ echo "Bot token:"; read -rs V; curl -s "https://api.telegram.org/bot$V/getWebhoo
 These commands work only for `BOT_ADMIN`. They are not in the menu, and for everyone else the bot does not know them.
 
 - `/block` and `/unblock` take a Telegram id, `@username`, `owner/repository`, or a link to a page, a site or a repository. The bot shows who or what it is and asks to confirm a block.
+- A repository that has no space in the bot, for example because its owner has sent `/forget_me`, is looked up on GitHub and blocked together with the GitHub account of its owner. If the owner is an organization, the people behind it are not blocked: use `github:<id>` for them.
+- `/block repo:<id>` and `/block github:<id>` work without GitHub. Both ids are on `https://api.github.com/repos/<owner>/<repository>`: `id`, and `id` inside `owner`. For the id of any account open `https://api.github.com/users/<login>`.
 - `/blocked` lists the blocks, with buttons to lift them.
 
 | | Blocked person | Blocked space |

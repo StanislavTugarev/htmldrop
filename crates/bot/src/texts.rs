@@ -771,7 +771,8 @@ pub const BLOCK_USAGE: &str = "Send /block or /unblock with one of these:\n\
      • a Telegram ID — a person\n\
      • @username — a person known to the bot\n\
      • owner/repository — a space\n\
-     • a link to a page, a site or a repository — a space\n\n\
+     • a link to a page, a site or a repository — a space\n\
+     • repo:ID, github:ID — a repository or an account by its ID on GitHub\n\n\
      /blocked — who and what is blocked";
 
 pub fn block_not_found(arg: &str) -> String {
@@ -821,18 +822,82 @@ pub fn block_person_confirm(name: &str, spaces: &[String]) -> String {
     )
 }
 
-/// `owner` is empty if nobody owns the space anymore.
-pub fn block_space_confirm(name: &str, owner: &str) -> String {
-    let owner = if owner.is_empty() {
-        String::new()
+/// Plain text, not HTML.
+pub fn github_account(id: i64) -> String {
+    format!("GitHub account {id}")
+}
+
+/// Where the administrator finds the ids without the bot.
+fn how_to_find_ids(owner: &str, name: &str) -> String {
+    format!(
+        "Open https://api.github.com/repos/{owner}/{name} in a browser: there are “id” of the \
+         repository and “id” of its “owner”. Then send both:\n/block repo:ID\n/block github:ID"
+    )
+}
+
+pub fn github_silent(arg: &str, owner: &str, name: &str) -> String {
+    format!(
+        "I have no space for {}, and GitHub did not answer. Try again later, or do it by hand.\n\n{}",
+        esc(arg),
+        how_to_find_ids(owner, name)
+    )
+}
+
+pub fn repo_not_found(arg: &str, owner: &str, name: &str) -> String {
+    format!(
+        "I have no space for {}, and GitHub does not show such a repository: it is renamed, \
+         deleted or private.\n\n{}",
+        esc(arg),
+        how_to_find_ids(owner, name)
+    )
+}
+
+/// The repository is on GitHub, but has no space in the bot.
+pub fn block_unknown_repo_confirm(
+    name: &str,
+    owner: &str,
+    owner_id: i64,
+    organization: bool,
+) -> String {
+    let warning = if organization {
+        "\n\n⚠️ The owner is an organization, and people sign in with their own accounts. Its other \
+         repositories can still be connected. To block a person, send /block github:ID."
     } else {
-        format!("Owner: {}\n\n", esc(owner))
+        ""
     };
     format!(
-        "Block the space <b>{}</b>?\n\n{owner}Publishing and invites will stop for everyone, deleting \
+        "Block the repository <b>{}</b>? It has no space in the bot now.\n\nNobody will be able to \
+         connect it. Its owner on GitHub is blocked too: {}, {}.{warning}\n\nPublished pages stay \
+         online.",
+        esc(name),
+        esc(owner),
+        github_account(owner_id)
+    )
+}
+
+pub fn block_repo_id_confirm(name: &str) -> String {
+    format!(
+        "Block the {}? It has no space in the bot now.\n\nNobody will be able to connect it. Its \
+         owner is not blocked: for that, send /block github:ID.",
+        esc(name)
+    )
+}
+
+pub fn block_github_confirm(name: &str) -> String {
+    format!(
+        "Block the {}?\n\nNobody will be able to connect repositories with it. The spaces that it \
+         has already connected keep working.",
+        esc(name)
+    )
+}
+
+pub fn block_space_confirm(name: &str, owner: &str) -> String {
+    format!(
+        "Block the space <b>{}</b>?\n\nOwner: {}\n\nPublishing and invites will stop for everyone, deleting \
          pages keeps working. The owner's GitHub account will not be able to connect \
          repositories, their other spaces keep working. Published pages stay online.",
-        esc(name)
+        esc(name),
+        esc(owner)
     )
 }
 
@@ -853,7 +918,8 @@ pub fn not_blocked(name: &str) -> String {
 
 pub fn still_blocked(name: &str) -> String {
     format!(
-        "<b>{}</b> is blocked together with its owner. Unblock the owner: /blocked",
+        "<b>{}</b> is still blocked, together with something else: its owner, or a repository of \
+         this account. See /blocked",
         esc(name)
     )
 }
@@ -1092,7 +1158,13 @@ mod tests {
             }]),
             block_person_confirm(evil, &[]),
             block_person_confirm("x", &[evil.into()]),
-            block_space_confirm(evil, ""),
+            block_space_confirm(evil, "x"),
+            block_unknown_repo_confirm(evil, "x", 1, true),
+            block_unknown_repo_confirm("x", evil, 1, false),
+            block_repo_id_confirm(evil),
+            block_github_confirm(evil),
+            github_silent(evil, "o", "r"),
+            repo_not_found(evil, "o", "r"),
             block_space_confirm("x", evil),
             blocked(evil),
             unblocked(evil),
