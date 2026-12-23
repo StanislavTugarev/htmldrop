@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT repo_id AS \"repo_id!\", github_owner, github_repo, owner_tg_id\n           FROM spaces,\n                rtrim(lower(regexp_replace(pages_base_url, '^https?://', '')), '/') AS site\n           WHERE repo_id IS NOT NULL\n             AND (lower(github_owner || '/' || github_repo) = lower($1)\n                  OR starts_with(lower($1) || '/', site || '/'))\n           ORDER BY lower(github_owner || '/' || github_repo) = lower($1) DESC, length(site) DESC\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repo_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "repo_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "github_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "github_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "github_repo"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "owner_tg_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ead1052038416f63bc1905c3cd5edadbb71a3640bd19466714cb66d23a31ed09"
+}

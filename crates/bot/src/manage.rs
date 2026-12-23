@@ -543,7 +543,7 @@ mod tests {
                 db::create_invite(&db, &code, space_id, owner, expires, 1)
                     .await
                     .unwrap();
-                db::accept_invite(&db, &code, tg_id, None, name)
+                db::accept_invite(&db, &code, tg_id, None, name, 50)
                     .await
                     .unwrap();
             }

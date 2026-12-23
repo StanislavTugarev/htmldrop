@@ -25,13 +25,23 @@ pub struct Config {
     pub port: u16,
     pub max_html_bytes: usize,
     pub rate_limit_per_hour: u32,
+    pub max_spaces_per_person: u32,
+    pub max_members_per_space: u32,
+    pub connects_per_hour: u32,
+    /// For the drafts of all people together.
+    pub max_drafts_bytes: u64,
     /// Always the public API; tests point it at a fake server.
     pub github_api_url: String,
     /// Always https://github.com; tests point it at a fake server.
     pub github_web_url: String,
     pub github_app: GithubApp,
     pub space_creators: SpaceCreators,
+    /// Telegram id of the person who can block people and spaces.
+    pub bot_admin: Option<i64>,
 }
+
+/// The member list has to fit into one message.
+const MEMBERS_LIMIT: u32 = 50;
 
 pub struct GithubApp {
     pub id: u64,
@@ -106,6 +116,26 @@ impl Config {
         let rate_limit_per_hour = parsed("RATE_LIMIT_PER_HOUR", "20")
             .parse()
             .context("RATE_LIMIT_PER_HOUR must be a positive integer")?;
+        let limit = |key: &str, default: &str| -> Result<u32> {
+            match parsed(key, default).parse() {
+                Ok(n) if n > 0 => Ok(n),
+                _ => bail!("{key} must be a positive integer"),
+            }
+        };
+        let max_members_per_space = limit("MAX_MEMBERS_PER_SPACE", "50")?;
+        if max_members_per_space > MEMBERS_LIMIT {
+            bail!("MAX_MEMBERS_PER_SPACE must be at most {MEMBERS_LIMIT}");
+        }
+        let max_drafts_bytes = parsed("MAX_DRAFTS_BYTES", "104857600")
+            .parse()
+            .context("MAX_DRAFTS_BYTES must be a positive integer")?;
+        if max_drafts_bytes < max_html_bytes as u64 {
+            bail!("MAX_DRAFTS_BYTES must not be less than MAX_HTML_BYTES");
+        }
+        let bot_admin = get("BOT_ADMIN")
+            .map(|id| id.parse())
+            .transpose()
+            .context("BOT_ADMIN must be one Telegram user id")?;
 
         let github_app = GithubApp {
             id: required("GITHUB_APP_ID")?
@@ -139,10 +169,15 @@ impl Config {
             port,
             max_html_bytes,
             rate_limit_per_hour,
+            max_spaces_per_person: limit("MAX_SPACES_PER_PERSON", "5")?,
+            max_members_per_space,
+            connects_per_hour: limit("CONNECTS_PER_HOUR", "5")?,
+            max_drafts_bytes,
             github_api_url: "https://api.github.com".to_string(),
             github_web_url: "https://github.com".to_string(),
             github_app,
             space_creators,
+            bot_admin,
         })
     }
 }
@@ -220,6 +255,10 @@ pub mod tests {
         assert_eq!(c.port, 8080);
         assert_eq!(c.max_html_bytes, 5 * 1024 * 1024);
         assert_eq!(c.rate_limit_per_hour, 20);
+        assert_eq!((c.max_spaces_per_person, c.connects_per_hour), (5, 5));
+        assert_eq!(c.max_members_per_space, 50);
+        assert_eq!(c.max_drafts_bytes, 100 * 1024 * 1024);
+        assert_eq!(c.bot_admin, None);
         assert_eq!(c.github_app.base_url, "https://bot.example");
     }
 
@@ -271,6 +310,22 @@ pub mod tests {
         );
         for wrong in ["all", "*,1", "1;2", "@name"] {
             assert!(creators(Some(wrong)).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn limits_and_the_administrator() {
+        assert_eq!(with("BOT_ADMIN", "77").unwrap().bot_admin, Some(77));
+        for (key, wrong) in [
+            ("BOT_ADMIN", "1,2"),
+            ("BOT_ADMIN", "*"),
+            ("MAX_SPACES_PER_PERSON", "0"),
+            ("MAX_MEMBERS_PER_SPACE", "51"),
+            ("CONNECTS_PER_HOUR", "-1"),
+            ("MAX_DRAFTS_BYTES", "1000"),
+        ] {
+            let err = format!("{:#}", with(key, wrong).err().unwrap());
+            assert!(err.contains(key), "{key}={wrong}: {err}");
         }
     }
 

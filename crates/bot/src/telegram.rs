@@ -24,10 +24,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
+use crate::admin;
 use crate::config::{BotMode, Config};
 use crate::connect;
-use crate::db::{self, InviteOutcome, Membership};
+use crate::db::{self, BlockTarget, InviteOutcome, Membership};
 use crate::manage;
+use crate::privacy;
 use crate::texts;
 use crate::upload;
 
@@ -48,7 +50,6 @@ pub struct App {
 }
 
 const INVITE_TTL_DAYS: i64 = 7;
-const INVITE_MAX_USES_LIMIT: i32 = 100;
 
 pub async fn set_commands(bot: &Tg) -> Result<()> {
     bot.set_my_commands(
@@ -217,14 +218,24 @@ fn parse_command<'a>(text: &'a str, bot_username: &str) -> Option<Command<'a>> {
 async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Result<()> {
     let tg_id = tg_id(user)?;
     let cmd = msg.text().and_then(|t| parse_command(t, &app.bot_username));
+    let command = cmd.as_ref().map(|c| (c.name.as_str(), c.arg));
 
-    // Strangers can do only two things: accept an invite, and send a code that they
-    // were shown in the browser. It may be the code of somebody who deceives them.
-    if let Some(Command { name, arg }) = &cmd {
-        if name == "start" {
-            if let Some(code) = arg.strip_prefix("inv_") {
-                return accept_invite(bot, msg, user, tg_id, code, app).await;
-            }
+    match command {
+        Some(("privacy", _)) => {
+            bot.send_message(msg.chat.id, texts::privacy()).await?;
+            return Ok(());
+        }
+        Some(("forget_me", _)) => return privacy::on_forget_me(bot, msg.chat.id, tg_id, app).await,
+        _ => {}
+    }
+    let blocked = db::is_blocked(&app.db, BlockTarget::Person(tg_id)).await?;
+
+    // Strangers can do only two things more: accept an invite, and send a code that they
+    // were shown in the browser. It may be the code of somebody who deceives them, so
+    // the warning is for blocked people too. They have no `/connect` of their own.
+    if let (Some(("start", arg)), false) = (command, blocked) {
+        if let Some(code) = arg.strip_prefix("inv_") {
+            return accept_invite(bot, msg, user, tg_id, code, app).await;
         }
     }
 
@@ -235,6 +246,17 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     };
     if let Some(code) = &code {
         if connect::on_code(bot, msg.chat.id, user, code, app).await? {
+            return Ok(());
+        }
+    }
+
+    if blocked {
+        bot.send_message(msg.chat.id, texts::blocked_person())
+            .await?;
+        return Ok(());
+    }
+    if let (Some((name, arg)), true) = (command, app.cfg.bot_admin == Some(tg_id)) {
+        if admin::on_command(bot, msg.chat.id, name, arg, app).await? {
             return Ok(());
         }
     }
@@ -256,7 +278,6 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         }
     }
 
-    let command = cmd.as_ref().map(|c| (c.name.as_str(), c.arg));
     match command {
         Some(("connect", _)) => return connect::on_connect(bot, msg.chat.id, user, app).await,
         Some(("spaces", _)) => return connect::on_spaces(bot, msg.chat.id, tg_id, app).await,
@@ -270,6 +291,13 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     }
 
     if let Some(doc) = msg.document() {
+        let blocked_name = spaces[0].name();
+        let spaces: Vec<Membership> = spaces.into_iter().filter(|s| !s.blocked).collect();
+        if spaces.is_empty() {
+            bot.send_message(msg.chat.id, texts::space_blocked(&blocked_name))
+                .await?;
+            return Ok(());
+        }
         return upload::on_document(bot, msg, doc, tg_id, &spaces, app).await;
     }
     if let (None, Some(text)) = (&cmd, msg.text()) {
@@ -293,9 +321,9 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         Some(("delete", arg)) => {
             return manage::on_delete_command(bot, msg.chat.id, &spaces, tg_id, arg, app).await;
         }
-        Some(("invite", arg)) => match (&owned[..], parse_max_uses(arg)) {
+        Some(("invite", arg)) => match (&owned[..], parse_max_uses(arg, app)) {
             ([], _) => texts::OWNER_ONLY.to_string(),
-            (_, None) => texts::invite_usage(INVITE_MAX_USES_LIMIT),
+            (_, None) => texts::invite_usage(app.cfg.max_members_per_space),
             ([space], Some(max_uses)) => create_invite(bot, space, tg_id, max_uses, app).await?,
             (_, Some(max_uses)) => {
                 let data = |s: &Membership| format!("{CB_INVITE}{}:{max_uses}", s.space_id);
@@ -358,10 +386,12 @@ async fn accept_invite(
         tg_id,
         user.username.as_deref(),
         &user.first_name,
+        app.cfg.max_members_per_space,
     )
     .await?;
     let reply = match &outcome {
         InviteOutcome::Invalid => texts::INVITE_INVALID.to_string(),
+        InviteOutcome::Full => texts::SPACE_FULL.to_string(),
         InviteOutcome::AlreadyMember(m) => texts::invite_already_member(&m.name()),
         InviteOutcome::Joined(m) => texts::invite_joined(&m.name(), &m.pages_base_url),
     };
@@ -387,12 +417,14 @@ pub fn random_code(len: usize) -> String {
         .collect()
 }
 
-fn parse_max_uses(arg: &str) -> Option<i32> {
+/// More uses than a space may have members make no sense.
+fn parse_max_uses(arg: &str, app: &App) -> Option<i32> {
     if arg.is_empty() {
         return Some(1);
     }
     let n = arg.parse().ok()?;
-    (1..=INVITE_MAX_USES_LIMIT).contains(&n).then_some(n)
+    let limit = i32::try_from(app.cfg.max_members_per_space).ok()?;
+    (1..=limit).contains(&n).then_some(n)
 }
 
 /// Returns the text for the owner: the invite or why there is none.
@@ -403,6 +435,9 @@ async fn create_invite(
     max_uses: i32,
     app: &App,
 ) -> Result<String> {
+    if space.blocked {
+        return Ok(texts::space_blocked(&space.name()));
+    }
     if let Err(e) = connect::ensure_admin(bot, app, space).await {
         tracing::warn!(error = ?e, space_id = %space.space_id, "no invite created");
         return Ok(if connect::lost_access(bot, app, space).await {
@@ -456,6 +491,19 @@ fn parse_space_member(payload: &str) -> Result<(Uuid, i64)> {
 
 async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
     let data = q.data.as_deref().unwrap_or_default();
+    if privacy::is_privacy_callback(data) {
+        return privacy::on_callback(bot, q, data, app).await;
+    }
+    if db::is_blocked(&app.db, BlockTarget::Person(tg_id(&q.from)?)).await? {
+        bot.answer_callback_query(q.id.clone())
+            .text(texts::BLOCKED_BUTTON)
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    }
+    if admin::is_admin_callback(data) {
+        return admin::on_callback(bot, q, data, app).await;
+    }
     if upload::is_upload_callback(data) {
         return upload::on_callback(bot, q, data, app).await;
     }
@@ -492,7 +540,7 @@ async fn invite_callback(
     max_uses: &str,
 ) -> Result<()> {
     let tg_id = tg_id(&q.from)?;
-    let max_uses = parse_max_uses(max_uses).context("malformed number of uses")?;
+    let max_uses = parse_max_uses(max_uses, app).context("malformed number of uses")?;
     let space = db::membership(&app.db, space_id, tg_id).await?;
     let (Some(space), Some(message)) = (space.filter(|s| s.is_owner()), &q.message) else {
         bot.answer_callback_query(q.id.clone())

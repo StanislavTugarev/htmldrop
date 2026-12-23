@@ -11,7 +11,7 @@ use crate::github;
 const BOT_URL: &str = "https://bot.example";
 
 /// A browser signed in to GitHub as `github_user`. It keeps the bot's cookie.
-struct Browser {
+pub struct Browser {
     world: World,
     /// Where `BOT_URL` really is.
     bot: String,
@@ -20,7 +20,7 @@ struct Browser {
 }
 
 impl Browser {
-    fn new(world: &World, bot: &Process, github_user: &'static str) -> Browser {
+    pub fn new(world: &World, bot: &Process, github_user: &'static str) -> Browser {
         Browser {
             world: world.clone(),
             bot: bot.address.clone(),
@@ -68,7 +68,7 @@ impl Browser {
 
     /// Opens a link and goes where the bot and GitHub send the browser. Ends at a
     /// page of the bot or at GitHub's page for installing the App.
-    async fn open(&mut self, url: &str) -> Reply {
+    pub async fn open(&mut self, url: &str) -> Reply {
         let mut url = url.to_string();
         loop {
             if url.contains("/apps/htmldrop/installations/new") {
@@ -104,14 +104,14 @@ impl Browser {
     }
 
     /// Presses the button on the confirmation page; returns the sign-in link.
-    async fn confirm(&mut self, link: &str) -> String {
+    pub async fn confirm(&mut self, link: &str) -> String {
         let reply = self.request(Method::POST, link, Some(BOT_URL)).await;
         assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
         reply.location.unwrap()
     }
 
     /// The whole way from the link in Telegram.
-    async fn connect(&mut self, link: &str) -> Reply {
+    pub async fn connect(&mut self, link: &str) -> Reply {
         let sign_in = self.confirm(link).await;
         self.open(&sign_in).await
     }
@@ -123,15 +123,15 @@ impl Browser {
     }
 }
 
-struct Reply {
-    status: StatusCode,
+pub struct Reply {
+    pub status: StatusCode,
     location: Option<String>,
-    body: String,
+    pub body: String,
 }
 
 impl Reply {
     /// The code on the page, which has to be the same in the button.
-    fn code(&self) -> String {
+    pub fn code(&self) -> String {
         let part = |from: &str| {
             let rest = self.body.split_once(from);
             let rest = rest.unwrap_or_else(|| panic!("no code: {}", self.body));
@@ -159,27 +159,27 @@ pub fn repo(owner: &str, name: &str, admins: &[&'static str]) -> FakeRepo {
     }
 }
 
-fn with_creators(mut cfg: Config, creators: SpaceCreators) -> Arc<Config> {
+pub fn with_creators(mut cfg: Config, creators: SpaceCreators) -> Arc<Config> {
     cfg.space_creators = creators;
     Arc::new(cfg)
 }
 
 impl Person {
     /// Sends `/connect` and returns the personal link.
-    async fn connect_link(&mut self) -> String {
+    pub async fn connect_link(&mut self) -> String {
         self.say("/connect");
         self.expect("connect your GitHub repository").await;
         self.button("Continue in the browser").unwrap().1
     }
 
     /// Goes all the way in the browser and types the code from it into the chat.
-    async fn connect(&mut self, browser: &mut Browser) {
+    pub async fn connect(&mut self, browser: &mut Browser) {
         let link = self.connect_link().await;
         let reply = browser.connect(&link).await;
         self.say(&reply.code());
     }
 
-    async fn publish(&mut self, title: &str) {
+    pub async fn publish(&mut self, title: &str) {
         self.send_page(title, title);
         self.expect("Address:").await;
         self.press("Publish");

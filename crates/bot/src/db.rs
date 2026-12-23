@@ -63,6 +63,8 @@ pub struct Membership {
     pub owner_github_id: Option<i64>,
     /// GitHub has said lately that the owner is an administrator.
     pub admin_checked: bool,
+    /// The bot's administrator has blocked it: no publishing and no invites.
+    pub blocked: bool,
 }
 
 impl Membership {
@@ -79,10 +81,14 @@ impl Membership {
     }
 
     pub fn name(&self) -> String {
-        // See `free_name` for what follows '~'; GitHub does not allow it in names.
-        let repo = self.github_repo.split('~').next().unwrap_or_default();
-        format!("{}/{repo}", self.github_owner)
+        space_name(&self.github_owner, &self.github_repo)
     }
+}
+
+fn space_name(github_owner: &str, github_repo: &str) -> String {
+    // See `free_name` for what follows '~'; GitHub does not allow it in names.
+    let repo = github_repo.split('~').next().unwrap_or_default();
+    format!("{github_owner}/{repo}")
 }
 
 /// All spaces of a user, including disconnected ones.
@@ -94,7 +100,9 @@ pub async fn memberships(pool: &PgPool, tg_id: i64) -> Result<Vec<Membership>> {
                   (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL
                    OR s.owner_github_id IS NULL) AS "disconnected!",
                   s.owner_github_id,
-                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!"
+                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!",
+                  EXISTS (SELECT 1 FROM blocks b
+                          WHERE b.kind = 'repo' AND b.id = s.repo_id) AS "blocked!"
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.tg_id = $1
            ORDER BY m.created_at"#,
@@ -114,7 +122,9 @@ pub async fn membership(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Opt
                   (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL
                    OR s.owner_github_id IS NULL) AS "disconnected!",
                   s.owner_github_id,
-                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!"
+                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!",
+                  EXISTS (SELECT 1 FROM blocks b
+                          WHERE b.kind = 'repo' AND b.id = s.repo_id) AS "blocked!"
            FROM memberships m JOIN spaces s ON s.id = m.space_id
            WHERE m.space_id = $1 AND m.tg_id = $2
              AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL
@@ -138,7 +148,9 @@ pub async fn space_of(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<Membe
                   (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL
                    OR s.owner_github_id IS NULL) AS "disconnected!",
                   s.owner_github_id,
-                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!"
+                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS "admin_checked!",
+                  EXISTS (SELECT 1 FROM blocks b
+                          WHERE b.kind = 'repo' AND b.id = s.repo_id) AS "blocked!"
            FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2
            WHERE s.id = $1"#,
         space_id,
@@ -173,8 +185,10 @@ pub async fn create_invite(
 pub enum InviteOutcome {
     Joined(Membership),
     AlreadyMember(Membership),
-    /// Unknown code, expired, or out of uses.
+    /// Unknown code, expired, or out of uses. The same for a blocked space.
     Invalid,
+    /// The space has no room for one more member. The use is not counted.
+    Full,
 }
 
 /// Accepts an invite atomically: the use is only counted when a new member is added.
@@ -184,12 +198,25 @@ pub async fn accept_invite(
     tg_id: i64,
     username: Option<&str>,
     first_name: &str,
+    max_members: u32,
 ) -> Result<InviteOutcome> {
     let mut tx = pool.begin().await?;
+    // The space goes first, as in `forget`: another order could end in a deadlock.
+    // Its lock also makes people who join at once count one by one.
+    sqlx::query!(
+        "SELECT id FROM spaces WHERE id = (SELECT space_id FROM invites WHERE code = $1) FOR UPDATE",
+        code
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
     let invite = sqlx::query!(
-        r#"SELECT i.space_id, (i.expires_at > now() AND i.uses < i.max_uses
-                               AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL
-                               AND s.owner_github_id IS NOT NULL) AS "usable!"
+        r#"SELECT i.space_id,
+                  (i.expires_at > now() AND i.uses < i.max_uses
+                   AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL
+                   AND s.owner_github_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM blocks b
+                                   WHERE b.kind = 'repo' AND b.id = s.repo_id)) AS "usable!",
+                  (SELECT count(*) FROM memberships m WHERE m.space_id = s.id) AS "members!"
            FROM invites i JOIN spaces s ON s.id = i.space_id
            WHERE i.code = $1 FOR UPDATE OF i"#,
         code
@@ -206,6 +233,9 @@ pub async fn accept_invite(
     }
     if !invite.usable {
         return Ok(InviteOutcome::Invalid);
+    }
+    if invite.members >= i64::from(max_members) {
+        return Ok(InviteOutcome::Full);
     }
 
     sqlx::query!(
@@ -318,7 +348,38 @@ pub struct NewPending<'a> {
     pub unlisted_id: &'a str,
 }
 
-pub async fn insert_pending(pool: &PgPool, p: &NewPending<'_>) -> Result<Uuid> {
+/// Drafts one person can have. A new one pushes out the oldest.
+const MAX_DRAFTS: i64 = 5;
+
+/// Stores a draft. Returns `None` if all drafts together would take more than
+/// `max_total_bytes`: the database is small, and files come from anyone.
+pub async fn insert_pending(
+    pool: &PgPool,
+    p: &NewPending<'_>,
+    max_total_bytes: u64,
+) -> Result<Option<Uuid>> {
+    let mut tx = pool.begin().await?;
+    // One at a time, otherwise parallel uploads would not see each other.
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtext('pending_uploads'))")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!(
+        r#"DELETE FROM pending_uploads WHERE id IN (
+             SELECT id FROM pending_uploads WHERE tg_id = $1 AND NOT publishing
+             ORDER BY created_at DESC OFFSET $2)"#,
+        p.tg_id,
+        MAX_DRAFTS - 1
+    )
+    .execute(&mut *tx)
+    .await?;
+    let stored = sqlx::query_scalar!(
+        r#"SELECT COALESCE(sum(octet_length(html)), 0) AS "bytes!" FROM pending_uploads"#
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if u64::try_from(stored)?.saturating_add(p.html.len() as u64) > max_total_bytes {
+        return Ok(None);
+    }
     let id = Uuid::new_v4();
     sqlx::query!(
         r#"INSERT INTO pending_uploads
@@ -334,9 +395,10 @@ pub async fn insert_pending(pool: &PgPool, p: &NewPending<'_>) -> Result<Uuid> {
         p.slug,
         p.unlisted_id
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(id)
+    tx.commit().await?;
+    Ok(Some(id))
 }
 
 pub async fn set_pending_message(
@@ -786,9 +848,31 @@ pub struct Connecting {
     pub first_name: String,
 }
 
-/// Starts an attempt; the user's previous one stops working.
-pub async fn start_connect(pool: &PgPool, link: &str, who: &Connecting) -> Result<()> {
+/// Starts an attempt; the user's previous one stops working. Returns false if there
+/// were `per_hour` attempts in the last hour already.
+pub async fn start_connect(
+    pool: &PgPool,
+    link: &str,
+    who: &Connecting,
+    per_hour: u32,
+) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    let attempts = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM connect_attempts
+           WHERE tg_id = $1 AND created_at > now() - interval '1 hour'"#,
+        who.tg_id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if attempts >= i64::from(per_hour) {
+        return Ok(false);
+    }
+    sqlx::query!(
+        "INSERT INTO connect_attempts (tg_id) VALUES ($1)",
+        who.tg_id
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query!(
         r#"DELETE FROM connect_requests
            WHERE tg_id = $1 OR created_at <= now() - $2::text::interval"#,
@@ -808,7 +892,28 @@ pub async fn start_connect(pool: &PgPool, link: &str, who: &Connecting) -> Resul
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
+}
+
+/// Deletes what is left of old `/connect` attempts; returns how many rows.
+pub async fn cleanup_connects(pool: &PgPool) -> Result<u64> {
+    let requests = sqlx::query!(
+        "DELETE FROM connect_requests WHERE created_at <= now() - $1::text::interval",
+        CONNECT_TTL
+    )
+    .execute(pool)
+    .await?;
+    let options = sqlx::query!(
+        "DELETE FROM connect_options WHERE created_at <= now() - $1::text::interval",
+        CONNECT_TTL
+    )
+    .execute(pool)
+    .await?;
+    let attempts =
+        sqlx::query!("DELETE FROM connect_attempts WHERE created_at <= now() - interval '1 hour'")
+            .execute(pool)
+            .await?;
+    Ok(requests.rows_affected() + options.rows_affected() + attempts.rows_affected())
 }
 
 pub async fn connect_request(pool: &PgPool, link: &str) -> Result<Option<Connecting>> {
@@ -1106,6 +1211,10 @@ pub enum ConnectOutcome {
     },
     /// Another user's space works with this repository right now.
     TakenByOther,
+    /// The person, their GitHub account or the repository is blocked.
+    Blocked,
+    /// The person owns as many connected spaces as allowed.
+    TooMany,
 }
 
 /// Creates or restores the space of a repository. The caller has checked that
@@ -1121,6 +1230,7 @@ pub async fn connect_space(
     repo: &Repo,
     installation_id: i64,
     pages_base_url: &str,
+    max_spaces: u32,
 ) -> Result<ConnectOutcome> {
     let mut tx = pool.begin().await?;
     let existing = sqlx::query!(
@@ -1143,6 +1253,41 @@ pub async fn connect_space(
     )
     .execute(&mut *tx)
     .await?;
+
+    // From here on the row in `users` is locked, so a block and other repositories of
+    // the same person wait for this one or are seen here.
+    let blocked = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM blocks
+             WHERE (kind = 'person' AND id = $1) OR (kind = 'github' AND id = $2)
+                OR (kind = 'repo' AND id = $3)
+           ) AS "blocked!""#,
+        who.tg_id,
+        github_user_id,
+        repo.id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if blocked {
+        return Ok(ConnectOutcome::Blocked);
+    }
+    if matches!(&existing, Some(s) if s.in_use && s.owner_tg_id != who.tg_id) {
+        return Ok(ConnectOutcome::TakenByOther);
+    }
+    // Disconnected spaces do not count, but this one does if it comes back.
+    let others = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM spaces
+           WHERE owner_tg_id = $1 AND repo_id IS DISTINCT FROM $2
+             AND disconnected_at IS NULL AND installation_id IS NOT NULL
+             AND owner_github_id IS NOT NULL"#,
+        who.tg_id,
+        repo.id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if others >= i64::from(max_spaces) {
+        return Ok(ConnectOutcome::TooMany);
+    }
 
     let mut previous_owner = None;
     if let Some(space) = existing {
@@ -1169,9 +1314,6 @@ pub async fn connect_space(
                 restored: true,
                 previous_owner: None,
             });
-        }
-        if space.in_use {
-            return Ok(ConnectOutcome::TakenByOther);
         }
         // The old space lets go of the repository and of its members. Its pages
         // stay in the database, but nobody can reach them.
@@ -1306,6 +1448,347 @@ pub async fn disconnect_former_admin(pool: &PgPool, space: &Membership) -> Resul
     Ok(res.rows_affected() == 1)
 }
 
+// --- Blocks -----------------------------------------------------------------
+
+/// What the bot's administrator blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BlockTarget {
+    /// A Telegram id. Blocks the person's spaces and the GitHub accounts of those too.
+    Person(i64),
+    /// GitHub's id of a space's repository. Blocks the owner's GitHub account too.
+    Repo(i64),
+}
+
+impl BlockTarget {
+    /// `kind` and `id` in `blocks`.
+    fn key(self) -> (&'static str, i64) {
+        match self {
+            BlockTarget::Person(id) => ("person", id),
+            BlockTarget::Repo(id) => ("repo", id),
+        }
+    }
+}
+
+/// Blocks the target and everything that goes with it. The person's unfinished
+/// `/connect` is cancelled.
+pub async fn block(pool: &PgPool, target: BlockTarget) -> Result<()> {
+    let (kind, id) = target.key();
+    let mut tx = pool.begin().await?;
+    if let BlockTarget::Person(tg_id) = target {
+        // Waits for a repository that is being connected, see `connect_space`.
+        sqlx::query!("SELECT tg_id FROM users WHERE tg_id = $1 FOR UPDATE", tg_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        sqlx::query!("DELETE FROM connect_requests WHERE tg_id = $1", tg_id)
+            .execute(&mut *tx)
+            .await?;
+        forget_options(&mut tx, &[tg_id]).await?;
+    }
+    sqlx::query!(
+        r#"WITH hit AS (
+             SELECT repo_id, owner_github_id FROM spaces
+             WHERE ($1 = 'person' AND owner_tg_id = $2) OR ($1 = 'repo' AND repo_id = $2)
+           )
+           INSERT INTO blocks (target_kind, target_id, kind, id)
+           SELECT $1, $2, $1, $2
+           UNION SELECT $1, $2, 'repo', repo_id FROM hit WHERE repo_id IS NOT NULL
+           UNION SELECT $1, $2, 'github', owner_github_id FROM hit
+                 WHERE owner_github_id IS NOT NULL
+           ON CONFLICT DO NOTHING"#,
+        kind,
+        id
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Removes the block of this target; false if there was none. Something blocked
+/// together with another target stays blocked, see `is_blocked`.
+pub async fn unblock(pool: &PgPool, target: BlockTarget) -> Result<bool> {
+    let (kind, id) = target.key();
+    let res = sqlx::query!(
+        "DELETE FROM blocks WHERE target_kind = $1 AND target_id = $2",
+        kind,
+        id
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn is_blocked(pool: &PgPool, target: BlockTarget) -> Result<bool> {
+    let (kind, id) = target.key();
+    has_block(pool, kind, id).await
+}
+
+pub async fn is_github_blocked(pool: &PgPool, github_user_id: i64) -> Result<bool> {
+    has_block(pool, "github", github_user_id).await
+}
+
+async fn has_block(pool: &PgPool, kind: &str, id: i64) -> Result<bool> {
+    let blocked = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM blocks WHERE kind = $1 AND id = $2) AS "blocked!""#,
+        kind,
+        id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(blocked)
+}
+
+/// The latest blocked targets, newest first. At most `limit`.
+pub async fn blocked_targets(pool: &PgPool, limit: i64) -> Result<Vec<BlockTarget>> {
+    let rows = sqlx::query!(
+        r#"SELECT target_kind, target_id FROM blocks
+           WHERE kind = target_kind AND id = target_id
+           ORDER BY created_at DESC LIMIT $1"#,
+        limit
+    )
+    .fetch_all(pool)
+    .await?;
+    let target = |kind: &str, id| match kind {
+        "person" => BlockTarget::Person(id),
+        _ => BlockTarget::Repo(id),
+    };
+    Ok(rows
+        .iter()
+        .map(|r| target(&r.target_kind, r.target_id))
+        .collect())
+}
+
+/// Someone the bot knows, for its administrator.
+pub struct Person {
+    pub tg_id: i64,
+    pub username: Option<String>,
+    pub first_name: String,
+}
+
+pub async fn person(pool: &PgPool, tg_id: i64) -> Result<Option<Person>> {
+    let row = sqlx::query_as!(
+        Person,
+        "SELECT tg_id, username, first_name FROM users WHERE tg_id = $1",
+        tg_id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Several people may have had the same username, one after another: the bot learns
+/// about a change only when the person writes to it.
+pub async fn people_by_username(pool: &PgPool, username: &str) -> Result<Vec<Person>> {
+    let rows = sqlx::query_as!(
+        Person,
+        r#"SELECT tg_id, username, first_name FROM users
+           WHERE lower(username) = lower($1) ORDER BY tg_id"#,
+        username
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// A space, for the bot's administrator.
+pub struct SpaceInfo {
+    pub repo_id: i64,
+    pub github_owner: String,
+    pub github_repo: String,
+    pub owner_tg_id: i64,
+}
+
+impl SpaceInfo {
+    pub fn name(&self) -> String {
+        space_name(&self.github_owner, &self.github_repo)
+    }
+}
+
+pub async fn space_by_repo(pool: &PgPool, repo_id: i64) -> Result<Option<SpaceInfo>> {
+    let row = sqlx::query_as!(
+        SpaceInfo,
+        r#"SELECT repo_id AS "repo_id!", github_owner, github_repo, owner_tg_id
+           FROM spaces WHERE repo_id = $1"#,
+        repo_id
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Finds a space by `owner/repo` or by an address on its site. `address` has no
+/// scheme. A site may be inside another one, `owner.github.io/repo` in
+/// `owner.github.io`, so the longest match wins.
+pub async fn space_by_address(pool: &PgPool, address: &str) -> Result<Option<SpaceInfo>> {
+    let row = sqlx::query_as!(
+        SpaceInfo,
+        r#"SELECT repo_id AS "repo_id!", github_owner, github_repo, owner_tg_id
+           FROM spaces,
+                rtrim(lower(regexp_replace(pages_base_url, '^https?://', '')), '/') AS site
+           WHERE repo_id IS NOT NULL
+             AND (lower(github_owner || '/' || github_repo) = lower($1)
+                  OR starts_with(lower($1) || '/', site || '/'))
+           ORDER BY lower(github_owner || '/' || github_repo) = lower($1) DESC, length(site) DESC
+           LIMIT 1"#,
+        address
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn spaces_owned_by(pool: &PgPool, tg_id: i64) -> Result<Vec<SpaceInfo>> {
+    let rows = sqlx::query_as!(
+        SpaceInfo,
+        r#"SELECT repo_id AS "repo_id!", github_owner, github_repo, owner_tg_id
+           FROM spaces WHERE owner_tg_id = $1 AND repo_id IS NOT NULL ORDER BY created_at"#,
+        tg_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+// --- Deleting a person's data ----------------------------------------------
+
+/// What `/forget_me` would delete.
+pub struct PersonalData {
+    pub spaces: Vec<String>,
+    /// Pages in other people's spaces. They stay online.
+    pub pages_elsewhere: i64,
+}
+
+/// `None` if the bot knows nothing about the person.
+pub async fn personal_data(pool: &PgPool, tg_id: i64) -> Result<Option<PersonalData>> {
+    let row = sqlx::query!(
+        r#"SELECT (EXISTS (SELECT 1 FROM users WHERE tg_id = $1)
+                   OR EXISTS (SELECT 1 FROM connect_requests WHERE tg_id = $1)
+                   OR EXISTS (SELECT 1 FROM connect_options WHERE tg_id = $1)) AS "known!",
+                  (SELECT count(*) FROM pages p JOIN spaces s ON s.id = p.space_id
+                   WHERE p.author_tg_id = $1 AND s.owner_tg_id <> $1
+                     AND s.repo_id IS NOT NULL) AS "pages!""#,
+        tg_id
+    )
+    .fetch_one(pool)
+    .await?;
+    if !row.known {
+        return Ok(None);
+    }
+    let spaces = spaces_owned_by(pool, tg_id).await?;
+    Ok(Some(PersonalData {
+        spaces: spaces.iter().map(SpaceInfo::name).collect(),
+        pages_elsewhere: row.pages,
+    }))
+}
+
+pub enum ForgetOutcome {
+    /// Something of the person, or in their spaces, is being published or deleted.
+    Busy,
+    Done {
+        /// People who were in the deleted spaces: (Telegram id, space).
+        members: Vec<(i64, String)>,
+        /// Owners who have got the person's pages: (Telegram id, space, pages).
+        new_authors: Vec<(i64, String, i64)>,
+    },
+}
+
+/// Deletes everything about a person, and the spaces they own. What stays: blocks,
+/// and `connect_attempts` for an hour.
+pub async fn forget(pool: &PgPool, tg_id: i64) -> Result<ForgetOutcome> {
+    let mut tx = pool.begin().await?;
+    // Nobody can start a publication while these rows are locked: it refers to them.
+    let own = sqlx::query_scalar!(
+        "SELECT id FROM spaces WHERE owner_tg_id = $1 ORDER BY id FOR UPDATE",
+        tg_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query!("SELECT tg_id FROM users WHERE tg_id = $1 FOR UPDATE", tg_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    // The bot waits for a deploy for 10 minutes. Older rows are left by a crash.
+    let busy = sqlx::query_scalar!(
+        r#"SELECT (EXISTS (SELECT 1 FROM publications
+                           WHERE (tg_id = $1 OR space_id = ANY($2))
+                             AND status IN ('started', 'merged')
+                             AND created_at > now() - interval '15 minutes')
+                   OR EXISTS (SELECT 1 FROM pending_uploads
+                              WHERE publishing AND (tg_id = $1 OR space_id = ANY($2)))
+                   OR EXISTS (SELECT 1 FROM pages
+                              WHERE deleting_since > now() - interval '5 minutes'
+                                AND (author_tg_id = $1 OR space_id = ANY($2)))) AS "busy!""#,
+        tg_id,
+        &own
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if busy {
+        return Ok(ForgetOutcome::Busy);
+    }
+
+    let members = sqlx::query!(
+        r#"SELECT m.tg_id, s.github_owner, s.github_repo
+           FROM memberships m JOIN spaces s ON s.id = m.space_id
+           WHERE s.id = ANY($1) AND m.tg_id <> $2"#,
+        &own,
+        tg_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    // Members, invites, pages, publications and drafts of the spaces go with them.
+    sqlx::query!("DELETE FROM spaces WHERE id = ANY($1)", &own)
+        .execute(&mut *tx)
+        .await?;
+    // The files stay in the repository, so somebody has to be able to delete them.
+    let new_authors = sqlx::query!(
+        r#"WITH moved AS (
+             UPDATE pages p SET author_tg_id = s.owner_tg_id
+             FROM spaces s WHERE s.id = p.space_id AND p.author_tg_id = $1
+             RETURNING p.space_id
+           )
+           SELECT s.owner_tg_id, s.github_owner, s.github_repo, count(*) AS "pages!"
+           FROM moved JOIN spaces s ON s.id = moved.space_id
+           WHERE s.repo_id IS NOT NULL
+           GROUP BY s.id"#,
+        tg_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query!("DELETE FROM publications WHERE tg_id = $1", tg_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM pending_uploads WHERE tg_id = $1", tg_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM invites WHERE created_by = $1", tg_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM memberships WHERE tg_id = $1", tg_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!("DELETE FROM connect_requests WHERE tg_id = $1", tg_id)
+        .execute(&mut *tx)
+        .await?;
+    forget_options(&mut tx, &[tg_id]).await?;
+    sqlx::query!("DELETE FROM users WHERE tg_id = $1", tg_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ForgetOutcome::Done {
+        members: members
+            .into_iter()
+            .map(|m| (m.tg_id, space_name(&m.github_owner, &m.github_repo)))
+            .collect(),
+        new_authors: new_authors
+            .into_iter()
+            .map(|a| {
+                let name = space_name(&a.github_owner, &a.github_repo);
+                (a.owner_tg_id, name, a.pages)
+            })
+            .collect(),
+    })
+}
+
 /// Database tests. They run only when `TEST_DATABASE_URL` points at a disposable
 /// Postgres (migrations are applied); otherwise they pass without doing anything.
 #[cfg(test)]
@@ -1347,7 +1830,7 @@ pub mod tests {
         .unwrap();
 
         let (alice, bob) = (unique_id(), unique_id());
-        let joined = accept_invite(&pool, &code, alice, Some("alice"), "Alice")
+        let joined = accept_invite(&pool, &code, alice, Some("alice"), "Alice", 50)
             .await
             .unwrap();
         assert!(
@@ -1355,13 +1838,15 @@ pub mod tests {
         );
 
         // Re-using as an existing member does not burn a use and reports membership.
-        let again = accept_invite(&pool, &code, alice, None, "Alice")
+        let again = accept_invite(&pool, &code, alice, None, "Alice", 50)
             .await
             .unwrap();
         assert!(matches!(again, InviteOutcome::AlreadyMember(_)));
 
         // Single-use invite is exhausted for anyone else.
-        let used_up = accept_invite(&pool, &code, bob, None, "Bob").await.unwrap();
+        let used_up = accept_invite(&pool, &code, bob, None, "Bob", 50)
+            .await
+            .unwrap();
         assert!(matches!(used_up, InviteOutcome::Invalid));
         assert!(memberships(&pool, bob).await.unwrap().is_empty());
 
@@ -1397,11 +1882,13 @@ pub mod tests {
         .unwrap();
         let user = unique_id();
         assert!(matches!(
-            accept_invite(&pool, &code, user, None, "U").await.unwrap(),
+            accept_invite(&pool, &code, user, None, "U", 50)
+                .await
+                .unwrap(),
             InviteOutcome::Invalid
         ));
         assert!(matches!(
-            accept_invite(&pool, "no-such-code", user, None, "U")
+            accept_invite(&pool, "no-such-code", user, None, "U", 50)
                 .await
                 .unwrap(),
             InviteOutcome::Invalid
@@ -1425,8 +1912,14 @@ pub mod tests {
             slug,
             unlisted_id: "abcdefghij",
         };
-        let id = insert_pending(&pool, &new("first")).await.unwrap();
-        let other = insert_pending(&pool, &new("second")).await.unwrap();
+        let id = insert_pending(&pool, &new("first"), u64::MAX)
+            .await
+            .unwrap()
+            .unwrap();
+        let other = insert_pending(&pool, &new("second"), u64::MAX)
+            .await
+            .unwrap()
+            .unwrap();
         let p = pending(&pool, id, owner).await.unwrap().unwrap();
         assert_eq!(p.repo_path(), "pages/first");
         assert!(
@@ -1558,7 +2051,7 @@ pub mod tests {
         repo: &Repo,
         installation: i64,
     ) -> ConnectOutcome {
-        connect_space(pool, &person(who), who, repo, installation, "https://s")
+        connect_space(pool, &person(who), who, repo, installation, "https://s", 5)
             .await
             .unwrap()
     }
@@ -1595,7 +2088,7 @@ pub mod tests {
         create_invite(&pool, &code, old, anna, expires, 1)
             .await
             .unwrap();
-        accept_invite(&pool, &code, member, None, "M")
+        accept_invite(&pool, &code, member, None, "M", 50)
             .await
             .unwrap();
         upsert_page(&pool, old, "pages/x", true, "X", member, Utc::now())
@@ -1711,7 +2204,7 @@ pub mod tests {
         let anna = person(unique_id());
         let start = |link: &str| {
             let (pool, anna, link) = (pool.clone(), anna.clone(), format!("{}-{link}", anna.tg_id));
-            async move { start_connect(&pool, &link, &anna).await.is_ok() }
+            async move { start_connect(&pool, &link, &anna, 9).await.is_ok() }
         };
         let results = tokio::join!(start("a"), start("b"), start("c"), start("d"));
         assert!(results.0 || results.1 || results.2 || results.3);
@@ -1749,7 +2242,7 @@ pub mod tests {
         // Connected again: with the same account, then with another one.
         connect_repo(&pool, anna, &repo, 1).await;
         assert!(!disconnect_former_admin(&pool, &old).await.unwrap());
-        connect_space(&pool, &person(anna), 77, &repo, 1, "https://s")
+        connect_space(&pool, &person(anna), 77, &repo, 1, "https://s", 5)
             .await
             .unwrap();
         make_old().await;
@@ -1765,5 +2258,117 @@ pub mod tests {
         let again = disconnect_former_admin(&pool, &new).await.unwrap();
         assert!(!again, "reported once");
         assert!(membership(&pool, id, anna).await.unwrap().is_none());
+    }
+
+    /// Two decisions may block the same thing; each is lifted on its own.
+    #[tokio::test]
+    async fn blocks_are_lifted_one_by_one() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let anna = unique_id();
+        let repo = some_repo("site");
+        new_space(connect_repo(&pool, anna, &repo, 1).await);
+        let (person, space) = (BlockTarget::Person(anna), BlockTarget::Repo(repo.id));
+        block(&pool, space).await.unwrap();
+        block(&pool, person).await.unwrap();
+        block(&pool, person).await.unwrap();
+        assert!(unblock(&pool, person).await.unwrap());
+        assert!(!unblock(&pool, person).await.unwrap());
+        assert!(!is_blocked(&pool, person).await.unwrap());
+        assert!(is_blocked(&pool, space).await.unwrap());
+        assert!(is_github_blocked(&pool, anna).await.unwrap());
+        assert!(memberships(&pool, anna).await.unwrap()[0].blocked);
+        let again = connect_repo(&pool, anna, &repo, 1).await;
+        assert_eq!(again, ConnectOutcome::Blocked);
+        assert!(unblock(&pool, space).await.unwrap());
+        assert!(!is_github_blocked(&pool, anna).await.unwrap());
+
+        // Blocked while a repository was being connected.
+        block(&pool, person).await.unwrap();
+        let other = connect_repo(&pool, anna, &some_repo("other"), 1).await;
+        assert_eq!(other, ConnectOutcome::Blocked);
+    }
+
+    #[tokio::test]
+    async fn a_space_is_found_by_an_address() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let owner = format!("u{}", unique_id());
+        let connect = |name: &str, site: String| {
+            let repo = Repo {
+                id: unique_id(),
+                owner: owner.clone(),
+                name: name.into(),
+            };
+            let pool = pool.clone();
+            async move {
+                connect_space(&pool, &person(repo.id), 1, &repo, 1, &site, 5)
+                    .await
+                    .unwrap();
+                repo.id
+            }
+        };
+        let root = connect("Root", format!("https://{owner}.github.io/")).await;
+        let inner = connect("in_ner", format!("https://{owner}.github.io/in_ner")).await;
+        for (address, expected) in [
+            (format!("{owner}/ROOT"), Some(root)),
+            (format!("{owner}.github.io"), Some(root)),
+            (format!("{owner}.github.io/trip"), Some(root)),
+            (format!("{owner}.github.io/In_Ner"), Some(inner)),
+            (format!("{owner}.github.io/in_ner/p/x"), Some(inner)),
+            (format!("{owner}.github.io/in_nery"), Some(root)),
+            (format!("{owner}.github.io/inxner/trip"), Some(root)),
+            (format!("{owner}/other"), None),
+            (format!("x{owner}.github.io"), None),
+        ] {
+            let found = space_by_address(&pool, &address).await.unwrap();
+            assert_eq!(found.map(|s| s.repo_id), expected, "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn old_attempts_to_connect_are_deleted() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let (old, new) = (person(unique_id()), person(unique_id()));
+        for who in [&old, &new] {
+            let link = who.tg_id.to_string();
+            assert!(start_connect(&pool, &link, who, 1).await.unwrap());
+            assert!(!start_connect(&pool, &link, who, 1).await.unwrap());
+            sqlx::query(
+                "INSERT INTO connect_options
+                   (id, tg_id, installation_id, repo_id, github_owner, github_repo)
+                 VALUES (gen_random_uuid(), $1, 1, 1, 'o', 'r')",
+            )
+            .bind(who.tg_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let tables = ["connect_requests", "connect_options", "connect_attempts"];
+        for table in tables {
+            let sql = format!(
+                "UPDATE {table} SET created_at = created_at - interval '61 minutes' WHERE tg_id = $1"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(old.tg_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        cleanup_connects(&pool).await.unwrap();
+        for table in tables {
+            let sql = format!("SELECT tg_id FROM {table} WHERE tg_id = $1 OR tg_id = $2");
+            let left: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(old.tg_id)
+                .bind(new.tg_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(left, [new.tg_id], "{table}");
+        }
     }
 }

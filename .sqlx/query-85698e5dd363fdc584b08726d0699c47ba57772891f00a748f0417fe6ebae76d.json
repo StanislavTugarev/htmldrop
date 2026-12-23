@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (EXISTS (SELECT 1 FROM users WHERE tg_id = $1)\n                   OR EXISTS (SELECT 1 FROM connect_requests WHERE tg_id = $1)\n                   OR EXISTS (SELECT 1 FROM connect_options WHERE tg_id = $1)) AS \"known!\",\n                  (SELECT count(*) FROM pages p JOIN spaces s ON s.id = p.space_id\n                   WHERE p.author_tg_id = $1 AND s.owner_tg_id <> $1\n                     AND s.repo_id IS NOT NULL) AS \"pages!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "pages!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "85698e5dd363fdc584b08726d0699c47ba57772891f00a748f0417fe6ebae76d"
+}

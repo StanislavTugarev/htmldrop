@@ -4,6 +4,7 @@
 //! Like the database tests, it runs only when `TEST_DATABASE_URL` is set.
 
 mod connect;
+mod limits;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -183,6 +184,12 @@ impl Fake {
                 self.log.entry(chat).or_default().push(text.clone());
                 let shown = self.chats.entry(chat).or_default();
                 shown.insert(id, (text, keyboard));
+                message(chat, id)
+            }
+            "EditMessageReplyMarkup" => {
+                let id = body["message_id"].as_i64().unwrap();
+                let shown = self.chats.entry(chat).or_default().get_mut(&id).unwrap();
+                shown.1 = body["reply_markup"]["inline_keyboard"].clone();
                 message(chat, id)
             }
             "DeleteMessage" => {
@@ -697,12 +704,13 @@ async fn start_world(pool: &PgPool) -> (World, Person, Config) {
     }
     let (who, site) = (person(olga.id), format!("{address}/site"));
     let installation = FIRST_INSTALLATION as i64;
-    db::connect_space(pool, &who, github_id("olga"), &repo, installation, &site)
+    db::connect_space(pool, &who, github_id("olga"), &repo, installation, &site, 5)
         .await
         .unwrap();
     let mut cfg = test_config();
     cfg.github_web_url = address.clone();
     cfg.github_api_url = address;
+    cfg.connects_per_hour = 100;
     (world, olga, cfg)
 }
 

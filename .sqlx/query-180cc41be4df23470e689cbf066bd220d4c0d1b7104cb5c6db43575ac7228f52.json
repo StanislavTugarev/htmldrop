@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM connect_options WHERE created_at <= now() - $1::text::interval",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "180cc41be4df23470e689cbf066bd220d4c0d1b7104cb5c6db43575ac7228f52"
+}

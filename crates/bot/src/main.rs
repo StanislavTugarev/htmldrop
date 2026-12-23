@@ -1,3 +1,4 @@
+mod admin;
 mod config;
 mod connect;
 mod db;
@@ -7,6 +8,7 @@ mod e2e;
 mod github;
 mod manage;
 mod page;
+mod privacy;
 mod telegram;
 mod texts;
 mod upload;
@@ -61,7 +63,7 @@ async fn main() -> Result<()> {
         tracing::warn!(error = ?e, "failed to set bot command list");
     }
 
-    tokio::spawn(cleanup_drafts(db.clone()));
+    tokio::spawn(cleanup(db.clone()));
     let http = deploy::http_client()?;
     let app = App {
         db,
@@ -98,8 +100,9 @@ fn init_logging(mode: &BotMode) {
     }
 }
 
-/// Deletes upload drafts older than an hour: at startup and every 10 minutes.
-async fn cleanup_drafts(db: sqlx::PgPool) {
+/// Deletes upload drafts older than an hour and what is left of old `/connect`
+/// attempts: at startup and every 10 minutes.
+async fn cleanup(db: sqlx::PgPool) {
     let mut tick = tokio::time::interval(Duration::from_secs(10 * 60));
     loop {
         tick.tick().await;
@@ -107,6 +110,9 @@ async fn cleanup_drafts(db: sqlx::PgPool) {
             Ok(0) => {}
             Ok(n) => tracing::info!(n, "stale upload drafts deleted"),
             Err(e) => tracing::warn!(error = ?e, "failed to delete stale drafts"),
+        }
+        if let Err(e) = db::cleanup_connects(&db).await {
+            tracing::warn!(error = ?e, "failed to delete old attempts to connect");
         }
     }
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id AS space_id, COALESCE(m.role, 'member') AS \"role!\", s.owner_tg_id,\n                  s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL\n                   OR s.owner_github_id IS NULL) AS \"disconnected!\",\n                  s.owner_github_id,\n                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS \"admin_checked!\"\n           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2\n           WHERE s.id = $1",
+  "query": "SELECT s.id AS space_id, COALESCE(m.role, 'member') AS \"role!\", s.owner_tg_id,\n                  s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL\n                   OR s.owner_github_id IS NULL) AS \"disconnected!\",\n                  s.owner_github_id,\n                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS \"admin_checked!\",\n                  EXISTS (SELECT 1 FROM blocks b\n                          WHERE b.kind = 'repo' AND b.id = s.repo_id) AS \"blocked!\"\n           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2\n           WHERE s.id = $1",
   "describe": {
     "columns": [
       {
@@ -108,6 +108,12 @@
         "name": "admin_checked!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "blocked!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -127,8 +133,9 @@
       false,
       null,
       true,
+      null,
       null
     ]
   },
-  "hash": "75001b35d09029c089363cbfbfa82d337d225d889e2c7df102015e4f15a23d81"
+  "hash": "2ab950120776d19548613d13a4e6e23ca21ce991648db0a0f807b2a45f54d7c5"
 }
