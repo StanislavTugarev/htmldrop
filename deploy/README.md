@@ -79,7 +79,7 @@ Skip this part if the bot serves only your own repository with a PAT. Without th
 1. Open [github.com/settings/apps/new](https://github.com/settings/apps/new) and fill in, with the address from [Settings](#4-settings) instead of `<PUBLIC_BASE_URL>`:
    - **GitHub App name:** what people see when they give access, for example `htmldrop`. It has to be unique on GitHub and becomes the slug.
    - **Homepage URL:** the address of this repository.
-   - **Callback URL:** `<PUBLIC_BASE_URL>/github/callback`
+   - **Redirect URI** (GitHub used to call it Callback URL): `<PUBLIC_BASE_URL>/github/callback`. Leave "Allow wildcard matching" off.
    - **Request user authorization (OAuth) during installation:** off. With it GitHub does not allow a Setup URL.
    - **Setup URL:** `<PUBLIC_BASE_URL>/github/setup`, and tick **Redirect on update**.
    - **Webhook → Active:** off.
