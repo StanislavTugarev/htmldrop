@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE connect_requests SET code_tries = code_tries + 1 WHERE tg_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0566e8efe8aa954a78b1a53fccb1f5bf521d5093ad226236f3457c0d81b19da2"
+}

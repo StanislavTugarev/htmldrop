@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT i.space_id, (i.expires_at > now() AND i.uses < i.max_uses\n                               AND s.disconnected_at IS NULL) AS \"usable!\"\n           FROM invites i JOIN spaces s ON s.id = i.space_id\n           WHERE i.code = $1 FOR UPDATE OF i",
+  "query": "SELECT i.space_id, (i.expires_at > now() AND i.uses < i.max_uses\n                               AND s.disconnected_at IS NULL AND s.installation_id IS NOT NULL\n                               AND s.owner_github_id IS NOT NULL) AS \"usable!\"\n           FROM invites i JOIN spaces s ON s.id = i.space_id\n           WHERE i.code = $1 FOR UPDATE OF i",
   "describe": {
     "columns": [
       {
@@ -31,5 +31,5 @@
       null
     ]
   },
-  "hash": "49662f1d1fef6ea98ee2077a372c3e49bf72085121163b3beef6cac2ac410981"
+  "hash": "7565f1cd28f7064fa794c3dc719e00974ae4ec054fc9ca36c39876c557bf64d5"
 }

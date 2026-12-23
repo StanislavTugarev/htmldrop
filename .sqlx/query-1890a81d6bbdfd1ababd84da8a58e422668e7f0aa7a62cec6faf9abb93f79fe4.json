@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM connect_options WHERE tg_id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1890a81d6bbdfd1ababd84da8a58e422668e7f0aa7a62cec6faf9abb93f79fe4"
+}

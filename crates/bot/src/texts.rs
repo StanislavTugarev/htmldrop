@@ -110,6 +110,9 @@ pub fn display_name(first_name: &str, username: Option<&str>, tg_id: i64) -> Str
 pub const INVITE_INVALID: &str = "This invite is not valid: it has expired or has no uses left. \
      Ask the space owner for a new one.";
 
+pub const INVITE_FAILED: &str =
+    "❌ Could not create an invite: GitHub returned an error. Please try again a bit later.";
+
 pub fn invite_already_member(space: &str) -> String {
     format!(
         "You are already a member of <b>{}</b>. See /help.",
@@ -521,12 +524,32 @@ pub const OPTION_EXPIRED: &str = "This choice has expired. Send /connect again."
 pub const DISCONNECTED: &str = "Disconnected.";
 pub const DISCONNECT_CONFIRM_BUTTON: &str = "Yes, disconnect";
 
+pub const CODE_EXPIRED: &str = "This code does not work: it has expired or was already used. Send \
+     /connect to start again.";
+/// To someone who has sent the code of another person's `/connect`.
+pub const CODE_FOREIGN: &str = "⚠️ This code belongs to another Telegram account, so I have \
+     cancelled that attempt. Nothing was connected.\n\n\
+     If you came here by a link that somebody sent you, they may be trying to deceive you: with \
+     this code they would get access to your GitHub repository. Do not send it to anyone.\n\n\
+     If you started it yourself, send /connect from the account that you want to use.";
+
+pub fn code_wrong(tries_left: i32) -> String {
+    match tries_left {
+        0 => "❌ This is not the right code again, so the attempt is cancelled. Nothing was \
+              connected. Send /connect to start again."
+            .to_string(),
+        1 => "❌ This is not the code from the browser. You have one more try.".to_string(),
+        n => format!("❌ This is not the code from the browser. You have {n} more tries."),
+    }
+}
+
 pub fn connect_intro() -> String {
     format!(
         "Let's connect your GitHub repository.\n\n\
          You need a repository made from the template ({TEMPLATE_URL}), with Settings → Pages → \
          Source set to “GitHub Actions”. You have to be its administrator.\n\n\
-         The button works for 15 minutes and only for you: do not forward it."
+         Sign in to GitHub in the browser, then send me the code that you see there. The button \
+         works for 15 minutes and only for you: do not forward it."
     )
 }
 
@@ -607,10 +630,10 @@ pub fn space_taken_over(repo: &str) -> String {
     )
 }
 
-/// To the person whose publication or deletion has failed.
+/// To the person whose action has failed.
 pub fn space_lost(repo: &str) -> String {
     format!(
-        "❌ I have no access to <b>{}</b> anymore, so the space is disconnected. Its owner can \
+        "❌ <b>{}</b> is disconnected from the bot now, so nothing was changed. Its owner can \
          connect it again with /connect.",
         esc(repo)
     )
@@ -621,6 +644,16 @@ pub fn space_lost_owner(repo: &str) -> String {
         "⚠️ I have lost access to <b>{}</b>: the GitHub App was removed from it, or the repository \
          was deleted. The space is disconnected. Its pages and members are remembered: /connect \
          brings them back.",
+        esc(repo)
+    )
+}
+
+/// To the owner who does not administer the repository on GitHub anymore.
+pub fn space_lost_admin(repo: &str) -> String {
+    format!(
+        "⚠️ <b>{}</b> is disconnected: the GitHub account that you connected it with is not its \
+         administrator anymore. Its pages and members are remembered: when you are an \
+         administrator again, /connect brings them back.",
         esc(repo)
     )
 }
@@ -677,37 +710,43 @@ pub const WEB_FAILED: (&str, &str) = (
     "<p>The repository was not connected. Go back to Telegram and send /connect to the bot \
      again.</p>",
 );
-pub const WEB_DONE: (&str, &str) = (
-    "Go back to Telegram",
-    "<p>The bot has sent you the result. You can close this page.</p>",
-);
-pub const WEB_CHOOSE: (&str, &str) = (
-    "Choose a repository in Telegram",
-    "<p>The bot has sent you a list of your repositories. You can close this page.</p>",
-);
 
-/// A username is unique, a display name can be anything, so it is shown together
-/// with the id.
-pub fn web_confirm(
-    username: Option<&str>,
-    first_name: &str,
-    tg_id: i64,
-    link: &str,
-) -> (&'static str, String) {
-    let account = match username {
-        Some(u) => format!("@{}", esc(u)),
-        None => format!("{} (Telegram ID {tg_id})", esc(first_name)),
-    };
+/// How the pages name a Telegram account. A username is unique, a display name can be
+/// anything, so it is shown together with the id. Plain text, not HTML.
+pub fn account(username: Option<&str>, first_name: &str, tg_id: i64) -> String {
+    match username {
+        Some(u) => format!("@{u}"),
+        None => format!("{first_name} (Telegram ID {tg_id})"),
+    }
+}
+
+/// The code to send to the bot after the sign-in.
+pub fn web_code(account: &str, code: &str, bot_username: &str) -> (&'static str, String) {
+    let body = format!(
+        "<p>Send this code to the bot from the Telegram account <b>{}</b>:</p>\
+         <p class=\"account code\">{code}</p>\
+         <p><a class=\"button\" href=\"https://t.me/{bot}?start={code}\">Send it in Telegram</a></p>\
+         <p>Or type it into the chat with @{bot}. It works for 15 minutes.</p>\
+         <p><b>Do not forward this code to anyone.</b> Whoever asks for it wants access to your \
+         repository. If this is not your Telegram account, close the page.</p>",
+        esc(account),
+        bot = esc(bot_username),
+    );
+    ("One more step: the code", body)
+}
+
+pub fn web_confirm(account: &str, link: &str) -> (&'static str, String) {
     let body = format!(
         "<p>Pages from this Telegram account will be published to your GitHub repository:</p>\
-         <p class=\"account\">{account}</p>\
+         <p class=\"account\">{}</p>\
          <p>Continue only if this is you and you have just sent /connect to the bot. If someone \
          sent you this link, close the page.</p>\
          <form method=\"post\" action=\"/github/connect\">\
          <input type=\"hidden\" name=\"t\" value=\"{}\">\
          <button class=\"button\">It's me, continue to GitHub</button></form>\
          <p class=\"note\">Next, GitHub asks you to sign in and to choose repositories for the \
-         bot.</p>",
+         bot. Then you will see a code to send to the bot.</p>",
+        esc(account),
         esc(link)
     );
     ("Connect GitHub to Telegram", body)
@@ -762,8 +801,10 @@ mod tests {
             space_lost(evil),
             space_lost_owner(evil),
             disconnect_confirm(evil),
-            web_confirm(Some(evil), "", 1, "t").1,
-            web_confirm(None, evil, 1, "t").1,
+            web_confirm(&account(Some(evil), "", 1), "t").1,
+            web_confirm(&account(None, evil, 1), "t").1,
+            web_code(evil, "123456", "bot").1,
+            space_lost_admin(evil),
             web_nothing_to_connect(&[(evil.into(), true)], "https://x").1,
             member_joined(evil, evil),
             remove_member_confirm(evil, evil),

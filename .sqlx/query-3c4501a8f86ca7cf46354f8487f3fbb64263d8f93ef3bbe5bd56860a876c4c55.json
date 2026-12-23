@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE connect_requests SET code_hash = $2, created_at = now()\n           WHERE browser_hash = $1 AND created_at > now() - $3::text::interval\n           RETURNING tg_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connect_requests",
+            "name": "tg_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3c4501a8f86ca7cf46354f8487f3fbb64263d8f93ef3bbe5bd56860a876c4c55"
+}

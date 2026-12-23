@@ -1,10 +1,21 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT installation_id, repo_id, github_owner, github_repo FROM connect_options\n           WHERE id = $1 AND tg_id = $2 AND created_at > now() - $3::text::interval",
+  "query": "SELECT id, installation_id, repo_id, github_owner, github_repo,\n                          github_user_id AS \"github_user_id!\"\n                   FROM connect_options WHERE tg_id = $1 ORDER BY position",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "connect_options",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
         "name": "installation_id",
         "type_info": "Int8",
         "origin": {
@@ -15,7 +26,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 2,
         "name": "repo_id",
         "type_info": "Int8",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "github_owner",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "github_repo",
         "type_info": "Text",
         "origin": {
@@ -46,21 +57,32 @@
             "name": "github_repo"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "github_user_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "connect_options",
+            "name": "github_user_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Int8",
-        "Text"
+        "Int8"
       ]
     },
     "nullable": [
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true
     ]
   },
-  "hash": "55e493950db3ffc87dd6a50f846d5858983e56f45ddaf92c6280d174f6a31359"
+  "hash": "c83e195ed07c0a62a2fac0899b0d9fb94fc04113449e11bd28161655debb4daf"
 }

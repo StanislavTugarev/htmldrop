@@ -112,7 +112,7 @@ where
     let (stop_http, http_stopped) = mk_stop_token();
     let router = router
         .route("/health", get(|| async { "ok" }))
-        .merge(connect::router(bot.clone(), app.clone()));
+        .merge(connect::router(app.clone()));
     let http = async {
         axum::serve(tcp, router)
             .with_graceful_shutdown(http_stopped)
@@ -218,12 +218,24 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     let tg_id = tg_id(user)?;
     let cmd = msg.text().and_then(|t| parse_command(t, &app.bot_username));
 
-    // Accepting an invite is the only thing a non-member can do.
+    // Strangers can do only two things: accept an invite, and send a code that they
+    // were shown in the browser. It may be the code of somebody who deceives them.
     if let Some(Command { name, arg }) = &cmd {
         if name == "start" {
             if let Some(code) = arg.strip_prefix("inv_") {
                 return accept_invite(bot, msg, user, tg_id, code, app).await;
             }
+        }
+    }
+
+    let code = match &cmd {
+        Some(c) if c.name == "start" => connect::parse_code(c.arg),
+        Some(_) => None,
+        None => msg.text().and_then(connect::parse_code),
+    };
+    if let Some(code) = &code {
+        if connect::on_code(bot, msg.chat.id, user, code, app).await? {
+            return Ok(());
         }
     }
 
@@ -234,6 +246,15 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         return Ok(());
     }
     db::refresh_user(&app.db, tg_id, user.username.as_deref(), &user.first_name).await?;
+
+    // No attempt expects these digits. Typed into the chat, they may be a slug.
+    if code.is_some() && can_connect {
+        let is_slug = cmd.is_none() && db::pending_awaiting_slug(&app.db, tg_id).await?.is_some();
+        if !is_slug {
+            bot.send_message(msg.chat.id, texts::CODE_EXPIRED).await?;
+            return Ok(());
+        }
+    }
 
     let command = cmd.as_ref().map(|c| (c.name.as_str(), c.arg));
     match command {
@@ -275,7 +296,7 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         Some(("invite", arg)) => match (&owned[..], parse_max_uses(arg)) {
             ([], _) => texts::OWNER_ONLY.to_string(),
             (_, None) => texts::invite_usage(INVITE_MAX_USES_LIMIT),
-            ([space], Some(max_uses)) => create_invite(space, tg_id, max_uses, app).await?,
+            ([space], Some(max_uses)) => create_invite(bot, space, tg_id, max_uses, app).await?,
             (_, Some(max_uses)) => {
                 let data = |s: &Membership| format!("{CB_INVITE}{}:{max_uses}", s.space_id);
                 return choose_space(bot, msg.chat.id, owned, data).await;
@@ -374,7 +395,22 @@ fn parse_max_uses(arg: &str) -> Option<i32> {
     (1..=INVITE_MAX_USES_LIMIT).contains(&n).then_some(n)
 }
 
-async fn create_invite(space: &Membership, tg_id: i64, max_uses: i32, app: &App) -> Result<String> {
+/// Returns the text for the owner: the invite or why there is none.
+async fn create_invite(
+    bot: &Tg,
+    space: &Membership,
+    tg_id: i64,
+    max_uses: i32,
+    app: &App,
+) -> Result<String> {
+    if let Err(e) = connect::ensure_admin(bot, app, space).await {
+        tracing::warn!(error = ?e, space_id = %space.space_id, "no invite created");
+        return Ok(if connect::lost_access(bot, app, space).await {
+            texts::space_lost(&space.name())
+        } else {
+            texts::INVITE_FAILED.to_string()
+        });
+    }
     let code = random_code(20);
     let expires_at = Utc::now() + Duration::days(INVITE_TTL_DAYS);
     db::create_invite(&app.db, &code, space.space_id, tg_id, expires_at, max_uses).await?;
@@ -465,7 +501,7 @@ async fn invite_callback(
         return Ok(());
     };
     bot.answer_callback_query(q.id.clone()).await?;
-    let text = create_invite(&space, tg_id, max_uses, app).await?;
+    let text = create_invite(bot, &space, tg_id, max_uses, app).await?;
     bot.edit_message_text(message.chat().id, message.id(), text)
         .await?;
     Ok(())

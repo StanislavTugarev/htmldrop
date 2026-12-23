@@ -113,7 +113,7 @@ SPACE_CREATORS: "123456789"
 EOF
 ```
 
-`SPACE_CREATORS` says who can use `/connect`: a comma-separated list of Telegram ids, starting with yours. **Empty or missing means nobody.** `"*"` means everyone; do not use it yet: `SPEC.md` lists what has to be done first (section 11, "Before `SPACE_CREATORS=*`").
+`SPACE_CREATORS` says who can use `/connect`: a comma-separated list of Telegram ids, starting with yours. **Empty or missing means nobody.** `"*"` means everyone; do not use it yet: `SPEC.md` lists what has to be done first (stage M6b).
 
 ## 5. Build
 
@@ -212,6 +212,10 @@ echo "New client secret:"; read -rs V; printf %s "$V" | gcloud secrets versions 
 ```
 
 The App's private key and client secret do not expire. If one of them leaks, make a new one on the App's page, store it as above, deploy, and then delete the old one on GitHub.
+
+### Updating from versions before M6
+
+Those versions did not remember which GitHub account connected a repository. After the update such spaces are shown as disconnected, and nobody can publish there. The owner of each space sends `/connect` once, and its pages and members are back. After a rollback the previous version works with all of them as before.
 
 ### Moving from a personal token
 

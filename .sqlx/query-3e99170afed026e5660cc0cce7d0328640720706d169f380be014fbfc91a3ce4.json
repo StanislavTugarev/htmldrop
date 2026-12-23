@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spaces (id, owner_tg_id, github_owner, github_repo, auth_kind,\n                               installation_id, repo_id, pages_base_url,\n                               owner_github_id, admin_checked_at)\n           VALUES ($1, $2, $3, $4, 'app', $5, $6, $7, $8, now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e99170afed026e5660cc0cce7d0328640720706d169f380be014fbfc91a3ce4"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE connect_options SET confirmed = true, created_at = now()\n                   WHERE tg_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "673b311d7c040d58a89161f71b013616c924f6bea684beedd32f82a0841e3b35"
+}

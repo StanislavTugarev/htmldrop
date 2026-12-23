@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id AS space_id, COALESCE(m.role, 'member') AS \"role!\", s.owner_tg_id,\n                  s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL) AS \"disconnected!\"\n           FROM spaces s LEFT JOIN memberships m ON m.space_id = s.id AND m.tg_id = $2\n           WHERE s.id = $1",
+  "query": "SELECT s.id AS space_id, m.role, s.owner_tg_id, s.github_owner, s.github_repo,\n                  s.repo_id, s.installation_id, s.pages_base_url,\n                  (s.disconnected_at IS NOT NULL OR s.installation_id IS NULL\n                   OR s.owner_github_id IS NULL) AS \"disconnected!\",\n                  s.owner_github_id,\n                  (s.admin_checked_at > now() - interval '24 hours') IS TRUE AS \"admin_checked!\"\n           FROM memberships m JOIN spaces s ON s.id = m.space_id\n           WHERE m.tg_id = $1\n           ORDER BY m.created_at",
   "describe": {
     "columns": [
       {
@@ -16,9 +16,14 @@
       },
       {
         "ordinal": 1,
-        "name": "role!",
+        "name": "role",
         "type_info": "Text",
-        "origin": "Expression"
+        "origin": {
+          "Table": {
+            "table": "memberships",
+            "name": "role"
+          }
+        }
       },
       {
         "ordinal": 2,
@@ -91,25 +96,43 @@
         "name": "disconnected!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "owner_github_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "owner_github_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "admin_checked!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
         "Int8"
       ]
     },
     "nullable": [
       false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
       null,
-      false,
-      false,
-      false,
       true,
-      true,
-      false,
       null
     ]
   },
-  "hash": "6f23a1c1c5aa4398418ffb4b862c06b1f6d35ce661a614853cf3a9b465094e30"
+  "hash": "0657a824a8f066a018af7f9d72ef85b6fed34a45c9d527f4f9c5f0d482ac19d4"
 }

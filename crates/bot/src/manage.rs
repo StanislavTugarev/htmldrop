@@ -310,6 +310,7 @@ async fn run_delete(
     message_id: MessageId,
 ) -> Option<Deploy> {
     let result = async {
+        connect::ensure_admin(bot, app, space).await?;
         let gh = github::client(&app.cfg, space)?;
         let url = page_url(&page, space)?;
         let deploy = delete_page(app, &gh, &page, space, tg_id, chat_id, message_id).await?;

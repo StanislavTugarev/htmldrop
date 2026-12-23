@@ -57,6 +57,11 @@ struct Fake {
     installations: BTreeMap<u64, Vec<u64>>,
     /// OAuth codes that were not used yet → GitHub user.
     codes: HashMap<String, String>,
+    /// Users who have changed their login: name → login. Without a login the account
+    /// is deleted.
+    logins: HashMap<&'static str, Option<&'static str>>,
+    /// Requests about somebody's rights in a repository.
+    rights_checked: usize,
     // Pages
     site: Files,
     deploys_broken: bool,
@@ -100,9 +105,10 @@ async fn serve(
     }
     let token = headers.get("authorization").and_then(|v| v.to_str().ok());
     let token = token.and_then(|v| v.split_once(' ')).map_or("", |(_, t)| t);
-    if ["/app/", "/installation/", "/user/", "/login/"]
-        .iter()
-        .any(|p| path.starts_with(p))
+    if path == "/user"
+        || ["/app/", "/installation/", "/user/", "/login/"]
+            .iter()
+            .any(|p| path.starts_with(p))
     {
         let mut w = w.lock();
         if let (Some((status, text)), false) = (w.github_failure, path.starts_with("/login/")) {
@@ -251,6 +257,20 @@ impl Fake {
                 let id = token.split('-').nth(1).unwrap().parse().unwrap();
                 list(self, &self.installations[&id], None)
             }
+            ["user"] => {
+                let user = token.strip_prefix("user-").unwrap();
+                Json(json!({ "id": github_id(user), "login": user })).into_response()
+            }
+            ["user", id] if id != "installations" => {
+                assert!(token.starts_with("inst-"));
+                let id: i64 = id.parse().unwrap();
+                let names = ["anna", "boss", "olga"];
+                let user = names.into_iter().find(|n| github_id(n) == id).unwrap();
+                match self.logins.get(user).copied().unwrap_or(Some(user)) {
+                    Some(login) => Json(json!({ "id": id, "login": login })).into_response(),
+                    None => not_found(),
+                }
+            }
             ["user", "installations"] => {
                 let user = token.strip_prefix("user-").unwrap();
                 // GitHub shows installations with something the user can access.
@@ -319,6 +339,18 @@ impl Fake {
                 true => Some(Json(json!({ "type": "file" })).into_response()),
                 false => missing(),
             },
+            ("GET", r) if r.starts_with("collaborators/") => {
+                let login = r.split('/').nth(1).unwrap();
+                let renamed = self.logins.iter().find(|(_, l)| **l == Some(login));
+                let user = renamed.map_or(login, |(user, _)| user);
+                let role = match repo.admins.contains(&user) {
+                    true => "admin",
+                    false => "read",
+                };
+                let user = json!({ "id": github_id(user), "login": login });
+                self.rights_checked += 1;
+                Some(Json(json!({ "permission": role, "user": user })).into_response())
+            }
             ("POST", "pulls") => {
                 self.pull_repos.push(format!("{owner}/{name}"));
                 None
@@ -450,6 +482,12 @@ impl FakeRepo {
             "permissions": { "admin": user.is_some_and(|u| self.admins.contains(&u)) },
         })
     }
+}
+
+/// A stable id for a GitHub user of the tests.
+fn github_id(user: &str) -> i64 {
+    user.bytes()
+        .fold(1, |id, b| id * 131 % 1_000_003 + i64::from(b))
 }
 
 fn github_error(status: StatusCode, message: &str) -> Response {
@@ -654,11 +692,12 @@ async fn start_world(pool: &PgPool) -> (World, Person, Config) {
         let mut w = world.lock();
         let id = repo.id as u64;
         w.installations.insert(FIRST_INSTALLATION, vec![id]);
-        let fake = connect::repo(&repo.owner, &repo.name, &[]);
+        let fake = connect::repo(&repo.owner, &repo.name, &["olga"]);
         w.repos.insert(id, fake);
     }
     let (who, site) = (person(olga.id), format!("{address}/site"));
-    db::connect_space(pool, &who, &repo, FIRST_INSTALLATION as i64, &site)
+    let installation = FIRST_INSTALLATION as i64;
+    db::connect_space(pool, &who, github_id("olga"), &repo, installation, &site)
         .await
         .unwrap();
     let mut cfg = test_config();
