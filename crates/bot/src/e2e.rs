@@ -76,6 +76,8 @@ struct Fake {
     github_failure: Option<(StatusCode, &'static str)>,
     /// GitHub does not list all files.
     truncated_trees: bool,
+    /// How many times all files of `main` were listed.
+    trees_read: usize,
     /// Files read one by one.
     blobs_read: usize,
     /// GitHub says that there are more repositories than it lists.
@@ -419,6 +421,7 @@ impl Fake {
             ("GET", "") => json!({ "private": false }),
             ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
             ("GET", "git/trees/main") => {
+                self.trees_read += 1;
                 let tree: Vec<_> = self.main().iter().map(tree_entry).collect();
                 json!({ "truncated": self.truncated_trees, "tree": tree })
             }

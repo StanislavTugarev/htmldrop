@@ -5,6 +5,7 @@
 //! names of folders and the contents of `meta.json`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -30,6 +31,9 @@ const PARALLEL: usize = 8;
 const READ_LIMIT: usize = 100;
 /// A larger `meta.json` counts as broken and is not read.
 const META_MAX_BYTES: u64 = 16 * 1024;
+/// Less than the minute for which a space is claimed, so that two comparisons never
+/// overlap.
+const TIME_LIMIT: Duration = Duration::from_secs(50);
 /// So many pages may disappear from the list without a question.
 const REMOVE_FREELY: usize = 3;
 
@@ -64,13 +68,19 @@ enum Outcome {
     Lost,
 }
 
-/// `confirmed` is how many pages the owner has agreed to remove from the list.
+/// Runs a comparison that has been claimed. `confirmed` is how many pages the owner has
+/// agreed to remove from the list.
 async fn run(bot: &Tg, app: &App, space: &Membership, confirmed: usize) -> Outcome {
     let result = async {
         connect::ensure_admin(bot, app, space).await?;
         compare(app, space, confirmed).await
     };
-    match result.await {
+    let result = tokio::time::timeout(TIME_LIMIT, result).await;
+    if let Err(e) = db::end_sync(&app.db, space.space_id).await {
+        // It ends by itself in a minute.
+        tracing::warn!(error = ?e, "failed to record the end of a comparison");
+    }
+    match result.unwrap_or_else(|_| Err(anyhow::anyhow!("took too long"))) {
         Ok(report) => {
             tracing::info!(space_id = %space.space_id, ?report, "pages compared with the repository");
             report_view(space, &report)
@@ -252,10 +262,19 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             .await?;
         return Ok(());
     };
-    bot.answer_callback_query(q.id.clone()).await?;
+    // The button can be pressed many times before it disappears.
+    if !db::claim_confirmed_sync(&app.db, space_id).await? {
+        bot.answer_callback_query(q.id.clone())
+            .text(texts::SYNC_TOO_SOON)
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    }
+    bot.answer_callback_query(q.id.clone()).await.ok();
     // Without the button, so that it is not pressed twice.
     bot.edit_message_text(chat_id, message_id, texts::SYNCING)
-        .await?;
+        .await
+        .ok();
     let (bot, app) = (bot.clone(), app.clone());
     tokio::spawn(async move {
         // The repository is read again: it may have changed since the question.

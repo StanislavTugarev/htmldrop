@@ -117,7 +117,7 @@ Step by step: "Use this template" → Settings → Pages → Source: GitHub Acti
 A guideline; justified changes go in the report.
 
 - `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT, created_at)`
-- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, owner_github_id BIGINT NULL, admin_checked_at NULL, next_sync_at NULL, created_at, UNIQUE(github_owner, github_repo))`
+- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, owner_github_id BIGINT NULL, admin_checked_at NULL, next_sync_at NULL, next_sync_confirm_at NULL, syncing_until NULL, created_at, UNIQUE(github_owner, github_repo))`
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
 - `pages(space_id, path TEXT, id UUID UNIQUE, listed BOOL, title TEXT, meta_sha TEXT NULL, author_tg_id BIGINT, deleting_since NULL, created_at, updated_at, PK(space_id, path))`, where `path` is `pages/<slug>` or `p/<id>`. `id` is what buttons refer to: a path does not fit into `callback_data`
@@ -195,6 +195,7 @@ GitHub errors at any step: the user gets a clear message without technical detai
 When the owner opens `/list`, the bot shows the list from the database at once, compares it with `main` in the background, and sends the result as a separate message if there is anything to say. **The repository is only read; the bot changes its own list.**
 
 - At most once an hour per space. After an error, or if there is more to read, once a minute. Before it, the owner's rights are checked as before a publication; without them there is no comparison.
+- One comparison at a time in a space, also with two instances of the bot: the database remembers that it is running. It takes at most 50 seconds. A confirmed removal of many pages does not wait for the hour, but works at most once a minute, however often the button is pressed.
 - A page is a folder right inside `pages/` or `p/` with an `index.html`. Its visibility is its place, not the `listed` field. The author of a new page is who published it according to `publications` (after its last deletion), otherwise the owner of the space.
 - **The repository is not trusted.** A folder whose name does not pass the check of a typed slug is skipped and counted. Titles are cut and escaped like any other. A `meta.json` over 16 KB is not read and counts as broken. Dates in the future are replaced with the current time. With a broken or missing `meta.json` a new page gets its path as the title, a known page keeps its title.
 - A changed title is noticed by the git hash of `meta.json`, so only changed files are read, at most 100 per `/list`.

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spaces SET next_sync_confirm_at = now() + interval '1 minute',\n                             syncing_until = now() + interval '1 minute'\n           WHERE id = $1 AND (next_sync_confirm_at IS NULL OR next_sync_confirm_at <= now())\n             AND (syncing_until IS NULL OR syncing_until <= now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63ca6d6a631d1bf32c4681f5eb5f357cfc4961e794f43c99054a59c12286f648"
+}
