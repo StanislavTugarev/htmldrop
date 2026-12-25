@@ -56,7 +56,7 @@ impl Shared {
     async fn pages(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT path || '|' || title || '|' || u.first_name
-             FROM pages JOIN users u ON u.tg_id = author_tg_id ORDER BY path",
+             FROM pages JOIN users u ON u.tg_id = author_tg_id ORDER BY path COLLATE \"C\"",
         )
         .fetch_all(&self.db.pool)
         .await

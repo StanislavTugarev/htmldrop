@@ -2714,7 +2714,8 @@ pub mod tests {
         };
         assert_eq!(done, expected);
         let left = known_pages(&pool, id).await.unwrap();
-        let left: Vec<_> = left.iter().map(|p| p.path.as_str()).collect();
+        let mut left: Vec<_> = left.iter().map(|p| p.path.as_str()).collect();
+        left.sort();
         assert_eq!(left, ["p/x", "pages/busy", "pages/new"]);
         let page = page(&pool, id, "p/x").await.unwrap().unwrap();
         assert!(!page.listed, "the place decides, not meta.json");
