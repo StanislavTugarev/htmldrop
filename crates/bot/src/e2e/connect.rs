@@ -256,6 +256,7 @@ async fn connects_a_repository_and_publishes() {
     // The button in the browser.
     anna.say(&format!("/start {}", reply.code()));
     let text = anna.expect("<b>anna/pages</b> is connected").await;
+    compared(&db.pool, &anna).await;
     let install = "/apps/htmldrop/installations/new\">on GitHub</a>";
     assert!(text.contains(install), "{text}");
     assert_eq!(spaces(&db.pool).await, 1);
@@ -342,11 +343,13 @@ async fn sign_in_link_from_another_browser_connects_nothing() {
     assert_eq!(reply.status, StatusCode::OK);
     anna.say(&reply.code());
     anna.expect("<b>anna/pages</b> is connected").await;
+    compared(&db.pool, &anna).await;
     let reply = hers.request(Method::GET, &answer, None).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "replayed");
     let reply = his.open(&sign_in).await;
     mallory.say(&reply.code());
     mallory.expect("<b>mallory/pages</b> is connected").await;
+    compared(&db.pool, &mallory).await;
 
     // Within one attempt, too: the state is gone although the attempt goes on.
     world.lock().installations.remove(&2);
@@ -403,6 +406,7 @@ async fn several_spaces_and_repositories() {
     assert_eq!(spaces(&db.pool).await, 0);
     olga.press("olga/blog");
     olga.expect("<b>olga/blog</b> is connected").await;
+    compared(&db.pool, &olga).await;
     let (_, blog) = olga.button("olga/blog").unwrap();
 
     // Somebody else's press on a forwarded button does nothing.
@@ -483,6 +487,7 @@ async fn disconnected_and_lost_repositories() {
 
     anna.connect(&mut annas).await;
     anna.expect("You are the owner of this space").await;
+    compared(&db.pool, &anna).await;
     anna.say("/invite 5");
     let invite = anna.expect("start=inv_").await;
     let invite = format!("/start {}", invite.rsplit("start=").next().unwrap());
@@ -515,6 +520,7 @@ async fn disconnected_and_lost_repositories() {
     world.lock().repos.get_mut(&1).unwrap().name = "team-new".into();
     anna.connect(&mut annas).await;
     anna.expect("Its pages and members are back").await;
+    compared(&db.pool, &anna).await;
     max.say("/list");
     max.expect("in <b>corp/team-new</b>, 1 total").await;
 
@@ -538,14 +544,17 @@ async fn disconnected_and_lost_repositories() {
     max.say("/list");
     max.expect("Your space is disconnected").await;
 
-    // Now another administrator connects it and gets an empty space.
+    // Now another administrator connects it. The members are gone, the pages in the
+    // repository are hers.
     world.lock().installations = installations;
     boss.connect(&mut bosses).await;
     boss.expect("You are the owner of this space").await;
+    compared(&db.pool, &boss).await;
     anna.expect("Another administrator of <b>corp/team-newer</b>")
         .await;
     boss.say("/list");
-    boss.expect("There are no pages").await;
+    let list = boss.expect("2 total").await;
+    assert!(!list.contains("Max"), "the pages are hers now: {list}");
     max.say("/list");
     max.expect("by invitation only").await;
     anna.say("/spaces");
@@ -571,6 +580,7 @@ async fn temporary_github_errors_do_not_disconnect() {
     let bot = Process::start(&db.url, &cfg, false).await;
     anna.connect(&mut Browser::new(&world, &bot, "anna")).await;
     anna.expect("is connected").await;
+    compared(&db.pool, &anna).await;
     let connected = || async {
         let spaces = db::memberships(&db.pool, anna.id).await.unwrap();
         !spaces[0].disconnected
@@ -662,6 +672,7 @@ async fn space_with_a_token_goes_on_with_the_app() {
 
     olga.connect(&mut Browser::new(&world, &bot, "olga")).await;
     olga.expect("Its pages and members are back").await;
+    compared(&db.pool, &olga).await;
     let now = db::memberships(&db.pool, olga.id).await.unwrap();
     assert_eq!((now.len(), now[0].space_id), (1, space.space_id));
     olga.publish("Second").await;
@@ -802,6 +813,7 @@ async fn repositories_wait_for_the_code() {
     }
     olga.press("olga/docs");
     olga.expect("<b>olga/docs</b> is connected").await;
+    compared(&db.pool, &olga).await;
 
     // Too late.
     let link = olga.connect_link().await;
@@ -857,6 +869,7 @@ async fn a_code_goes_before_a_slug() {
     olga.expect("Send a new slug").await;
     olga.say(&reply.code());
     olga.expect("<b>olga/blog</b> is connected").await;
+    compared(&db.pool, &olga).await;
 
     // The code is used up, and the draft still waits.
     olga.say(&format!("/start {}", reply.code()));
@@ -901,6 +914,7 @@ async fn the_owner_has_to_stay_an_administrator() {
     let mut browser = Browser::new(&world, &bot, "anna");
     anna.connect(&mut browser).await;
     anna.expect("is connected").await;
+    compared(&db.pool, &anna).await;
     anna.say("/invite");
     let invite = anna.expect("start=inv_").await;
     max.say(&format!(
@@ -968,6 +982,7 @@ async fn the_owner_has_to_stay_an_administrator() {
         world.lock().repos.get_mut(&1).unwrap().admins = vec!["anna", "boss"];
         anna.connect(&mut browser).await;
         anna.expect("Its pages and members are back").await;
+        compared(&db.pool, &anna).await;
         max.say("/list");
         max.expect("2 total").await;
         day_later(&db.pool).await;
@@ -1008,6 +1023,7 @@ async fn space_without_a_github_account_waits_for_connect() {
     olga.expect("Create a repository from the template").await;
     olga.connect(&mut Browser::new(&world, &bot, "olga")).await;
     olga.expect("Its pages and members are back").await;
+    compared(&db.pool, &olga).await;
     let space = db::memberships(&db.pool, olga.id).await.unwrap().remove(0);
     assert_eq!(space.owner_github_id, Some(github_id("olga")));
     max.say(&invite);

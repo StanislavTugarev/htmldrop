@@ -35,6 +35,7 @@ async fn team(change: impl Fn(&mut Config)) -> Option<Team> {
     let bot = Process::start(&db.url, &cfg, false).await;
     anna.connect(&mut Browser::new(&world, &bot, "anna")).await;
     anna.expect("You are the owner of this space").await;
+    compared(&db.pool, &anna).await;
     let invite = anna.invite("/invite").await;
     max.say(&invite);
     max.expect("You were added").await;
@@ -163,6 +164,7 @@ async fn a_blocked_space_only_loses_pages() {
     let mut browser = Browser::new(&t.world, &t.bot, "anna");
     t.anna.connect(&mut browser).await;
     t.anna.expect("<b>anna/blog</b> is connected").await;
+    compared(&t.db.pool, &t.anna).await;
     t.bot.stop().await;
     t.db.drop().await;
 }
@@ -233,6 +235,7 @@ async fn a_blocked_person_can_only_delete_their_data() {
     t.adam.expect("Not blocked anymore").await;
     t.anna.connect(&mut browser).await;
     t.anna.expect("You are the owner of this space").await;
+    compared(&t.db.pool, &t.anna).await;
     t.bot.stop().await;
     t.db.drop().await;
 }
@@ -251,6 +254,7 @@ async fn a_repository_is_blocked_after_its_owner_has_left() {
     let mut browser = Browser::new(&t.world, &t.bot, "anna");
     t.anna.connect(&mut browser).await;
     t.anna.expect("<b>anna/blog</b> is connected").await;
+    compared(&t.db.pool, &t.anna).await;
     t.anna.send_page("Trip", "bad page");
     t.anna.expect("Which space should").await;
     t.anna.press("anna/blog");
@@ -331,6 +335,7 @@ async fn a_repository_is_blocked_after_its_owner_has_left() {
     t.adam.expect("Not blocked anymore").await;
     second.press("anna/blog");
     second.expect("<b>anna/blog</b> is connected").await;
+    compared(&t.db.pool, &second).await;
 
     // Renamed since: the old name is in the database, the new one is on GitHub.
     t.world.lock().repos.get_mut(&2).unwrap().name = "diary".into();
@@ -522,6 +527,7 @@ async fn a_person_deletes_their_data() {
     let mut browser = Browser::new(&t.world, &t.bot, "anna");
     t.anna.connect(&mut browser).await;
     t.anna.expect("You are the owner of this space").await;
+    compared(&t.db.pool, &t.anna).await;
     t.bot.stop().await;
     t.db.drop().await;
 }
@@ -567,11 +573,13 @@ async fn limits() {
     t.anna.expect("Which repository").await;
     t.anna.press("anna/blog");
     t.anna.expect("<b>anna/blog</b> is connected").await;
+    compared(&t.db.pool, &t.anna).await;
     t.anna.press("corp/team");
     t.anna.expect("at most 1 connected spaces").await;
     t.anna.disconnect("anna/blog").await;
     t.anna.press("corp/team");
     t.anna.expect("Its pages and members are back").await;
+    compared(&t.db.pool, &t.anna).await;
 
     // Attempts: `team` has made one, and two here.
     t.anna.connect_link().await;

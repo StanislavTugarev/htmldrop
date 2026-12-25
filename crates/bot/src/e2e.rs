@@ -656,7 +656,9 @@ impl Person {
 
     /// Waits for the next text containing `part` in this chat and returns it.
     async fn expect(&mut self, part: &str) -> String {
-        for _ in 0..500 {
+        // 20 seconds: some answers take several requests to a silent GitHub, and the
+        // machine may be busy.
+        for _ in 0..2000 {
             let found = self.unread().iter().position(|t| t.contains(part));
             if let Some(i) = found {
                 let text = self.unread()[i].clone();
@@ -677,6 +679,29 @@ impl Person {
         let log = w.log.get(&self.id).map_or(&[][..], |l| &l[..]);
         log[self.read..].to_vec()
     }
+}
+
+/// Connecting a repository starts a comparison in the background. Waits until it is
+/// over, so that it does not meet what the test does next.
+async fn compared(pool: &PgPool, owner: &Person) {
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM spaces
+                            WHERE owner_tg_id = $1 AND installation_id <> $2
+                              AND disconnected_at IS NULL
+                              AND (next_sync_at IS NULL OR syncing_until IS NOT NULL))",
+        )
+        .bind(owner.id)
+        .bind(FIRST_INSTALLATION as i64)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if !waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the comparison after connecting is not over");
 }
 
 fn database_url() -> String {
