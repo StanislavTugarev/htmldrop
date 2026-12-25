@@ -47,7 +47,7 @@ impl Shared {
         self.sql(
             "UPDATE publications SET created_at = created_at - interval '1 hour';
              UPDATE pages SET updated_at = updated_at - interval '1 hour';
-             UPDATE spaces SET next_sync_at = NULL",
+             UPDATE spaces SET next_sync_at = NULL, next_sync_confirm_at = NULL",
         )
         .await;
     }
@@ -601,6 +601,11 @@ async fn many_pages_are_not_removed_without_a_question() {
         .expect("5 pages of the list are not in the repository")
         .await;
     assert_eq!(t.pages().await.len(), 6);
+    // The next answer in a minute; the button stays.
+    t.olga.press("Remove 5 from the list");
+    t.olga.expect("Try again in a minute").await;
+    t.sql("UPDATE spaces SET next_sync_confirm_at = next_sync_confirm_at - interval '1 minute'")
+        .await;
     t.olga.press("Remove 5 from the list");
     t.olga.expect("removed: 5").await;
     assert_eq!(t.pages().await, ["pages/c1|c1|Olga"]);
@@ -611,6 +616,68 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.olga.say("/list");
     t.olga.expect("removed: 1").await;
     assert_eq!(t.pages().await, Vec::<String>::new());
+    t.stop().await;
+}
+
+/// The data of a button can be sent again and again, whatever the chat shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_presses_make_one_comparison() {
+    let Some(mut t) = shared(|_| ()).await else {
+        return;
+    };
+    for n in 0..5 {
+        t.add(&format!("pages/a{n}"), Some(&meta("A")));
+    }
+    t.olga.say("/list");
+    t.olga.expect("added: 5").await;
+    t.hour_later().await;
+    for n in 0..5 {
+        t.remove(&format!("pages/a{n}"));
+    }
+    t.olga.say("/list");
+    t.olga
+        .expect("5 pages of the list are not in the repository")
+        .await;
+    let (_, data) = t.olga.button("Remove 5 from the list").unwrap();
+    let refused = |t: &Shared| {
+        let unread = t.olga.unread();
+        unread
+            .iter()
+            .filter(|s| s.contains("Try again in a minute"))
+            .count()
+    };
+
+    // Another comparison is running, by this or another process.
+    t.world.lock().trees_read = 0;
+    t.sql("UPDATE spaces SET syncing_until = now() + interval '1 minute', next_sync_at = NULL")
+        .await;
+    t.olga.press_forwarded(&data);
+    t.olga.expect("Try again in a minute").await;
+    t.olga.say("/list");
+    t.olga.expect("5 total").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t.world.lock().trees_read, 0);
+    // It has crashed: its minute is over.
+    t.sql("UPDATE spaces SET syncing_until = now(), next_sync_at = now() + interval '1 hour'")
+        .await;
+
+    for _ in 0..10 {
+        t.olga.press_forwarded(&data);
+    }
+    for _ in 0..500 {
+        if refused(&t) == 9 && t.pages().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(refused(&t), 9);
+    assert_eq!(t.world.lock().trees_read, 1);
+    let running: bool = sqlx::query_scalar("SELECT syncing_until IS NOT NULL FROM spaces")
+        .fetch_one(&t.db.pool)
+        .await
+        .unwrap();
+    assert!(!running);
     t.stop().await;
 }
 

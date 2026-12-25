@@ -515,6 +515,9 @@ pub fn not_replaced(reason: &str) -> String {
 pub const SYNC_FAILED: &str =
     "⚠️ I could not compare the list with the repository: GitHub did not \
      answer. The list may be out of date.";
+pub const SYNC_TOO_SOON: &str =
+    "I am comparing the list with the repository right now, or have just \
+     done it. Try again in a minute.";
 pub const SYNCING: &str = "⏳ Comparing with the repository…";
 pub const SYNC_NOTHING: &str = "The list already matches the repository.";
 pub const SYNC_KEPT: &str = "OK, the list stays as it is.";

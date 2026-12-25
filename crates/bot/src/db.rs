@@ -1552,17 +1552,48 @@ pub async fn disconnect_former_admin(pool: &PgPool, space: &Membership) -> Resul
 
 // --- Comparing the list of pages with the repository -------------------------
 
-/// Whether the pages of the space may be compared now. If so, the next time is in a
-/// minute at the earliest; `apply_sync` puts it off for an hour if everything is done.
+/// Whether the pages of the space may be compared now, after `/list`. If so, the next
+/// time is in a minute at the earliest; `apply_sync` puts it off for an hour if
+/// everything is done.
+///
+/// Only one comparison runs in a space. The caller ends it with `end_sync` and takes
+/// less than the minute that is given here.
 pub async fn claim_sync(pool: &PgPool, space_id: Uuid) -> Result<bool> {
     let res = sqlx::query!(
-        r#"UPDATE spaces SET next_sync_at = now() + interval '1 minute'
-           WHERE id = $1 AND (next_sync_at IS NULL OR next_sync_at <= now())"#,
+        r#"UPDATE spaces SET next_sync_at = now() + interval '1 minute',
+                             syncing_until = now() + interval '1 minute'
+           WHERE id = $1 AND (next_sync_at IS NULL OR next_sync_at <= now())
+             AND (syncing_until IS NULL OR syncing_until <= now())"#,
         space_id
     )
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
+}
+
+/// The same for a removal of many pages that the owner has confirmed. It does not wait
+/// for the next comparison, but works once a minute.
+pub async fn claim_confirmed_sync(pool: &PgPool, space_id: Uuid) -> Result<bool> {
+    let res = sqlx::query!(
+        r#"UPDATE spaces SET next_sync_confirm_at = now() + interval '1 minute',
+                             syncing_until = now() + interval '1 minute'
+           WHERE id = $1 AND (next_sync_confirm_at IS NULL OR next_sync_confirm_at <= now())
+             AND (syncing_until IS NULL OR syncing_until <= now())"#,
+        space_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn end_sync(pool: &PgPool, space_id: Uuid) -> Result<()> {
+    sqlx::query!(
+        "UPDATE spaces SET syncing_until = NULL WHERE id = $1",
+        space_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub struct KnownPage {
