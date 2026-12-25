@@ -13,7 +13,7 @@ Bugs and complaints about published pages go to [GitHub Issues](https://github.c
 | Your Telegram ID, name and username | to know who may do what, and to show the owner of a space who its members are | until you delete your data |
 | Spaces: the repository's name and ID, the address of the site, members and their roles, invites | the bot's work | until the space's owner deletes their data |
 | The ID of the GitHub account that connected a repository | to check that the owner of a space still administers it | the same |
-| Pages: title, address, author, dates. For this the bot reads the list of pages and their titles from the connected repository, **including pages that were created there without the bot** | lists of pages, and who may change them | until the page is gone from the repository or the space is deleted |
+| Pages: title, address, author, dates. The bot reads the list of pages and their titles from the repository when it is connected and when the owner of the space sends `/index`, **including pages that were created there without the bot** | lists of pages, and who may change them | until the page is gone from the repository or the space is deleted |
 | Which page you are going to replace, after you press “Replace” | the next file goes to that page | until you send the file, otherwise 15 minutes |
 | A log of publications and deletions: who, which page, when, the pull request, the result, a hash of the content, which Telegram message shows the status | the limit per hour, reporting the result, finding problems | until the person or the space's owner deletes their data |
 | A file you have sent, with its name, title and description | the preview before publishing | until you publish or cancel it, otherwise 1 hour |

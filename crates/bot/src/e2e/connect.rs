@@ -388,6 +388,8 @@ async fn several_spaces_and_repositories() {
 
     // With a single space nothing asks for it.
     olga.publish("First").await;
+    // The fake repositories share their files, but this page is not in the next one.
+    (world.lock().main_mut()).retain(|path, _| !path.starts_with("pages/first/"));
 
     olga.connect(&mut browser).await;
     let text = olga.expect("Which repository").await;
@@ -640,7 +642,7 @@ async fn space_with_a_token_goes_on_with_the_app() {
     let code = invite.rsplit("start=").next().unwrap();
     max.say(&format!("/start {code}"));
     max.expect("You were added").await;
-    sqlx::query("UPDATE spaces SET auth_kind = 'pat', installation_id = NULL")
+    sqlx::query("UPDATE spaces SET installation_id = NULL")
         .execute(&db.pool)
         .await
         .unwrap();

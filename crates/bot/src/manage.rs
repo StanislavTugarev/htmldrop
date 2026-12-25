@@ -12,7 +12,6 @@ use crate::db::{self, Deploy, Membership, NewPublication, Page};
 use crate::deploy;
 use crate::github::{self, Change, FileChange};
 use crate::page::random_id;
-use crate::sync;
 use crate::telegram::{tg_id, App, Tg};
 use crate::texts;
 use crate::upload;
@@ -73,7 +72,7 @@ pub async fn on_list(
     bot.send_message(chat_id, text)
         .reply_markup(keyboard)
         .await?;
-    sync::after_list(bot, chat_id, space, app).await
+    Ok(())
 }
 
 async fn list_view(
@@ -250,15 +249,11 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             alert(texts::SPACE_UNAVAILABLE).await?;
             return Ok(());
         };
-        let offset = offset.parse()?;
         bot.answer_callback_query(q.id.clone()).await?;
-        let (text, keyboard) = list_view(&space, tg_id, offset, app).await?;
+        let (text, keyboard) = list_view(&space, tg_id, offset.parse()?, app).await?;
         bot.edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
             .await?;
-        if offset == 0 {
-            sync::after_list(bot, chat_id, &space, app).await?;
-        }
         return Ok(());
     }
 
@@ -358,14 +353,20 @@ async fn run_delete(
         connect::ensure_admin(bot, app, space).await?;
         let gh = github::client(&app.cfg, space)?;
         let url = page_url(&page, space)?;
-        let deploy = delete_page(app, &gh, &page, space, tg_id, chat_id, message_id).await?;
-        Ok::<_, anyhow::Error>((deploy, url))
+        let (deploy, was_there) =
+            delete_page(app, &gh, &page, space, tg_id, chat_id, message_id).await?;
+        Ok::<_, anyhow::Error>((deploy, was_there, url))
     }
     .await;
     let e = match result {
-        Ok((deploy, url)) => {
+        Ok((deploy, was_there, url)) => {
             let text = texts::waiting_for_removal(&page.title, &url);
             deploy::edit_status(bot, &deploy, text).await;
+            if !was_there {
+                // On its own: the status message changes when the deploy ends.
+                let text = texts::was_not_in_repo(&page.title, space.is_owner());
+                bot.send_message(chat_id, text).await.ok();
+            }
             return Some(deploy);
         }
         Err(e) => e,
@@ -390,7 +391,7 @@ async fn run_delete(
 
 /// Removes the page's files through a merged PR, then its database row. Files
 /// already gone from the repository (removed by hand) are not an error.
-/// Returns the deploy to wait for.
+/// Returns the deploy to wait for and whether there was anything to delete.
 async fn delete_page(
     app: &App,
     gh: &Octocrab,
@@ -399,7 +400,7 @@ async fn delete_page(
     tg_id: i64,
     chat_id: ChatId,
     message_id: MessageId,
-) -> Result<Deploy> {
+) -> Result<(Deploy, bool)> {
     let publication_id = db::insert_publication(
         &app.db,
         &NewPublication {
@@ -453,7 +454,7 @@ async fn delete_page(
     let deploy = db::mark_merged(&app.db, publication_id, pr_number, merge_sha, None).await?;
     db::delete_page(&app.db, page.id).await?;
     tracing::info!(%publication_id, path = page.path, ?pr_number, "page removed from the repository");
-    Ok(deploy)
+    Ok((deploy, merged.is_some()))
 }
 
 /// Tells the space owner that a member published or updated a page.
@@ -680,8 +681,6 @@ mod tests {
 
         // The owner sees everything with the author's name, ten per message.
         let space = w.space(w.owner).await;
-        // Comparing with the repository would mix its messages in.
-        assert!(db::claim_sync(&w.app.db, space.space_id).await.unwrap());
         on_list(&bot, ChatId(1), &space, w.owner, &w.app)
             .await
             .unwrap();

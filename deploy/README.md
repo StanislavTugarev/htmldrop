@@ -247,7 +247,7 @@ gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions 
 
 Then deploy again when the problem is fixed, and return to the newest revision with `--to-latest`.
 
-A rollback does not touch the database: migrations that have been applied stay. That is why they only add things, and why the bot starts on a schema newer than itself. **Versions before `7e9f23b` do not:** they stop with "migration 6 was previously applied but is missing". Before the first deploy of a version with migration 6, deploy `7e9f23b` (or the merge commit of pull request 1, which has the same code), so that there is something to return to.
+A rollback does not touch the database: migrations that have been applied stay, and the bot starts on a schema newer than itself. Most migrations only add things. For those that remove something, first run the SQL [below](#sql-before-a-rollback). **Versions before `7e9f23b` do not:** they stop with "migration 6 was previously applied but is missing". Before the first deploy of a version with migration 6, deploy `7e9f23b` (or the merge commit of pull request 1, which has the same code), so that there is something to return to.
 
 ### Secrets
 
@@ -262,6 +262,27 @@ The App's private key and client secret do not expire. If one of them leaks, mak
 ### Updating from versions before M6
 
 Those versions did not remember which GitHub account connected a repository. After the update such spaces are shown as disconnected, and nobody can publish there. The owner of each space sends `/connect` once, and its pages and members are back. After a rollback the previous version works with all of them as before.
+
+### SQL before a rollback
+
+Run it in the Neon console before the traffic goes to the old version.
+
+| To a version before | Without it | SQL |
+|---|---|---|
+| migration 12 (`/index`) | `/connect` fails, everything else works | below |
+
+```sql
+ALTER TABLE spaces ADD COLUMN auth_kind TEXT NOT NULL DEFAULT 'app' CHECK (auth_kind IN ('pat', 'app'));
+```
+
+The same migration also removed `users.created_at` and `invites.created_at`. No version reads them. To have them back anyway:
+
+```sql
+ALTER TABLE users ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE invites ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+```
+
+The columns may stay when you return to the newer version.
 
 ### Rolling back to versions before M6b
 

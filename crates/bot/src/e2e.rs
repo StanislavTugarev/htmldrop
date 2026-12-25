@@ -76,6 +76,8 @@ struct Fake {
     github_failure: Option<(StatusCode, &'static str)>,
     /// GitHub does not list all files.
     truncated_trees: bool,
+    /// GitHub fails to list files.
+    trees_broken: bool,
     /// How many times all files of `main` were listed.
     trees_read: usize,
     /// Files read one by one.
@@ -422,6 +424,9 @@ impl Fake {
             ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
             ("GET", "git/trees/main") => {
                 self.trees_read += 1;
+                if self.trees_broken {
+                    return github_error(StatusCode::BAD_GATEWAY, "Bad Gateway");
+                }
                 let tree: Vec<_> = self.main().iter().map(tree_entry).collect();
                 json!({ "truncated": self.truncated_trees, "tree": tree })
             }

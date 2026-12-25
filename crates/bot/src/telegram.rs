@@ -331,6 +331,11 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
                 return choose_space(bot, msg.chat.id, owned, data).await;
             }
         },
+        Some(("index", _)) => match &owned[..] {
+            [] => texts::OWNER_ONLY.to_string(),
+            [space] => return sync::on_index(bot, msg.chat.id, space, None, app).await,
+            _ => return choose_space(bot, msg.chat.id, owned, sync::index_callback).await,
+        },
         Some(("members", _)) => match &owned[..] {
             [] => texts::OWNER_ONLY.to_string(),
             [space] => {

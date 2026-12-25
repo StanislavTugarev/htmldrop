@@ -33,6 +33,7 @@ use crate::db::{
     self, BlockTarget, CodeOutcome, ConnectOption, ConnectOutcome, Connecting, Membership,
 };
 use crate::github::{self, PagesCheck, UserAccess};
+use crate::sync;
 use crate::telegram::{random_code, tg_id, App, Tg};
 use crate::texts;
 
@@ -390,32 +391,49 @@ async fn connect_and_report(
     who: &Connecting,
     option: &ConnectOption,
 ) -> Result<()> {
-    let text = match connect_repo(bot, app, who, option).await {
-        Ok(text) => text,
+    let (text, space_id) = match connect_repo(bot, app, who, option).await {
+        Ok(result) => result,
         Err(e) => {
             tracing::error!(error = ?e, "connecting a repository failed");
-            texts::connect_failed(&option.repo.full_name())
+            (texts::connect_failed(&option.repo.full_name()), None)
         }
     };
     bot.send_message(chat_id, text).await?;
+    let Some(space_id) = space_id else {
+        return Ok(());
+    };
+    // The repository is connected already, so a failure here is not a failure of
+    // `/connect`.
+    let started = async {
+        match db::membership(&app.db, space_id, who.tg_id).await? {
+            Some(space) => sync::after_connect(bot, chat_id, space, app).await,
+            None => Ok(()),
+        }
+    };
+    if let Err(e) = started.await {
+        tracing::error!(error = ?e, %space_id, "pages of a connected repository not read");
+        bot.send_message(chat_id, texts::SYNC_FAILED_AFTER_CONNECT)
+            .await?;
+    }
     Ok(())
 }
 
-/// Checks the repository and creates or restores its space. Returns what to tell
-/// the user: a repository that is not ready is not an error.
+/// Checks the repository and creates or restores its space. Returns what to tell the
+/// user, and the space if it is connected: a repository that is not ready is not an
+/// error.
 async fn connect_repo(
     bot: &Tg,
     app: &App,
     who: &Connecting,
     option: &ConnectOption,
-) -> Result<String> {
+) -> Result<(String, Option<Uuid>)> {
     let repo = &option.repo;
     let name = repo.full_name();
     let gh = github::installation_client(&app.cfg, option.installation_id, Some(repo.id))?;
     let site = match github::check_pages(&gh, repo).await? {
         PagesCheck::Ready(url) => url,
-        PagesCheck::NoPages => return Ok(texts::connect_no_pages(&name)),
-        PagesCheck::NoWorkflow => return Ok(texts::connect_no_workflow(&name)),
+        PagesCheck::NoPages => return Ok((texts::connect_no_pages(&name), None)),
+        PagesCheck::NoWorkflow => return Ok((texts::connect_no_workflow(&name), None)),
     };
     let outcome = db::connect_space(
         &app.db,
@@ -427,7 +445,7 @@ async fn connect_repo(
         app.cfg.max_spaces_per_person,
     )
     .await?;
-    Ok(match outcome {
+    let refusal = match outcome {
         ConnectOutcome::Connected {
             space_id,
             restored,
@@ -440,12 +458,14 @@ async fn connect_repo(
                     .await
                     .ok();
             }
-            texts::connected(&name, &site, restored, &install_url(&app.cfg))
+            let text = texts::connected(&name, &site, restored, &install_url(&app.cfg));
+            return Ok((text, Some(space_id)));
         }
         ConnectOutcome::TakenByOther => texts::connect_taken(&name),
         ConnectOutcome::Blocked => texts::connect_blocked(&name),
         ConnectOutcome::TooMany => texts::too_many_spaces(&name, app.cfg.max_spaces_per_person),
-    })
+    };
+    Ok((refusal, None))
 }
 
 // --- /spaces ---------------------------------------------------------------
