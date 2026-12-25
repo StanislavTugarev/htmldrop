@@ -2657,4 +2657,67 @@ pub mod tests {
             assert_eq!(left, [new.tg_id], "{table}");
         }
     }
+
+    /// Something has started or finished while GitHub was answering.
+    #[tokio::test]
+    async fn a_late_answer_does_not_undo_a_publication() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let owner = unique_id();
+        let id = test_space(&pool, owner).await;
+        let space = membership(&pool, id, owner).await.unwrap().unwrap();
+        let started = Utc::now();
+        let old = started - chrono::Duration::hours(2);
+        for (path, updated) in [
+            ("pages/busy", old),
+            ("pages/old", old),
+            ("pages/new", started),
+        ] {
+            upsert_page(&pool, id, path, true, "T", owner, updated)
+                .await
+                .unwrap();
+        }
+        for path in ["pages/busy", "pages/deleted"] {
+            let publication = NewPublication {
+                space_id: id,
+                path,
+                tg_id: owner,
+                action: "delete",
+                title: "T",
+                chat_id: owner,
+                message_id: 1,
+            };
+            insert_publication(&pool, &publication).await.unwrap();
+        }
+        let found = |path: &str| FoundPage {
+            path: path.into(),
+            title: "Found".into(),
+            meta_sha: None,
+            created_at: old,
+            updated_at: old,
+        };
+        let sync = Sync {
+            started,
+            add: vec![found("pages/deleted"), found("p/x")],
+            remove: ["pages/busy", "pages/old", "pages/new"]
+                .map(String::from)
+                .into(),
+            update: vec![("pages/busy".into(), Some("Other".into()), None)],
+            done: true,
+        };
+        let done = apply_sync(&pool, &space, &sync).await.unwrap();
+        let expected = Synced {
+            added: 1,
+            removed: 1,
+            renamed: 0,
+        };
+        assert_eq!(done, expected);
+        let left = known_pages(&pool, id).await.unwrap();
+        let left: Vec<_> = left.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(left, ["p/x", "pages/busy", "pages/new"]);
+        let page = page(&pool, id, "p/x").await.unwrap().unwrap();
+        assert!(!page.listed, "the place decides, not meta.json");
+        assert!(!claim_sync(&pool, id).await.unwrap(), "done for an hour");
+    }
 }

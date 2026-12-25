@@ -105,6 +105,18 @@ impl Shared {
     }
 }
 
+impl Person {
+    /// Presses a button that was meant for somebody else.
+    fn press_forwarded(&self, data: &str) {
+        let mut w = self.world.lock();
+        let id = w.id();
+        w.updates.push(json!({ "update_id": id, "callback_query": {
+            "id": format!("{}:1", self.id), "chat_instance": "1", "from": self.user(),
+            "message": message(self.id, 1), "data": data,
+        }}));
+    }
+}
+
 fn meta(title: &str) -> String {
     json!({
         "title": title, "description": "", "listed": true,
@@ -265,6 +277,22 @@ async fn a_replacement_is_refused_when_things_have_changed() {
     t.olga.expect("Max published a page").await;
     let merged = |t: &Shared| t.world.lock().pulls.len();
     let started = merged(&t);
+
+    // A member cannot replace somebody else's page, not even with a forwarded button.
+    t.olga.say("/list");
+    t.olga.expect("1 total").await;
+    let (_, replace) = t.olga.button("Replace 1").unwrap();
+    t.sql("UPDATE pages SET author_tg_id = (SELECT owner_tg_id FROM spaces)")
+        .await;
+    t.max.press_forwarded(&replace);
+    t.max
+        .expect("Only the page's author or the space owner")
+        .await;
+    t.sql(
+        "UPDATE pages SET author_tg_id =
+           (SELECT tg_id FROM memberships WHERE role = 'member')",
+    )
+    .await;
     async fn prepare(t: &mut Shared) {
         t.max.say("/list");
         t.max.expect("1 total").await;
@@ -313,6 +341,17 @@ async fn a_replacement_is_refused_when_things_have_changed() {
     t.sql("UPDATE pages SET id = gen_random_uuid()").await;
     t.max.press("Replace the page");
     t.max.expect("already deleted").await;
+
+    // The same, but while GitHub is being asked about the owner's rights.
+    prepare(&mut t).await;
+    t.sql("UPDATE spaces SET admin_checked_at = NULL").await;
+    t.world.lock().slow_rights = true;
+    t.max.press("Replace the page");
+    t.max.expect("Publishing").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    t.sql("UPDATE pages SET id = gen_random_uuid()").await;
+    t.max.expect("not in the repository anymore").await;
+    t.world.lock().slow_rights = false;
 
     // The page is deleted, with the file on its way and with the draft ready.
     prepare(&mut t).await;
@@ -370,6 +409,19 @@ async fn the_list_follows_the_repository() {
     t.remove("pages/plan");
     t.max.say("/list");
     t.max.expect("2 total").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let untouched: bool = sqlx::query_scalar("SELECT next_sync_at IS NULL FROM spaces")
+        .fetch_one(&t.db.pool)
+        .await
+        .unwrap();
+    assert!(untouched);
+    t.quiet_list().await;
+    t.sql(
+        "UPDATE publications SET created_at = created_at - interval '14 minutes';
+         UPDATE pages SET updated_at = updated_at - interval '14 minutes';
+         UPDATE spaces SET next_sync_at = NULL",
+    )
+    .await;
     t.quiet_list().await;
     assert_eq!(t.pages().await.len(), 3);
 
@@ -480,9 +532,20 @@ async fn many_pages_are_not_removed_without_a_question() {
     for name in names {
         t.add(&format!("pages/{name}"), Some(&meta(name)));
     }
+    for name in ["d1", "d2", "d3", "d4"] {
+        t.add(&format!("pages/{name}"), Some(&meta(name)));
+    }
     t.olga.say("/list");
     t.olga.expect("There are no pages").await;
-    t.olga.expect("added: 7").await;
+    t.olga.expect("added: 11").await;
+
+    // Four pages, but not most of the list.
+    t.hour_later().await;
+    for name in ["d1", "d2", "d3", "d4"] {
+        t.remove(&format!("pages/{name}"));
+    }
+    t.olga.say("/list");
+    t.olga.expect("removed: 4").await;
 
     // GitHub does not list everything: nothing is missing, but new pages count.
     t.hour_later().await;
@@ -531,14 +594,7 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.remove("pages/b1");
     // Nobody else can press it.
     let (_, data) = t.olga.button("Remove 4 from the list").unwrap();
-    {
-        let mut w = t.world.lock();
-        let id = w.id();
-        w.updates.push(json!({ "update_id": id, "callback_query": {
-            "id": format!("{}:1", t.max.id), "chat_instance": "1", "from": t.max.user(),
-            "message": message(t.max.id, 1), "data": data,
-        }}));
-    }
+    t.max.press_forwarded(&data);
     t.max.expect("Only the space owner").await;
     t.olga.press("Remove 4 from the list");
     t.olga
@@ -548,6 +604,13 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.olga.press("Remove 5 from the list");
     t.olga.expect("removed: 5").await;
     assert_eq!(t.pages().await, ["pages/c1|c1|Olga"]);
+
+    // The whole list, but only one page.
+    t.hour_later().await;
+    t.remove("pages/c1");
+    t.olga.say("/list");
+    t.olga.expect("removed: 1").await;
+    assert_eq!(t.pages().await, Vec::<String>::new());
     t.stop().await;
 }
 

@@ -858,6 +858,7 @@ pub mod tests {
                         { "path": "pages/x/img/a.svg", "type": "blob" },
                         { "path": "pages/xy/index.html", "type": "blob" },
                         { "path": "p/x/index.html", "type": "blob" },
+                        { "path": "pages/link/index.html", "type": "blob", "mode": "120000" },
                     ]
                 })),
                 ("GET", "/repos/o/r/git/ref/heads/main") => {
@@ -1051,6 +1052,17 @@ pub mod tests {
             admin_checked: true,
             pages_base_url: "https://o.github.io/r".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn pages_of_a_repository() {
+        let (gh, _) = fake_github(false).await;
+        let repo = repo_pages(&gh, &space("o", "r")).await.unwrap();
+        assert!(repo.complete);
+        let paths: Vec<_> = repo.pages.keys().map(String::as_str).collect();
+        // Neither a symlink, nor a folder inside a page.
+        assert_eq!(paths, ["p/x", "pages/x", "pages/xy"]);
+        assert!(repo.pages["pages/x"].is_some() && repo.pages["pages/xy"].is_none());
     }
 
     #[tokio::test]

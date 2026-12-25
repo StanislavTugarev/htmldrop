@@ -70,6 +70,8 @@ struct Fake {
     site: Files,
     deploys_broken: bool,
     slow_merges: bool,
+    /// Asking about somebody's rights takes a while.
+    slow_rights: bool,
     /// What GitHub answers to every request about files and installations.
     github_failure: Option<(StatusCode, &'static str)>,
     /// GitHub does not list all files.
@@ -127,6 +129,9 @@ async fn serve(
     if let Some(route) = path.strip_prefix("/repos/") {
         if let Some((status, text)) = w.lock().github_failure {
             return github_error(status, text);
+        }
+        if route.contains("/collaborators/") && w.lock().slow_rights {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let host = headers.get("host").unwrap().to_str().unwrap();
         if let Some(answer) = w.lock().app_repo(&method, route, token, host) {
