@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE pages p SET title = COALESCE($3, prev.title), meta_sha = $4\n               FROM pages prev\n               WHERE prev.id = p.id AND p.space_id = $1 AND p.path = $2\n               RETURNING p.title <> prev.title AS \"renamed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "renamed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53ad303e3c7379ac39a831808103edfc19e3f476dbfd42afa77f6ef4ea2a078f"
+}

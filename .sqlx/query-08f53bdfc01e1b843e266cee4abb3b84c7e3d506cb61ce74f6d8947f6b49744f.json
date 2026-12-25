@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,\n                  listed, chat_id, message_id\n           FROM pending_uploads\n           WHERE tg_id = $1 AND awaiting_slug AND NOT publishing\n             AND created_at > now() - $2::text::interval\n           ORDER BY created_at DESC\n           LIMIT 1",
+  "query": "SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,\n                  listed, chat_id, message_id, page_id\n           FROM pending_uploads\n           WHERE tg_id = $1 AND awaiting_slug AND NOT publishing\n             AND created_at > now() - $2::text::interval\n           ORDER BY created_at DESC\n           LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -134,6 +134,17 @@
             "name": "message_id"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "page_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pending_uploads",
+            "name": "page_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -154,8 +165,9 @@
       false,
       false,
       true,
+      true,
       true
     ]
   },
-  "hash": "19014e128f0694e07baf5236fa81b46e0934a5d0f7624490973bef95106f0480"
+  "hash": "08f53bdfc01e1b843e266cee4abb3b84c7e3d506cb61ce74f6d8947f6b49744f"
 }

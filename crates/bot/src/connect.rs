@@ -41,6 +41,8 @@ const CB_OPTION: &str = "cno:"; // cno:<option>: connect this repository
 const CB_SPACES: &str = "spl:"; // spl: back to the list of spaces
 const CB_DISCONNECT_ASK: &str = "spd:"; // spd:<space>: ask to confirm
 const CB_DISCONNECT: &str = "spy:"; // spy:<space>: confirmed
+const CB_LEAVE_ASK: &str = "sla:"; // sla:<space>: ask to confirm
+const CB_LEAVE: &str = "sly:"; // sly:<space>: confirmed
 
 /// `__Host-` makes browsers insist on HTTPS and on this exact host.
 const COOKIE: &str = "__Host-htmldrop";
@@ -50,9 +52,16 @@ const CODE_LEN: usize = 6;
 const MAX_OPTIONS: usize = 30;
 
 pub fn is_connect_callback(data: &str) -> bool {
-    [CB_OPTION, CB_SPACES, CB_DISCONNECT_ASK, CB_DISCONNECT]
-        .iter()
-        .any(|p| data.starts_with(p))
+    [
+        CB_OPTION,
+        CB_SPACES,
+        CB_DISCONNECT_ASK,
+        CB_DISCONNECT,
+        CB_LEAVE_ASK,
+        CB_LEAVE,
+    ]
+    .iter()
+    .any(|p| data.starts_with(p))
 }
 
 fn connecting(user: &User) -> Result<Connecting> {
@@ -456,11 +465,16 @@ fn can_disconnect(space: &Membership) -> bool {
 async fn spaces_view(app: &App, tg_id: i64) -> Result<(String, InlineKeyboardMarkup)> {
     let spaces = db::memberships(&app.db, tg_id).await?;
     let text = texts::spaces(&spaces, app.cfg.can_connect(tg_id));
-    let rows = spaces.iter().filter(|s| can_disconnect(s)).map(|s| {
-        vec![InlineKeyboardButton::callback(
-            texts::disconnect_button(&s.name()),
-            format!("{CB_DISCONNECT_ASK}{}", s.space_id),
-        )]
+    let rows = spaces.iter().filter_map(|s| {
+        let (label, data) = if can_disconnect(s) {
+            (texts::disconnect_button(&s.name()), CB_DISCONNECT_ASK)
+        } else if !s.is_owner() {
+            (texts::leave_button(&s.name()), CB_LEAVE_ASK)
+        } else {
+            return None;
+        };
+        let data = format!("{data}{}", s.space_id);
+        Some(vec![InlineKeyboardButton::callback(label, data)])
     });
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
@@ -491,6 +505,41 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     let (text, keyboard) = if prefix == CB_SPACES {
         bot.answer_callback_query(q.id.clone()).await?;
         spaces_view(app, tg_id).await?
+    } else if [CB_LEAVE_ASK, CB_LEAVE].contains(&prefix) {
+        // A disconnected space can be left too.
+        let space_id: Uuid = payload.parse()?;
+        let spaces = db::memberships(&app.db, tg_id).await?;
+        let space = spaces.into_iter().find(|s| s.space_id == space_id);
+        let Some(space) = space.filter(|s| !s.is_owner()) else {
+            bot.answer_callback_query(q.id.clone())
+                .text(texts::SPACE_UNAVAILABLE)
+                .await?;
+            return Ok(());
+        };
+        if prefix == CB_LEAVE {
+            if db::leave_space(&app.db, space_id, tg_id).await? {
+                tracing::info!(%space_id, tg_id, "member left the space");
+                let name =
+                    texts::display_name(&q.from.first_name, q.from.username.as_deref(), tg_id);
+                let note = texts::member_left(&name, &space.name());
+                bot.send_message(ChatId(space.owner_tg_id), note).await.ok();
+            }
+            bot.answer_callback_query(q.id.clone())
+                .text(texts::LEFT)
+                .await?;
+            spaces_view(app, tg_id).await?
+        } else {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let pages = db::count_pages(&app.db, space_id, Some(tg_id)).await?;
+            let keyboard = InlineKeyboardMarkup::new([[
+                InlineKeyboardButton::callback(
+                    texts::LEAVE_CONFIRM_BUTTON,
+                    format!("{CB_LEAVE}{space_id}"),
+                ),
+                InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_SPACES),
+            ]]);
+            (texts::leave_confirm(&space.name(), pages), keyboard)
+        }
     } else {
         let space = db::membership(&app.db, payload.parse()?, tg_id).await?;
         let Some(space) = space.filter(can_disconnect) else {

@@ -27,6 +27,7 @@ pub struct Config {
     pub rate_limit_per_hour: u32,
     pub max_spaces_per_person: u32,
     pub max_members_per_space: u32,
+    pub max_pages_per_space: u32,
     pub connects_per_hour: u32,
     /// For the drafts of all people together.
     pub max_drafts_bytes: u64,
@@ -171,6 +172,7 @@ impl Config {
             rate_limit_per_hour,
             max_spaces_per_person: limit("MAX_SPACES_PER_PERSON", "5")?,
             max_members_per_space,
+            max_pages_per_space: limit("MAX_PAGES_PER_SPACE", "500")?,
             connects_per_hour: limit("CONNECTS_PER_HOUR", "5")?,
             max_drafts_bytes,
             github_api_url: "https://api.github.com".to_string(),
@@ -257,6 +259,7 @@ pub mod tests {
         assert_eq!(c.rate_limit_per_hour, 20);
         assert_eq!((c.max_spaces_per_person, c.connects_per_hour), (5, 5));
         assert_eq!(c.max_members_per_space, 50);
+        assert_eq!(c.max_pages_per_space, 500);
         assert_eq!(c.max_drafts_bytes, 100 * 1024 * 1024);
         assert_eq!(c.bot_admin, None);
         assert_eq!(c.github_app.base_url, "https://bot.example");
@@ -322,6 +325,7 @@ pub mod tests {
             ("MAX_SPACES_PER_PERSON", "0"),
             ("MAX_MEMBERS_PER_SPACE", "51"),
             ("CONNECTS_PER_HOUR", "-1"),
+            ("MAX_PAGES_PER_SPACE", "0"),
             ("MAX_DRAFTS_BYTES", "1000"),
         ] {
             let err = format!("{:#}", with(key, wrong).err().unwrap());

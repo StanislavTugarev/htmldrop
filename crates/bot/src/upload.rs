@@ -10,9 +10,10 @@ use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, Mess
 use uuid::Uuid;
 
 use crate::connect;
-use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Pending};
+use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Page, Pending};
 use crate::deploy;
-use crate::github::{self, AddressTaken, Change, FileChange, RepoVisibility};
+use crate::github::{self, AddressTaken, Change, FileChange, PageGone, RepoVisibility};
+use crate::manage;
 use crate::page;
 use crate::telegram::{space_buttons, tg_id, App, Tg};
 use crate::texts;
@@ -25,6 +26,7 @@ const CB_CHECK: &str = "chk:"; // look at the address again
 const CB_SLUG: &str = "slg:";
 const CB_VISIBILITY: &str = "vis:";
 const CB_CANCEL: &str = "cnl:";
+const CB_REPLACE: &str = "rpy:"; // publish instead of the page chosen in `/list`
 const CB_SPACE: &str = "sps:"; // sps:<draft>:<start of the space id>
 
 pub fn is_upload_callback(data: &str) -> bool {
@@ -35,6 +37,7 @@ pub fn is_upload_callback(data: &str) -> bool {
         CB_SLUG,
         CB_VISIBILITY,
         CB_CANCEL,
+        CB_REPLACE,
         CB_SPACE,
     ]
     .iter()
@@ -56,11 +59,13 @@ pub enum Target {
     Blocked,
     /// GitHub did not say whether the address is free, so nothing may be published.
     Unchecked,
+    /// The draft replaces a page that was chosen in `/list`, see `replaceable`.
+    Replace,
 }
 
 impl Target {
     fn is_update(self) -> bool {
-        self == Target::Update || self.is_overwrite()
+        matches!(self, Target::Update | Target::Replace) || self.is_overwrite()
     }
 
     /// Needs a warning first.
@@ -70,6 +75,9 @@ impl Target {
 }
 
 async fn target(app: &App, p: &Pending, space: &Membership) -> Result<Target> {
+    if p.page_id.is_some() {
+        return Ok(Target::Replace);
+    }
     let path = p.repo_path();
     if let Some(page) = db::page(&app.db, p.space_id, &path).await? {
         return Ok(if page.author_tg_id == p.tg_id {
@@ -96,6 +104,31 @@ async fn target(app: &App, p: &Pending, space: &Membership) -> Result<Target> {
     })
 }
 
+/// The page and its space if this person may replace the page right now, otherwise
+/// the reason why not. The page is found by its id: another one may have taken the
+/// address since.
+pub async fn replaceable(
+    app: &App,
+    page_id: Uuid,
+    tg_id: i64,
+) -> Result<std::result::Result<(Page, Membership), &'static str>> {
+    let Some(page) = db::page_by_id(&app.db, page_id).await? else {
+        return Ok(Err(texts::PAGE_GONE));
+    };
+    let Some(space) = db::membership(&app.db, page.space_id, tg_id).await? else {
+        return Ok(Err(texts::SPACE_UNAVAILABLE));
+    };
+    Ok(if !manage::can_manage(&page, &space, tg_id) {
+        Err(texts::CANNOT_REPLACE)
+    } else if space.blocked {
+        Err(texts::SPACE_BLOCKED_BUTTON)
+    } else if db::is_being_deleted(&app.db, page_id).await? {
+        Err(texts::ALREADY_DELETING)
+    } else {
+        Ok((page, space))
+    })
+}
+
 /// Two full ids do not fit into callback data, so a space is referred to by the
 /// start of its id, which is only looked up among the sender's own spaces.
 fn space_key(space: &Membership) -> String {
@@ -112,7 +145,22 @@ pub async fn on_document(
     spaces: &[Membership],
     app: &App,
 ) -> Result<()> {
-    let space = spaces.first().context("no space to publish to")?;
+    let replaced = match db::expected_replacement(&app.db, tg_id).await? {
+        None => None,
+        Some(page_id) => match replaceable(app, page_id, tg_id).await? {
+            Ok(replaced) => Some(replaced),
+            // Not a new page instead: the file was meant for that one.
+            Err(refusal) => {
+                db::forget_replacement(&app.db, tg_id, page_id).await?;
+                bot.send_message(msg.chat.id, refusal).await?;
+                return Ok(());
+            }
+        },
+    };
+    let space = match &replaced {
+        Some((_, space)) => space,
+        None => spaces.first().context("no space to publish to")?,
+    };
     let file_name = doc.file_name.as_deref();
     let mime = doc.mime_type.as_ref().map(|m| m.essence_str());
     if !page::is_html_file(file_name, mime) {
@@ -148,8 +196,17 @@ pub async fn on_document(
         .or_else(|| page::file_stem(file_name))
         .unwrap_or_else(|| texts::UNTITLED.to_string());
     let description = page::extract_description(&html);
-    let slug = page::suggest_slug(&title);
-    let unlisted_id = page::random_id(page::UNLISTED_ID_LEN);
+    let mut slug = page::suggest_slug(&title);
+    let mut unlisted_id = page::random_id(page::UNLISTED_ID_LEN);
+    if let Some((page, _)) = &replaced {
+        let name = page.path.rsplit('/').next().unwrap_or_default();
+        let place = if page.listed {
+            &mut slug
+        } else {
+            &mut unlisted_id
+        };
+        *place = name.to_string();
+    }
     let id = db::insert_pending(
         &app.db,
         &NewPending {
@@ -161,6 +218,8 @@ pub async fn on_document(
             description: description.as_deref(),
             slug: &slug,
             unlisted_id: &unlisted_id,
+            listed: replaced.as_ref().is_none_or(|(page, _)| page.listed),
+            page_id: replaced.as_ref().map(|(page, _)| page.id),
         },
         app.cfg.max_drafts_bytes,
     )
@@ -173,7 +232,9 @@ pub async fn on_document(
     };
     tracing::info!(%id, tg_id, bytes = html.len(), "upload draft created");
 
-    if spaces.len() > 1 {
+    if let Some((page, _)) = &replaced {
+        db::forget_replacement(&app.db, tg_id, page.id).await?;
+    } else if spaces.len() > 1 {
         let data = |s: &Membership| format!("{CB_SPACE}{id}:{}", space_key(s));
         bot.send_message(msg.chat.id, texts::choose_space_for(&title))
             .reply_markup(space_buttons(spaces, data))
@@ -245,6 +306,13 @@ async fn preview(
     app: &App,
     notice: Option<&str>,
 ) -> Result<(String, InlineKeyboardMarkup)> {
+    let replaced = match p.page_id {
+        None => None,
+        Some(page_id) => match replaceable(app, page_id, p.tg_id).await? {
+            Ok((page, _)) => Some(page.title),
+            Err(refusal) => return Ok((refusal.to_string(), InlineKeyboardMarkup::default())),
+        },
+    };
     let path = p.repo_path();
     let url = site::public_url(&space.pages_base_url, &path)
         .with_context(|| format!("no public URL for {path}"))?;
@@ -267,6 +335,7 @@ async fn preview(
     };
     let text = texts::preview(&texts::Preview {
         notice,
+        replaces: replaced.as_deref(),
         title: &p.title,
         description: p.description.as_deref(),
         url: &url,
@@ -284,6 +353,7 @@ async fn preview(
     if let Some(label) = publish_label {
         let action = match target {
             Target::Unchecked => CB_CHECK,
+            Target::Replace => CB_REPLACE,
             t if t.is_overwrite() => CB_OVERWRITE,
             _ => CB_PUBLISH,
         };
@@ -292,18 +362,21 @@ async fn preview(
             format!("{action}{id}"),
         )]);
     }
-    let mut second = Vec::new();
-    if p.listed {
+    // A replacement stays at the address of the page.
+    if target != Target::Replace {
+        let mut second = Vec::new();
+        if p.listed {
+            second.push(InlineKeyboardButton::callback(
+                texts::CHANGE_SLUG_BUTTON,
+                format!("{CB_SLUG}{id}"),
+            ));
+        }
         second.push(InlineKeyboardButton::callback(
-            texts::CHANGE_SLUG_BUTTON,
-            format!("{CB_SLUG}{id}"),
+            texts::visibility_button(p.listed),
+            format!("{CB_VISIBILITY}{id}"),
         ));
+        rows.push(second);
     }
-    second.push(InlineKeyboardButton::callback(
-        texts::visibility_button(p.listed),
-        format!("{CB_VISIBILITY}{id}"),
-    ));
-    rows.push(second);
     rows.push(vec![InlineKeyboardButton::callback(
         texts::CANCEL_BUTTON,
         format!("{CB_CANCEL}{id}"),
@@ -332,6 +405,28 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             .ok();
         return Ok(());
     };
+    // The draft and the page belong together: these are the only two ways to go on.
+    if let (Some(page_id), true) = (pending.page_id, prefix != CB_CANCEL) {
+        if prefix != CB_REPLACE {
+            bot.answer_callback_query(q.id.clone()).await?;
+            return Ok(());
+        }
+        return match replaceable(app, page_id, tg_id).await? {
+            Ok((_, space)) => {
+                start_publish(bot, q, pending, space, true, chat_id, message_id, app).await
+            }
+            Err(refusal) => {
+                db::delete_pending(&app.db, id).await?;
+                bot.answer_callback_query(q.id.clone())
+                    .text(refusal)
+                    .show_alert(true)
+                    .await?;
+                bot.edit_message_text(chat_id, message_id, texts::not_replaced(refusal))
+                    .await?;
+                Ok(())
+            }
+        };
+    }
     if prefix == CB_SPACE {
         return choose_space(bot, q, &pending, space_key, chat_id, message_id, app).await;
     }
@@ -458,6 +553,18 @@ async fn start_publish(
         t if t.is_overwrite() && !warned => Some(texts::ADDRESS_TAKEN_NOW),
         _ => None,
     };
+    let adds_a_page = matches!(target, Target::New | Target::OverwriteUnknown);
+    let max_pages = app.cfg.max_pages_per_space;
+    if refusal.is_none()
+        && adds_a_page
+        && db::count_pages(&app.db, space.space_id, None).await? >= i64::from(max_pages)
+    {
+        bot.answer_callback_query(q.id.clone())
+            .text(texts::too_many_pages(max_pages))
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    }
     if let Some(refusal) = refusal {
         bot.answer_callback_query(q.id.clone())
             .text(refusal)
@@ -526,6 +633,12 @@ async fn run_publish(
             .ok();
         return None;
     }
+    if e.is::<PageGone>() {
+        let text = texts::not_replaced(texts::PAGE_NOT_IN_REPO);
+        bot.edit_message_text(chat_id, message_id, text).await.ok();
+        db::delete_pending(&app.db, pending.id).await.ok();
+        return None;
+    }
     // Give the buttons back so the user can retry.
     let notice = match e.downcast_ref::<AddressTaken>() {
         Some(_) => texts::ADDRESS_TAKEN_NOW,
@@ -565,6 +678,10 @@ async fn publish(
     let url = site::public_url(&space.pages_base_url, &path)
         .with_context(|| format!("no public URL for {path}"))?;
     let existing = db::page(&app.db, p.space_id, &path).await?;
+    // Checking the owner's rights took time. The page may be gone, or be another one.
+    if p.page_id.is_some() && p.page_id != existing.as_ref().map(|page| page.id) {
+        return Err(PageGone.into());
+    }
     let action = if target.is_update() {
         "update"
     } else {
@@ -618,6 +735,7 @@ async fn publish(
                 body: &body,
                 // The last look, on the commit that ours goes on top of.
                 new_dir: (target == Target::New).then_some(path.as_str()),
+                existing_dir: (target == Target::Replace).then_some(path.as_str()),
                 files: vec![
                     FileChange {
                         path: format!("{path}/index.html"),

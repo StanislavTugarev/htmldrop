@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM replacements WHERE created_at <= now() - $1::text::interval",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e8ad546a3bfddc700e9ee1b8d82f1ca2518f894d08f7c8390ed0587c6bae0923"
+}

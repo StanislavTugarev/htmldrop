@@ -10,6 +10,7 @@ use site::escape_html as esc;
 use crate::db::{Membership, Person, PersonalData};
 use crate::github::RepoVisibility;
 use crate::page::{FileProblem, SlugProblem, Warning};
+use crate::sync::Report;
 use crate::upload::Target;
 
 // --- General -------------------------------------------------------------
@@ -255,6 +256,8 @@ pub fn slug_problem(p: &SlugProblem) -> String {
 /// Everything the preview message shows about a draft.
 pub struct Preview<'a> {
     pub notice: Option<&'a str>,
+    /// Title of the page that the draft replaces.
+    pub replaces: Option<&'a str>,
     pub title: &'a str,
     pub description: Option<&'a str>,
     pub url: &'a str,
@@ -272,6 +275,14 @@ pub fn preview(p: &Preview) -> String {
     if let Some(notice) = p.notice {
         text.push_str(notice);
         text.push_str("\n\n");
+    }
+    if let Some(old) = p.replaces {
+        text.push_str(&format!(
+            "🔁 <b>This replaces the page “{}”</b>\n{}\n\nThe previous version stays in the \
+             repository's git history.\n\nNew version:\n",
+            esc(old),
+            esc(p.url)
+        ));
     }
     text.push_str(&format!("📄 <b>{}</b>\n", esc(p.title)));
     match p.description {
@@ -304,7 +315,7 @@ pub fn preview(p: &Preview) -> String {
         ),
     }
     match p.target {
-        Target::New => {}
+        Target::New | Target::Replace => {}
         Target::Update => {
             text.push_str("\nℹ️ You already have a page at this address. It will be updated.")
         }
@@ -333,6 +344,7 @@ pub fn publish_button(target: Target) -> Option<&'static str> {
         Target::Update => Some("Update existing"),
         Target::Overwrite | Target::OverwriteUnknown => Some("Overwrite"),
         Target::Unchecked => Some("Check again"),
+        Target::Replace => Some("Replace the page"),
         Target::Blocked => None,
     }
 }
@@ -377,6 +389,10 @@ pub const ADDRESS_UNCHECKED: &str =
 
 pub fn rate_limited(limit: u32) -> String {
     format!("At most {limit} publications per hour. Please try again later.")
+}
+
+pub fn too_many_pages(limit: u32) -> String {
+    format!("The space has {limit} pages, which is the limit. Delete one first: /list.")
 }
 
 pub fn publishing(title: &str) -> String {
@@ -471,6 +487,81 @@ pub fn pages_line(
 
 pub fn open_numbered_button(number: i64) -> String {
     format!("Open {number}")
+}
+
+pub fn replace_numbered_button(number: i64) -> String {
+    format!("Replace {number}")
+}
+
+pub fn ask_for_replacement(title: &str) -> String {
+    format!(
+        "Send me the new .html file for “{}” within 15 minutes. The address stays the same. I will \
+         show a preview before anything changes.",
+        esc(title)
+    )
+}
+
+pub const REPLACE_CANCELLED: &str = "OK, the page stays as it is.";
+pub const CANNOT_REPLACE: &str = "Only the page's author or the space owner can replace it.";
+pub const PAGE_NOT_IN_REPO: &str = "This page is not in the repository anymore.";
+
+/// `reason` is one of the texts above, without HTML.
+pub fn not_replaced(reason: &str) -> String {
+    format!("❌ {reason} Nothing was published.")
+}
+
+// --- Comparing the list with the repository ------------------------------
+
+pub const SYNC_FAILED: &str =
+    "⚠️ I could not compare the list with the repository: GitHub did not \
+     answer. The list may be out of date.";
+pub const SYNCING: &str = "⏳ Comparing with the repository…";
+pub const SYNC_NOTHING: &str = "The list already matches the repository.";
+pub const SYNC_KEPT: &str = "OK, the list stays as it is.";
+pub const SYNC_KEEP_BUTTON: &str = "Keep them";
+pub const SHOW_LIST_BUTTON: &str = "Show the list";
+
+pub fn sync_remove_button(pages: usize) -> String {
+    format!("Remove {pages} from the list")
+}
+
+pub fn synced(space: &str, r: &Report) -> String {
+    let mut parts = Vec::new();
+    for (n, what) in [
+        (r.done.added, "added"),
+        (r.done.removed, "removed"),
+        (r.done.renamed, "renamed"),
+        (
+            r.skipped,
+            "skipped (the folder's name cannot be an address)",
+        ),
+    ] {
+        if n > 0 {
+            parts.push(format!("{what}: {n}"));
+        }
+    }
+    let mut text = format!("🔄 <b>{}</b>, compared with the repository", esc(space));
+    if !parts.is_empty() {
+        text.push_str(&format!(" — {}", parts.join(", ")));
+    }
+    text.push('.');
+    if r.over_limit > 0 {
+        text.push_str(&format!(
+            "\n\n⚠️ Not added: {}. The space has reached its limit of pages.",
+            r.over_limit
+        ));
+    }
+    if r.ask_to_remove > 0 {
+        text.push_str(&format!(
+            "\n\n⚠️ {} pages of the list are not in the repository anymore. That is most of the list, \
+             so I have not removed them. Should I? Files in the repository are not touched either way.",
+            r.ask_to_remove
+        ));
+    }
+    if r.unread {
+        text.push_str("\n\nThere is more to read. Open /list again in a minute.");
+    }
+    text
 }
 
 pub fn delete_numbered_button(number: i64) -> String {
@@ -730,6 +821,38 @@ pub fn spaces(spaces: &[Membership], can_connect: bool) -> String {
 }
 
 /// Button text: plain text, not HTML.
+pub fn leave_button(repo: &str) -> String {
+    format!("Leave {repo}")
+}
+
+pub const LEAVE_CONFIRM_BUTTON: &str = "Yes, leave";
+pub const LEFT: &str = "You have left the space.";
+
+pub fn leave_confirm(repo: &str, pages: i64) -> String {
+    let pages = match pages {
+        0 => String::new(),
+        n => format!(
+            "\n\n⚠️ Your pages there: {n}. They stay online, and only the owner will be able to \
+             change them. To take them down, delete them first: /list."
+        ),
+    };
+    format!(
+        "Leave <b>{}</b>? You will not be able to publish there until the owner invites you again. \
+         Your drafts for this space will be deleted.{pages}",
+        esc(repo)
+    )
+}
+
+/// To the owner.
+pub fn member_left(name: &str, space: &str) -> String {
+    format!(
+        "{} has left <b>{}</b>. Their pages stay online.",
+        esc(name),
+        esc(space)
+    )
+}
+
+/// Button text: plain text, not HTML.
 pub fn disconnect_button(repo: &str) -> String {
     format!("Disconnect {repo}")
 }
@@ -944,7 +1067,7 @@ pub fn privacy() -> String {
     format!(
         "<b>What I store</b>\n\
          • your Telegram ID, name and username\n\
-         • your spaces and their members, pages (title, address, author) and a log of publications\n\
+         • your spaces and their members, pages (title, address, author) and a log of publications. Pages also come from the connected repository, if they were created there without me\n\
          • the ID of the GitHub account that you connected\n\
          • a file that you sent, until you publish it or for about an hour\n\n\
          I do not store other messages, GitHub passwords or tokens. Published pages are in the \
@@ -1179,6 +1302,10 @@ mod tests {
             space_lost_admin(evil),
             web_nothing_to_connect(&[(evil.into(), true)], "https://x").1,
             member_joined(evil, evil),
+            member_left(evil, evil),
+            leave_confirm(evil, 1),
+            ask_for_replacement(evil),
+            synced(evil, &Report::default()),
             remove_member_confirm(evil, evil),
             members_line(evil, false),
             publish_cancelled(evil),
@@ -1225,6 +1352,7 @@ mod tests {
         let text = |repo_visibility| {
             preview(&Preview {
                 notice: None,
+                replaces: None,
                 title: "T",
                 description: None,
                 url: "https://o.github.io/r/p/x/",
@@ -1246,6 +1374,7 @@ mod tests {
     fn preview_mentions_target_and_warnings() {
         let p = Preview {
             notice: Some(PUBLISH_FAILED),
+            replaces: None,
             title: "T",
             description: None,
             url: "https://o.github.io/r/t/",

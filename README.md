@@ -21,9 +21,9 @@ Your pages live in your own repository, called a **space**. The bot only adds co
 
 | Command | What it does | Who can use it |
 |---|---|---|
-| `/list` | published pages, with buttons to open and delete | members see their own pages, the owner sees all |
+| `/list` | published pages, with buttons to open, replace and delete | members see their own pages, the owner sees all |
 | `/delete <address>` | delete a page | the page's author and the owner |
-| `/spaces` | your spaces; the owner can disconnect one here | members |
+| `/spaces` | your spaces; the owner can disconnect one here, a member can leave | members |
 | `/invite`, `/invite 5` | an invite link for one person or for five, valid for 7 days | the owner |
 | `/members` | list and remove members | the owner |
 | `/connect` | connect your GitHub repository | people listed in `SPACE_CREATORS` |
@@ -31,15 +31,16 @@ Your pages live in your own repository, called a **space**. The bot only adds co
 | `/forget_me` | delete your data from the bot, with your spaces | everyone |
 | `/help` | what the bot can do | members |
 
-To replace a page, send a new file and choose the same address.
+To replace a page, press **Replace** in `/list` and send the new file. The address stays the same.
 
 ## Good to know
 
 - **Unlisted is not private.** An unlisted page has a hard-to-guess address and is not in the navigator, but in a public repository it is visible in the file list and in the pull requests.
 - **Deleted is not erased.** A deleted page disappears from the site and stays in the git history.
+- **The list follows the repository.** When the owner opens `/list`, the bot compares it with the repository, at most once an hour: pages added, renamed or removed there by hand are added, renamed or removed in the list. The bot only reads the repository for this. If most of the list would disappear, it asks first.
 - **Search engines** are asked not to index the pages: the bot adds a `noindex` tag if a page has no `robots` tag of its own. Nothing else in the file is changed.
 - **Authors are not published.** Telegram ids and names are kept in the bot's database, never in the repository. [`PRIVACY.md`](PRIVACY.md) says what the hosted bot stores and how to delete it.
-- **There are limits**, by default: 20 publications and 5 `/connect` per hour for a person, 5 connected spaces, 50 members in a space, 5 files waiting to be published.
+- **There are limits**, by default: 20 publications and 5 `/connect` per hour for a person, 5 connected spaces, 50 members and 500 pages in a space, 5 files waiting to be published.
 
 ## Getting started
 

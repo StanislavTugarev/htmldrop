@@ -12,8 +12,10 @@ use crate::db::{self, Deploy, Membership, NewPublication, Page};
 use crate::deploy;
 use crate::github::{self, Change, FileChange};
 use crate::page::random_id;
+use crate::sync;
 use crate::telegram::{tg_id, App, Tg};
 use crate::texts;
+use crate::upload;
 
 // Callback data. Payloads are ids only; every press re-reads the page and the
 // sender's role.
@@ -21,17 +23,26 @@ const CB_LIST: &str = "lst:"; // lst:<space>:<offset>: show a part of the list
 const CB_ASK: &str = "dla:"; // dla:<page>: ask to confirm deletion
 const CB_CONFIRM: &str = "dly:"; // dly:<page>: confirmed deletion
 const CB_CANCEL: &str = "dlc:"; // dlc:<page>: keep the page
+const CB_REPLACE: &str = "rpl:"; // rpl:<page>: the next file replaces the page
+const CB_REPLACE_CANCEL: &str = "rpc:"; // rpc:<page>: do not wait for the file
 
 const LIST_PAGE_SIZE: i64 = 10;
 
 pub fn is_manage_callback(data: &str) -> bool {
-    [CB_LIST, CB_ASK, CB_CONFIRM, CB_CANCEL]
-        .iter()
-        .any(|p| data.starts_with(p))
+    [
+        CB_LIST,
+        CB_ASK,
+        CB_CONFIRM,
+        CB_CANCEL,
+        CB_REPLACE,
+        CB_REPLACE_CANCEL,
+    ]
+    .iter()
+    .any(|p| data.starts_with(p))
 }
 
-/// The author can delete their own page, the space owner any page.
-fn can_delete(page: &Page, space: &Membership, tg_id: i64) -> bool {
+/// The author can delete and replace their own page, the space owner any page.
+pub fn can_manage(page: &Page, space: &Membership, tg_id: i64) -> bool {
     space.is_owner() || page.author_tg_id == tg_id
 }
 
@@ -62,7 +73,7 @@ pub async fn on_list(
     bot.send_message(chat_id, text)
         .reply_markup(keyboard)
         .await?;
-    Ok(())
+    sync::after_list(bot, chat_id, space, app).await
 }
 
 async fn list_view(
@@ -102,6 +113,10 @@ async fn list_view(
         ));
         rows.push(vec![
             url_button(texts::open_numbered_button(number), &url)?,
+            InlineKeyboardButton::callback(
+                texts::replace_numbered_button(number),
+                format!("{CB_REPLACE}{}", page.id),
+            ),
             InlineKeyboardButton::callback(
                 texts::delete_numbered_button(number),
                 format!("{CB_ASK}{}", page.id),
@@ -147,7 +162,7 @@ pub async fn on_delete_command(
         }
         // Someone else's page gets the same answer as a missing one, so that
         // members cannot probe for unlisted ids.
-        if let Some(page) = page.filter(|p| can_delete(p, space, tg_id)) {
+        if let Some(page) = page.filter(|p| can_manage(p, space, tg_id)) {
             found.push((page, space));
         }
     }
@@ -235,15 +250,45 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             alert(texts::SPACE_UNAVAILABLE).await?;
             return Ok(());
         };
+        let offset = offset.parse()?;
         bot.answer_callback_query(q.id.clone()).await?;
-        let (text, keyboard) = list_view(&space, tg_id, offset.parse()?, app).await?;
+        let (text, keyboard) = list_view(&space, tg_id, offset, app).await?;
         bot.edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
             .await?;
+        if offset == 0 {
+            sync::after_list(bot, chat_id, &space, app).await?;
+        }
         return Ok(());
     }
 
     let page_id: Uuid = payload.parse().context("malformed page id in callback")?;
+    if prefix == CB_REPLACE_CANCEL {
+        db::forget_replacement(&app.db, tg_id, page_id).await?;
+        bot.answer_callback_query(q.id.clone()).await?;
+        bot.edit_message_text(chat_id, message_id, texts::REPLACE_CANCELLED)
+            .await?;
+        return Ok(());
+    }
+    if prefix == CB_REPLACE {
+        let page = match upload::replaceable(app, page_id, tg_id).await? {
+            Ok((page, _)) => page,
+            Err(refusal) => {
+                alert(refusal).await?;
+                return Ok(());
+            }
+        };
+        db::expect_replacement(&app.db, tg_id, page.id).await?;
+        bot.answer_callback_query(q.id.clone()).await?;
+        let cancel = InlineKeyboardButton::callback(
+            texts::CANCEL_BUTTON,
+            format!("{CB_REPLACE_CANCEL}{}", page.id),
+        );
+        bot.send_message(chat_id, texts::ask_for_replacement(&page.title))
+            .reply_markup(InlineKeyboardMarkup::new([[cancel]]))
+            .await?;
+        return Ok(());
+    }
     let Some(page) = db::page_by_id(&app.db, page_id).await? else {
         alert(texts::PAGE_GONE).await?;
         // A list or a notification keeps its other buttons.
@@ -255,7 +300,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         return Ok(());
     };
     let space = db::membership(&app.db, page.space_id, tg_id).await?;
-    let Some(space) = space.filter(|s| can_delete(&page, s, tg_id)) else {
+    let Some(space) = space.filter(|s| can_manage(&page, s, tg_id)) else {
         alert(texts::CANNOT_DELETE).await?;
         return Ok(());
     };
@@ -381,6 +426,7 @@ async fn delete_page(
             title: &format!("Delete: {}", page.title),
             body: &format!("Deleted via htmldrop\n\nPath: `{}`", page.path),
             new_dir: None,
+            existing_dir: None,
             files: files
                 .into_iter()
                 .map(|path| FileChange {
@@ -634,6 +680,8 @@ mod tests {
 
         // The owner sees everything with the author's name, ten per message.
         let space = w.space(w.owner).await;
+        // Comparing with the repository would mix its messages in.
+        assert!(db::claim_sync(&w.app.db, space.space_id).await.unwrap());
         on_list(&bot, ChatId(1), &space, w.owner, &w.app)
             .await
             .unwrap();
@@ -643,17 +691,17 @@ mod tests {
         assert!(text.contains("Hidden</a> (unlisted) — Author"), "{text}");
         assert!(text.contains("Page &lt;10&gt;"), "{text}");
         let buttons = button_data(&body);
-        assert_eq!(buttons.len(), 10 * 2 + 1);
+        assert_eq!(buttons.len(), 10 * 3 + 1);
         assert!(buttons[0].ends_with("/p/abcdefghij/"), "{}", buttons[0]);
 
         // "Next" shows the remaining two and offers only the way back.
-        on_callback(&bot, &press(w.owner, &buttons[20]), &buttons[20], &w.app)
+        on_callback(&bot, &press(w.owner, &buttons[30]), &buttons[30], &w.app)
             .await
             .unwrap();
         let calls = take(&sent);
         assert_eq!(calls[1].0, "EditMessageText");
         assert!(calls[1].1["text"].as_str().unwrap().contains("\n12. "));
-        assert_eq!(button_data(&calls[1].1).len(), 2 * 2 + 1);
+        assert_eq!(button_data(&calls[1].1).len(), 2 * 3 + 1);
 
         // The author's own list does not repeat their name.
         let space = w.space(w.author).await;

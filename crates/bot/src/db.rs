@@ -45,6 +45,7 @@ pub async fn refresh_user(
 }
 
 /// A space as seen by one of its members.
+#[derive(Clone)]
 pub struct Membership {
     pub space_id: Uuid,
     pub role: String,
@@ -307,6 +308,41 @@ pub async fn remove_member(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<
     Ok(res.rows_affected() == 1)
 }
 
+/// A member leaves the space, with their drafts and the page they were going to
+/// replace. A publication that has started goes on. Returns false if they are not a
+/// member; owners cannot leave.
+pub async fn leave_space(pool: &PgPool, space_id: Uuid, tg_id: i64) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let left = sqlx::query!(
+        "DELETE FROM memberships WHERE space_id = $1 AND tg_id = $2 AND role = 'member'",
+        space_id,
+        tg_id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if left {
+        sqlx::query!(
+            "DELETE FROM pending_uploads WHERE space_id = $1 AND tg_id = $2 AND NOT publishing",
+            space_id,
+            tg_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            r#"DELETE FROM replacements r USING pages p
+               WHERE p.id = r.page_id AND p.space_id = $1 AND r.tg_id = $2"#,
+            space_id,
+            tg_id
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(left)
+}
+
 /// Interval after which an upload draft is considered stale.
 const PENDING_TTL: &str = "1 hour";
 
@@ -324,6 +360,8 @@ pub struct Pending {
     pub listed: bool,
     pub chat_id: Option<i64>,
     pub message_id: Option<i32>,
+    /// The page to replace. The address is that of the page and cannot be changed.
+    pub page_id: Option<Uuid>,
 }
 
 impl Pending {
@@ -346,6 +384,8 @@ pub struct NewPending<'a> {
     pub description: Option<&'a str>,
     pub slug: &'a str,
     pub unlisted_id: &'a str,
+    pub listed: bool,
+    pub page_id: Option<Uuid>,
 }
 
 /// Drafts one person can have. A new one pushes out the oldest.
@@ -383,8 +423,9 @@ pub async fn insert_pending(
     let id = Uuid::new_v4();
     sqlx::query!(
         r#"INSERT INTO pending_uploads
-             (id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
+             (id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,
+              listed, page_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
         id,
         p.tg_id,
         p.space_id,
@@ -393,7 +434,9 @@ pub async fn insert_pending(
         p.title,
         p.description,
         p.slug,
-        p.unlisted_id
+        p.unlisted_id,
+        p.listed,
+        p.page_id
     )
     .execute(&mut *tx)
     .await?;
@@ -423,7 +466,7 @@ pub async fn pending(pool: &PgPool, id: Uuid, tg_id: i64) -> Result<Option<Pendi
     let row = sqlx::query_as!(
         Pending,
         r#"SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,
-                  listed, chat_id, message_id
+                  listed, chat_id, message_id, page_id
            FROM pending_uploads
            WHERE id = $1 AND tg_id = $2 AND created_at > now() - $3::text::interval"#,
         id,
@@ -440,7 +483,7 @@ pub async fn pending_awaiting_slug(pool: &PgPool, tg_id: i64) -> Result<Option<P
     let row = sqlx::query_as!(
         Pending,
         r#"SELECT id, tg_id, space_id, html, file_name, title, description, slug, unlisted_id,
-                  listed, chat_id, message_id
+                  listed, chat_id, message_id, page_id
            FROM pending_uploads
            WHERE tg_id = $1 AND awaiting_slug AND NOT publishing
              AND created_at > now() - $2::text::interval
@@ -541,7 +584,66 @@ pub async fn cleanup_pending(pool: &PgPool) -> Result<u64> {
     )
     .execute(pool)
     .await?;
+    sqlx::query!(
+        "DELETE FROM replacements WHERE created_at <= now() - $1::text::interval",
+        REPLACEMENT_TTL
+    )
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected())
+}
+
+// --- Replacing a page -------------------------------------------------------
+
+/// How long the bot waits for the file after "Replace".
+const REPLACEMENT_TTL: &str = "15 minutes";
+
+/// The next file from this person replaces the page. One page at a time.
+pub async fn expect_replacement(pool: &PgPool, tg_id: i64, page_id: Uuid) -> Result<()> {
+    sqlx::query!(
+        r#"INSERT INTO replacements (tg_id, page_id) VALUES ($1, $2)
+           ON CONFLICT (tg_id) DO UPDATE SET page_id = EXCLUDED.page_id, created_at = now()"#,
+        tg_id,
+        page_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn expected_replacement(pool: &PgPool, tg_id: i64) -> Result<Option<Uuid>> {
+    let page_id = sqlx::query_scalar!(
+        r#"SELECT page_id FROM replacements
+           WHERE tg_id = $1 AND created_at > now() - $2::text::interval"#,
+        tg_id,
+        REPLACEMENT_TTL
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(page_id)
+}
+
+/// The person may be replacing another page by now; that one is left alone.
+pub async fn forget_replacement(pool: &PgPool, tg_id: i64, page_id: Uuid) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM replacements WHERE tg_id = $1 AND page_id = $2",
+        tg_id,
+        page_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn is_being_deleted(pool: &PgPool, page_id: Uuid) -> Result<bool> {
+    let deleting = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM pages WHERE id = $1
+                          AND deleting_since > now() - interval '5 minutes') AS "deleting!""#,
+        page_id
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(deleting)
 }
 
 /// A published page with its author's display data.
@@ -1448,6 +1550,188 @@ pub async fn disconnect_former_admin(pool: &PgPool, space: &Membership) -> Resul
     Ok(res.rows_affected() == 1)
 }
 
+// --- Comparing the list of pages with the repository -------------------------
+
+/// Whether the pages of the space may be compared now. If so, the next time is in a
+/// minute at the earliest; `apply_sync` puts it off for an hour if everything is done.
+pub async fn claim_sync(pool: &PgPool, space_id: Uuid) -> Result<bool> {
+    let res = sqlx::query!(
+        r#"UPDATE spaces SET next_sync_at = now() + interval '1 minute'
+           WHERE id = $1 AND (next_sync_at IS NULL OR next_sync_at <= now())"#,
+        space_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub struct KnownPage {
+    pub path: String,
+    pub meta_sha: Option<String>,
+}
+
+pub async fn known_pages(pool: &PgPool, space_id: Uuid) -> Result<Vec<KnownPage>> {
+    let rows = sqlx::query_as!(
+        KnownPage,
+        "SELECT path, meta_sha FROM pages WHERE space_id = $1 ORDER BY path",
+        space_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Addresses where something is being published or deleted, or was in the last 15
+/// minutes: what GitHub says about them may be older than what the database says.
+/// Rows older than a day are left by a crash, nobody finishes them.
+pub async fn busy_paths(
+    db: impl sqlx::PgExecutor<'_>,
+    space_id: Uuid,
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar!(
+        r#"SELECT path AS "path!" FROM publications
+           WHERE space_id = $1
+             AND (created_at > now() - interval '15 minutes'
+                  OR (status IN ('started', 'merged')
+                      AND created_at > now() - interval '24 hours'))
+           UNION
+           SELECT path FROM pages
+           WHERE space_id = $1 AND deleting_since > now() - interval '5 minutes'
+           UNION
+           SELECT CASE WHEN listed THEN 'pages/' || slug ELSE 'p/' || unlisted_id END
+           FROM pending_uploads WHERE space_id = $1 AND publishing"#,
+        space_id
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// A page found in the repository.
+pub struct FoundPage {
+    pub path: String,
+    pub title: String,
+    pub meta_sha: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// What to change in the list of pages after reading the repository.
+pub struct Sync {
+    /// Before the repository was read.
+    pub started: DateTime<Utc>,
+    pub add: Vec<FoundPage>,
+    /// Paths of pages that are not in the repository.
+    pub remove: Vec<String>,
+    /// Pages with another `meta.json`: path, title if it could be read, hash.
+    pub update: Vec<(String, Option<String>, Option<String>)>,
+    /// Everything was read, so there is nothing to do for an hour.
+    pub done: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Synced {
+    pub added: usize,
+    pub removed: usize,
+    pub renamed: usize,
+}
+
+/// Changes the list of pages. The author of a page is who published it, as far as the
+/// log of publications goes back; otherwise the owner of the space.
+pub async fn apply_sync(pool: &PgPool, space: &Membership, sync: &Sync) -> Result<Synced> {
+    let mut tx = pool.begin().await?;
+    let owner = sqlx::query_scalar!(
+        "SELECT owner_tg_id FROM spaces WHERE id = $1 AND repo_id = $2 FOR UPDATE",
+        space.space_id,
+        space.repo_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .context("the space is gone")?;
+    // Again: something may have started while GitHub was answering.
+    let busy = busy_paths(&mut *tx, space.space_id).await?;
+    let mut done = Synced::default();
+
+    let removed = sqlx::query!(
+        r#"DELETE FROM pages
+           WHERE space_id = $1 AND path = ANY($2) AND path <> ALL($3) AND updated_at < $4"#,
+        space.space_id,
+        &sync.remove,
+        &busy,
+        sync.started
+    )
+    .execute(&mut *tx)
+    .await?;
+    done.removed = removed.rows_affected() as usize;
+
+    for (path, title, meta_sha) in &sync.update {
+        if busy.contains(path) {
+            continue;
+        }
+        let renamed = sqlx::query_scalar!(
+            r#"UPDATE pages p SET title = COALESCE($3, prev.title), meta_sha = $4
+               FROM pages prev
+               WHERE prev.id = p.id AND p.space_id = $1 AND p.path = $2
+               RETURNING p.title <> prev.title AS "renamed!""#,
+            space.space_id,
+            path,
+            title.as_deref(),
+            meta_sha.as_deref()
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        done.renamed += usize::from(renamed == Some(true));
+    }
+
+    for page in &sync.add {
+        if busy.contains(&page.path) {
+            continue;
+        }
+        // Since the last deletion: before it, that was another page.
+        let author = sqlx::query_scalar!(
+            r#"SELECT tg_id FROM publications p
+               WHERE space_id = $1 AND path = $2 AND action <> 'delete'
+                 AND status NOT IN ('started', 'failed')
+                 AND NOT EXISTS (
+                   SELECT 1 FROM publications d
+                   WHERE d.space_id = $1 AND d.path = $2 AND d.action = 'delete'
+                     AND d.status NOT IN ('started', 'failed') AND d.created_at > p.created_at)
+               ORDER BY created_at LIMIT 1"#,
+            space.space_id,
+            page.path
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let added = sqlx::query!(
+            r#"INSERT INTO pages
+                 (space_id, path, listed, title, meta_sha, author_tg_id, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               ON CONFLICT (space_id, path) DO NOTHING"#,
+            space.space_id,
+            page.path,
+            page.path.starts_with("pages/"),
+            page.title,
+            page.meta_sha,
+            author.unwrap_or(owner),
+            page.created_at,
+            page.updated_at
+        )
+        .execute(&mut *tx)
+        .await?;
+        done.added += added.rows_affected() as usize;
+    }
+
+    if sync.done {
+        sqlx::query!(
+            "UPDATE spaces SET next_sync_at = now() + interval '1 hour' WHERE id = $1",
+            space.space_id
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(done)
+}
+
 // --- Blocks -----------------------------------------------------------------
 
 /// What the bot's administrator blocks.
@@ -1911,6 +2195,8 @@ pub mod tests {
             description: None,
             slug,
             unlisted_id: "abcdefghij",
+            listed: true,
+            page_id: None,
         };
         let id = insert_pending(&pool, &new("first"), u64::MAX)
             .await

@@ -89,6 +89,18 @@ pub fn extract_description(html: &str) -> Option<String> {
     Some(truncate_words(&text, DESCRIPTION_MAX_CHARS))
 }
 
+/// A title from a `meta.json`, which anybody may have written: the same rules as for a
+/// title from HTML, except that it has no entities.
+pub fn clean_title(title: &str) -> Option<String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then(|| truncate_words(&title, TITLE_MAX_CHARS))
+}
+
+/// Whether a folder in the repository has a name that could be published to.
+pub fn is_valid_address(name: &str) -> bool {
+    normalize_manual_slug(name).is_ok_and(|slug| slug == name)
+}
+
 /// File name without its extension, for pages without a `<title>`.
 pub fn file_stem(file_name: &str) -> Option<String> {
     let stem = match file_name.rsplit_once('.') {
@@ -456,6 +468,33 @@ mod tests {
         let d = extract_description(&html).unwrap();
         assert!(d.chars().count() <= DESCRIPTION_MAX_CHARS);
         assert!(d.ends_with("word…"), "{d}");
+    }
+
+    #[test]
+    fn titles_and_addresses_from_a_repository() {
+        assert_eq!(clean_title(" a \n\t b&amp; ").as_deref(), Some("a b&amp;"));
+        assert_eq!(clean_title(" \n"), None);
+        let long = clean_title(&"word ".repeat(100)).unwrap();
+        assert!(long.chars().count() <= TITLE_MAX_CHARS);
+
+        for name in ["trip", "a1-b2", "0123456789"] {
+            assert!(is_valid_address(name), "{name}");
+        }
+        for name in [
+            "",
+            "p",
+            "Trip",
+            "a--b",
+            "-a",
+            "поездка",
+            "a b",
+            "<b>",
+            "a.b",
+            "..",
+        ] {
+            assert!(!is_valid_address(name), "{name}");
+        }
+        assert!(!is_valid_address(&"a".repeat(SLUG_MAX_LEN + 1)));
     }
 
     #[test]
