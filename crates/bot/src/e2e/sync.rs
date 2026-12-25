@@ -815,6 +815,19 @@ async fn pages_are_found_when_a_repository_is_connected() {
     // Nothing there, nothing to say.
     t.olga.connect(&mut browser).await;
     t.olga.expect("<b>olga/blog</b> is connected").await;
+    for _ in 0..500 {
+        let compared: bool = sqlx::query_scalar(
+            "SELECT next_sync_at IS NOT NULL AND syncing_until IS NULL
+             FROM spaces WHERE github_repo = 'blog'",
+        )
+        .fetch_one(&t.db.pool)
+        .await
+        .unwrap();
+        if compared {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     t.silence().await;
 
     for name in ["a", "b", "c", "d"] {
@@ -874,6 +887,9 @@ async fn pages_are_found_when_a_repository_is_connected() {
         .await;
     t.olga.press("Remove 4 from the list");
     t.olga.expect("removed: 4").await;
+    // The question and the removal. The first connection has added nothing to these.
+    let log = t.world.lock().log[&t.olga.id].join("\n");
+    assert_eq!(log.matches("pages in the repository: 0.").count(), 2);
     t.stop().await;
 }
 
