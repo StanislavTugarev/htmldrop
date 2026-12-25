@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM replacements WHERE tg_id = $1 AND page_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bd58b3947b5e8c4c265c98c3215856dde6b9a92aee173c001a3a3c07db4ad0bd"
+}

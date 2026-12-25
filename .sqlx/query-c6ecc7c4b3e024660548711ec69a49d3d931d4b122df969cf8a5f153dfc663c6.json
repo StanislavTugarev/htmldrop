@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM replacements r USING pages p\n               WHERE p.id = r.page_id AND p.space_id = $1 AND r.tg_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c6ecc7c4b3e024660548711ec69a49d3d931d4b122df969cf8a5f153dfc663c6"
+}

@@ -1,10 +1,11 @@
 //! GitHub access: picking a client for a space and committing files through a
 //! pull request that is merged right away.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use axum::http::{header::ACCEPT, StatusCode};
+use axum::http::{header::ACCEPT, HeaderMap, HeaderValue, StatusCode};
 use octocrab::{
     DefaultOctocrabBuilderConfig, NoAuth, NoSvc, NotLayerReady, Octocrab, OctocrabBuilder,
 };
@@ -445,26 +446,105 @@ pub async fn files_under(gh: &Octocrab, space: &Membership, dir: &str) -> Result
     files_at(gh, &repo, BASE_BRANCH, dir).await
 }
 
-/// The same for any branch or commit. An error never looks like an empty answer.
-async fn files_at(gh: &Octocrab, repo: &str, git_ref: &str, dir: &str) -> Result<Vec<String>> {
-    #[derive(Deserialize)]
-    struct Tree {
-        tree: Vec<Entry>,
-        truncated: bool,
+#[derive(Deserialize)]
+struct Tree {
+    tree: Vec<TreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct TreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    size: u64,
+}
+
+async fn tree(gh: &Octocrab, repo: &str, git_ref: &str) -> Result<Tree> {
+    gh.get(
+        format!("{repo}/git/trees/{git_ref}"),
+        Some(&[("recursive", "1")]),
+    )
+    .await
+    .context("listing repository files")
+}
+
+/// A `meta.json` in the repository.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetaFile {
+    pub sha: String,
+    pub size: u64,
+}
+
+/// Folders with an `index.html` right inside `pages/` and `p/`: repository path →
+/// its `meta.json`.
+pub struct RepoPages {
+    pub pages: BTreeMap<String, Option<MetaFile>>,
+    /// False if GitHub has not listed all files: something may be missing.
+    pub complete: bool,
+}
+
+/// Reads which pages `main` has. The names of the folders can be anything.
+pub async fn repo_pages(gh: &Octocrab, space: &Membership) -> Result<RepoPages> {
+    let repo = format!("/repos/{}/{}", space.github_owner, space.github_repo);
+    let tree = tree(gh, &repo, BASE_BRANCH).await?;
+    let (mut pages, mut metas) = (BTreeMap::new(), BTreeMap::new());
+    for e in tree.tree {
+        // The site generator skips symlinks.
+        if e.kind != "blob" || e.mode == "120000" {
+            continue;
+        }
+        let parts: Vec<_> = e.path.split('/').collect();
+        let &[kind @ ("pages" | "p"), name, file] = &parts[..] else {
+            continue;
+        };
+        let path = format!("{kind}/{name}");
+        match file {
+            "index.html" => {
+                pages.insert(path, None);
+            }
+            "meta.json" => {
+                let (sha, size) = (e.sha, e.size);
+                metas.insert(path, MetaFile { sha, size });
+            }
+            _ => {}
+        }
     }
-    #[derive(Deserialize)]
-    struct Entry {
-        path: String,
-        #[serde(rename = "type")]
-        kind: String,
+    for (path, meta) in &mut pages {
+        *meta = metas.remove(path);
     }
-    let tree: Tree = gh
-        .get(
-            format!("{repo}/git/trees/{git_ref}"),
-            Some(&[("recursive", "1")]),
-        )
+    Ok(RepoPages {
+        pages,
+        complete: !tree.truncated,
+    })
+}
+
+/// Reads and parses a `meta.json`. `None` if it is broken.
+pub async fn read_meta(gh: &Octocrab, space: &Membership, sha: &str) -> Result<Option<site::Meta>> {
+    let (owner, repo) = (&space.github_owner, &space.github_repo);
+    let raw = HeaderValue::from_static("application/vnd.github.raw+json");
+    let headers = HeaderMap::from_iter([(ACCEPT, raw)]);
+    let route = format!("/repos/{owner}/{repo}/git/blobs/{sha}");
+    let response = gh._get_with_headers(route, Some(headers)).await;
+    let response = octocrab::map_github_error(response.context("reading meta.json")?).await;
+    match gh
+        .body_to_string(response.context("reading meta.json")?)
         .await
-        .context("listing repository files")?;
+    {
+        Ok(text) => Ok(serde_json::from_str(&text).ok()),
+        Err(octocrab::Error::InvalidUtf8 { .. }) => Ok(None),
+        Err(e) => Err(e).context("reading meta.json"),
+    }
+}
+
+/// The same as `files_under` for any branch or commit. An error never looks like an empty answer.
+async fn files_at(gh: &Octocrab, repo: &str, git_ref: &str, dir: &str) -> Result<Vec<String>> {
+    let tree = tree(gh, repo, git_ref).await?;
     if tree.truncated {
         bail!("repository file list is truncated by GitHub");
     }
@@ -494,7 +574,21 @@ pub struct Change<'a> {
     pub files: Vec<FileChange>,
     /// A directory that must not exist yet; otherwise the error is `AddressTaken`.
     pub new_dir: Option<&'a str>,
+    /// A page that must still be there; otherwise the error is `PageGone`.
+    pub existing_dir: Option<&'a str>,
 }
+
+/// The page to replace is not in the repository anymore.
+#[derive(Debug)]
+pub struct PageGone;
+
+impl std::fmt::Display for PageGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the page to replace is gone")
+    }
+}
+
+impl std::error::Error for PageGone {}
 
 /// The repository already has files where a new page was going to be.
 #[derive(Debug)]
@@ -582,6 +676,15 @@ async fn try_commit_via_pr(
     if let Some(dir) = c.new_dir {
         if !files_at(gh, &repo, &head.object.sha, dir).await?.is_empty() {
             return Err(AddressTaken.into());
+        }
+    }
+    if let Some(dir) = c.existing_dir {
+        let index = format!("{dir}/index.html");
+        if !files_at(gh, &repo, &head.object.sha, dir)
+            .await?
+            .contains(&index)
+        {
+            return Err(PageGone.into());
         }
     }
     let head_commit: CommitResponse = gh
@@ -755,6 +858,7 @@ pub mod tests {
                         { "path": "pages/x/img/a.svg", "type": "blob" },
                         { "path": "pages/xy/index.html", "type": "blob" },
                         { "path": "p/x/index.html", "type": "blob" },
+                        { "path": "pages/link/index.html", "type": "blob", "mode": "120000" },
                     ]
                 })),
                 ("GET", "/repos/o/r/git/ref/heads/main") => {
@@ -804,6 +908,7 @@ pub mod tests {
             title: "Publish: X",
             body: "Published via htmldrop",
             new_dir: None,
+            existing_dir: None,
             files: vec![
                 FileChange {
                     path: "pages/x/index.html".into(),
@@ -950,6 +1055,17 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn pages_of_a_repository() {
+        let (gh, _) = fake_github(false).await;
+        let repo = repo_pages(&gh, &space("o", "r")).await.unwrap();
+        assert!(repo.complete);
+        let paths: Vec<_> = repo.pages.keys().map(String::as_str).collect();
+        // Neither a symlink, nor a folder inside a page.
+        assert_eq!(paths, ["p/x", "pages/x", "pages/xy"]);
+        assert!(repo.pages["pages/x"].is_some() && repo.pages["pages/xy"].is_none());
+    }
+
+    #[tokio::test]
     async fn repository_visibility() {
         let (gh, _) = fake_github(false).await;
         for (repo, expected) in [
@@ -1003,6 +1119,7 @@ pub mod tests {
             title: "Publish: integration test",
             body: "Published via htmldrop integration test",
             new_dir: None,
+            existing_dir: None,
             files: vec![FileChange {
                 path: path.clone(),
                 content: Some(format!("<!doctype html><title>{id}</title>")),

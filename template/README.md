@@ -27,6 +27,8 @@ This repository was made from [htmldrop-template](https://github.com/StanislavTu
 
 Next to every page there is a `meta.json` (title, description, dates). The bot writes it and the navigator generator reads it. It is not copied to the site. The name `p` is reserved and cannot be used for a listed page.
 
+You can also change pages here by hand. The bot notices it when the space's owner opens `/list`: a new folder with an `index.html` appears in the list if its name is a valid address (`a-z`, `0-9` and single hyphens, up to 60 characters), its title comes from `meta.json`. The bot never changes the repository to match its list.
+
 Publishing goes through a pull request: the bot commits the page to a separate branch, opens a PR and merges it right away. Deleting works the same way. Every push to `main` runs the `Deploy Pages` workflow, which downloads the `build-index` generator from the htmldrop releases, builds the site and deploys it.
 
 ## Upgrading the generator

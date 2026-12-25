@@ -30,6 +30,7 @@ use crate::connect;
 use crate::db::{self, BlockTarget, InviteOutcome, Membership};
 use crate::manage;
 use crate::privacy;
+use crate::sync;
 use crate::texts;
 use crate::upload;
 
@@ -506,6 +507,9 @@ async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
     }
     if upload::is_upload_callback(data) {
         return upload::on_callback(bot, q, data, app).await;
+    }
+    if sync::is_sync_callback(data) {
+        return sync::on_callback(bot, q, data, app).await;
     }
     if manage::is_manage_callback(data) {
         return manage::on_callback(bot, q, data, app).await;

@@ -9,6 +9,7 @@ mod github;
 mod manage;
 mod page;
 mod privacy;
+mod sync;
 mod telegram;
 mod texts;
 mod upload;

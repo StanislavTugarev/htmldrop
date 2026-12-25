@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tg_id FROM publications p\n               WHERE space_id = $1 AND path = $2 AND action <> 'delete'\n                 AND status NOT IN ('started', 'failed')\n                 AND NOT EXISTS (\n                   SELECT 1 FROM publications d\n                   WHERE d.space_id = $1 AND d.path = $2 AND d.action = 'delete'\n                     AND d.status NOT IN ('started', 'failed') AND d.created_at > p.created_at)\n               ORDER BY created_at LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tg_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "publications",
+            "name": "tg_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "05dd05fa74dc9d18ebb8686e5eefe0b9239e44304e81a042646aaab18fd6af3b"
+}

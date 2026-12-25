@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT path AS \"path!\" FROM publications\n           WHERE space_id = $1\n             AND (created_at > now() - interval '15 minutes'\n                  OR (status IN ('started', 'merged')\n                      AND created_at > now() - interval '24 hours'))\n           UNION\n           SELECT path FROM pages\n           WHERE space_id = $1 AND deleting_since > now() - interval '5 minutes'\n           UNION\n           SELECT CASE WHEN listed THEN 'pages/' || slug ELSE 'p/' || unlisted_id END\n           FROM pending_uploads WHERE space_id = $1 AND publishing",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "30dddfc3866f540e16a3cbe61037a608ba32535bad9411bb34fdbf6d4221ad2d"
+}

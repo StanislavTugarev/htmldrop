@@ -126,6 +126,7 @@ The limits have defaults, add them only to change something:
 | `CONNECTS_PER_HOUR` | 5 | `/connect` by one person per hour |
 | `MAX_SPACES_PER_PERSON` | 5 | connected spaces of one person |
 | `MAX_MEMBERS_PER_SPACE` | 50 | members of a space with its owner, 50 at most |
+| `MAX_PAGES_PER_SPACE` | 500 | pages in a space; also when they are found in the repository |
 | `MAX_HTML_BYTES` | 5242880 | size of one file |
 | `MAX_DRAFTS_BYTES` | 104857600 | size of all files that wait to be published; keep it well below the size of your database |
 

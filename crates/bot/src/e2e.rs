@@ -5,6 +5,7 @@
 
 mod connect;
 mod limits;
+mod sync;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -69,8 +70,14 @@ struct Fake {
     site: Files,
     deploys_broken: bool,
     slow_merges: bool,
+    /// Asking about somebody's rights takes a while.
+    slow_rights: bool,
     /// What GitHub answers to every request about files and installations.
     github_failure: Option<(StatusCode, &'static str)>,
+    /// GitHub does not list all files.
+    truncated_trees: bool,
+    /// Files read one by one.
+    blobs_read: usize,
     /// GitHub says that there are more repositories than it lists.
     incomplete_lists: bool,
 }
@@ -122,6 +129,9 @@ async fn serve(
     if let Some(route) = path.strip_prefix("/repos/") {
         if let Some((status, text)) = w.lock().github_failure {
             return github_error(status, text);
+        }
+        if route.contains("/collaborators/") && w.lock().slow_rights {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let host = headers.get("host").unwrap().to_str().unwrap();
         if let Some(answer) = w.lock().app_repo(&method, route, token, host) {
@@ -391,6 +401,12 @@ impl Fake {
         self.trees[tree].insert(path, "not from this bot".into());
     }
 
+    /// Someone changes `main` by hand.
+    fn main_mut(&mut self) -> &mut Files {
+        let tree = self.commits[self.branches["main"]];
+        &mut self.trees[tree]
+    }
+
     fn main(&self) -> &Files {
         &self.trees[self.commits[self.branches["main"]]]
     }
@@ -403,19 +419,20 @@ impl Fake {
             ("GET", "") => json!({ "private": false }),
             ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
             ("GET", "git/trees/main") => {
-                let blobs = self.main().keys();
-                let tree: Vec<_> = blobs
-                    .map(|p| json!({ "path": p, "type": "blob" }))
-                    .collect();
-                json!({ "truncated": false, "tree": tree })
+                let tree: Vec<_> = self.main().iter().map(tree_entry).collect();
+                json!({ "truncated": self.truncated_trees, "tree": tree })
+            }
+            ("GET", r) if r.starts_with("git/blobs/") => {
+                self.blobs_read += 1;
+                let mut files = self.main().values();
+                let file = files.find(|f| blob_sha(f) == r["git/blobs/".len()..]);
+                return file.unwrap().clone().into_response();
             }
             ("GET", r) if r.starts_with("git/trees/") => {
                 // By the commit, as a new page is checked.
                 let commit: usize = r["git/trees/".len()..].parse().unwrap();
-                let files = self.trees[self.commits[commit]].keys();
-                let tree: Vec<_> = files
-                    .map(|p| json!({ "path": p, "type": "blob" }))
-                    .collect();
+                let files = &self.trees[self.commits[commit]];
+                let tree: Vec<_> = files.iter().map(tree_entry).collect();
                 json!({ "truncated": false, "tree": tree })
             }
             ("GET", r) if r.starts_with("git/commits/") => {
@@ -511,6 +528,19 @@ impl FakeRepo {
             "permissions": { "admin": user.is_some_and(|u| self.admins.contains(&u)) },
         })
     }
+}
+
+fn blob_sha(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(content.as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn tree_entry((path, content): (&String, &String)) -> Value {
+    json!({
+        "path": path, "type": "blob", "mode": "100644",
+        "sha": blob_sha(content), "size": content.len(),
+    })
 }
 
 /// A stable id for a GitHub user of the tests.

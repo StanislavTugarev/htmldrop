@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM pages\n           WHERE space_id = $1 AND path = ANY($2) AND path <> ALL($3) AND updated_at < $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e82ca1253d348fa09a479d69df614d0f04f4248f6bd20827b08c7872da5b3f3"
+}
