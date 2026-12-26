@@ -29,6 +29,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("delete", "Delete a page"),
     ("invite", "Invite a member (owner)"),
     ("members", "Space members (owner)"),
+    ("index", "Compare the list with the repository (owner)"),
     ("spaces", "Your spaces"),
     ("connect", "Connect your repository"),
     ("privacy", "What the bot stores"),
@@ -68,7 +69,8 @@ pub fn help(is_owner: bool, can_connect: bool) -> String {
         text.push_str(
             "\n/invite — invite a member (a one-time link, valid for 7 days)\
              \n/invite 5 — a link for 5 uses\
-             \n/members — space members",
+             \n/members — space members\
+             \n/index — compare the list of pages with the repository",
         );
     }
     if can_connect {
@@ -512,23 +514,38 @@ pub fn not_replaced(reason: &str) -> String {
 
 // --- Comparing the list with the repository ------------------------------
 
+pub const SYNCING: &str = "⏳ Comparing the list of pages with the repository…";
 pub const SYNC_FAILED: &str =
     "⚠️ I could not compare the list with the repository: GitHub did not \
-     answer. The list may be out of date.";
-pub const SYNC_TOO_SOON: &str =
-    "I am comparing the list with the repository right now, or have just \
-     done it. Try again in a minute.";
-pub const SYNCING: &str = "⏳ Comparing with the repository…";
-pub const SYNC_NOTHING: &str = "The list already matches the repository.";
+     answer. Nothing was changed. Send /index again in a minute.";
+pub const SYNC_FAILED_AFTER_CONNECT: &str = "⚠️ The repository is connected, but I could not read \
+     which pages it already has: GitHub did not answer. Send /index later.";
 pub const SYNC_KEPT: &str = "OK, the list stays as it is.";
 pub const SYNC_KEEP_BUTTON: &str = "Keep them";
 pub const SHOW_LIST_BUTTON: &str = "Show the list";
+
+pub fn sync_running(seconds: i64) -> String {
+    format!(
+        "I am already comparing the list with the repository. If there is no result in {seconds} \
+         seconds, send /index again."
+    )
+}
+
+/// Also an alert: plain text.
+pub fn sync_too_soon(seconds: i64) -> String {
+    format!("I compare the list at most once a minute. Try again in {seconds} seconds.")
+}
 
 pub fn sync_remove_button(pages: usize) -> String {
     format!("Remove {pages} from the list")
 }
 
 pub fn synced(space: &str, r: &Report) -> String {
+    let mut text = format!(
+        "🔄 <b>{}</b>, pages in the repository: {}.",
+        esc(space),
+        r.found
+    );
     let mut parts = Vec::new();
     for (n, what) in [
         (r.done.added, "added"),
@@ -543,11 +560,20 @@ pub fn synced(space: &str, r: &Report) -> String {
             parts.push(format!("{what}: {n}"));
         }
     }
-    let mut text = format!("🔄 <b>{}</b>, compared with the repository", esc(space));
     if !parts.is_empty() {
-        text.push_str(&format!(" — {}", parts.join(", ")));
+        text.push_str(&format!("\n\nThe list — {}.", parts.join(", ")));
     }
-    text.push('.');
+    if r.recent > 0 {
+        text.push_str(&format!(
+            "\n\nNot checked: {}, published or deleted in the last 15 minutes.",
+            r.recent
+        ));
+    }
+    if r.incomplete {
+        text.push_str(
+            "\n\n⚠️ GitHub has not listed all files, so I have not removed anything from the list.",
+        );
+    }
     if r.over_limit > 0 {
         text.push_str(&format!(
             "\n\n⚠️ Not added: {}. The space has reached its limit of pages.",
@@ -562,9 +588,33 @@ pub fn synced(space: &str, r: &Report) -> String {
         ));
     }
     if r.unread {
-        text.push_str("\n\nThere is more to read. Open /list again in a minute.");
+        text.push_str("\n\nI have not read everything yet. Send /index again in a minute.");
+    }
+    let found = Report {
+        found: r.found,
+        ..Report::default()
+    };
+    if *r == found {
+        text.push_str("\n\nThe list matches the repository.");
     }
     text
+}
+
+/// When a page of the list turns out to be missing in the repository.
+pub fn index_hint(is_owner: bool) -> &'static str {
+    if is_owner {
+        "The list is out of date: send /index to update it."
+    } else {
+        "The list is out of date: the space's owner can update it with /index."
+    }
+}
+
+pub fn was_not_in_repo(title: &str, is_owner: bool) -> String {
+    format!(
+        "ℹ️ “{}” was not in the repository anymore, so I have only removed it from the list. {}",
+        esc(title),
+        index_hint(is_owner)
+    )
 }
 
 pub fn delete_numbered_button(number: i64) -> String {
@@ -1070,7 +1120,7 @@ pub fn privacy() -> String {
     format!(
         "<b>What I store</b>\n\
          • your Telegram ID, name and username\n\
-         • your spaces and their members, pages (title, address, author) and a log of publications. Pages also come from the connected repository, if they were created there without me\n\
+         • your spaces and their members, pages (title, address, author) and a log of publications. When a repository is connected and on /index I also read which pages it has\n\
          • the ID of the GitHub account that you connected\n\
          • a file that you sent, until you publish it or for about an hour\n\n\
          I do not store other messages, GitHub passwords or tokens. Published pages are in the \
@@ -1309,6 +1359,7 @@ mod tests {
             leave_confirm(evil, 1),
             ask_for_replacement(evil),
             synced(evil, &Report::default()),
+            was_not_in_repo(evil, true),
             remove_member_confirm(evil, evil),
             members_line(evil, false),
             publish_cancelled(evil),

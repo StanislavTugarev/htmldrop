@@ -1397,7 +1397,7 @@ pub async fn connect_space(
             free_name(&mut tx, repo, space.id).await?;
             sqlx::query!(
                 r#"UPDATE spaces
-                   SET github_owner = $2, github_repo = $3, auth_kind = 'app',
+                   SET github_owner = $2, github_repo = $3,
                        installation_id = $4, pages_base_url = $5, disconnected_at = NULL,
                        owner_github_id = $6, admin_checked_at = now()
                    WHERE id = $1"#,
@@ -1436,10 +1436,10 @@ pub async fn connect_space(
     let space_id = Uuid::new_v4();
     free_name(&mut tx, repo, space_id).await?;
     sqlx::query!(
-        r#"INSERT INTO spaces (id, owner_tg_id, github_owner, github_repo, auth_kind,
+        r#"INSERT INTO spaces (id, owner_tg_id, github_owner, github_repo,
                                installation_id, repo_id, pages_base_url,
                                owner_github_id, admin_checked_at)
-           VALUES ($1, $2, $3, $4, 'app', $5, $6, $7, $8, now())"#,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())"#,
         space_id,
         who.tg_id,
         repo.owner,
@@ -1552,44 +1552,67 @@ pub async fn disconnect_former_admin(pool: &PgPool, space: &Membership) -> Resul
 
 // --- Comparing the list of pages with the repository -------------------------
 
-/// Whether the pages of the space may be compared now, after `/list`. If so, the next
-/// time is in a minute at the earliest; `apply_sync` puts it off for an hour if
-/// everything is done.
-///
-/// Only one comparison runs in a space. The caller ends it with `end_sync` and takes
-/// less than the minute that is given here.
-pub async fn claim_sync(pool: &PgPool, space_id: Uuid) -> Result<bool> {
-    let res = sqlx::query!(
-        r#"UPDATE spaces SET next_sync_at = now() + interval '1 minute',
-                             syncing_until = now() + interval '1 minute'
-           WHERE id = $1 AND (next_sync_at IS NULL OR next_sync_at <= now())
-             AND (syncing_until IS NULL OR syncing_until <= now())"#,
-        space_id
-    )
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() == 1)
+/// How long a space counts as being compared. Longer than a comparison may take
+/// together with the messages to Telegram around it, see `sync::TIME_LIMIT`.
+const SYNC_LEASE: &str = "2 minutes";
+
+pub enum SyncClaim {
+    /// The caller compares the pages now and then calls `end_sync` with this mark.
+    Claimed(DateTime<Utc>),
+    /// A comparison is running. Seconds until its mark runs out.
+    Running(i64),
+    /// The last one was less than a minute ago. Seconds left.
+    TooSoon(i64),
 }
 
-/// The same for a removal of many pages that the owner has confirmed. It does not wait
-/// for the next comparison, but works once a minute.
-pub async fn claim_confirmed_sync(pool: &PgPool, space_id: Uuid) -> Result<bool> {
-    let res = sqlx::query!(
-        r#"UPDATE spaces SET next_sync_confirm_at = now() + interval '1 minute',
-                             syncing_until = now() + interval '1 minute'
-           WHERE id = $1 AND (next_sync_confirm_at IS NULL OR next_sync_confirm_at <= now())
-             AND (syncing_until IS NULL OR syncing_until <= now())"#,
-        space_id
+/// Whether the pages of the space may be compared with the repository now: one
+/// comparison at a time, and one a minute. A removal of many pages that the owner has
+/// `confirmed` has a minute of its own: it follows the question at once.
+pub async fn claim_sync(pool: &PgPool, space_id: Uuid, confirmed: bool) -> Result<SyncClaim> {
+    let mut tx = pool.begin().await?;
+    let wait = sqlx::query!(
+        r#"SELECT ceil(extract(epoch FROM syncing_until - now()))::bigint AS running,
+                  ceil(extract(epoch FROM
+                    CASE WHEN $2 THEN next_sync_confirm_at ELSE next_sync_at END - now()
+                  ))::bigint AS early
+           FROM spaces WHERE id = $1 FOR UPDATE"#,
+        space_id,
+        confirmed
     )
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(res.rows_affected() == 1)
+    if let Some(seconds) = wait.running.filter(|s| *s > 0) {
+        return Ok(SyncClaim::Running(seconds));
+    }
+    if let Some(seconds) = wait.early.filter(|s| *s > 0) {
+        return Ok(SyncClaim::TooSoon(seconds));
+    }
+    let mark = sqlx::query_scalar!(
+        r#"UPDATE spaces
+           SET syncing_until = now() + $3::text::interval,
+               next_sync_at =
+                 CASE WHEN $2 THEN next_sync_at ELSE now() + interval '1 minute' END,
+               next_sync_confirm_at =
+                 CASE WHEN $2 THEN now() + interval '1 minute' ELSE next_sync_confirm_at END
+           WHERE id = $1
+           RETURNING syncing_until AS "mark!""#,
+        space_id,
+        confirmed,
+        SYNC_LEASE
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(SyncClaim::Claimed(mark))
 }
 
-pub async fn end_sync(pool: &PgPool, space_id: Uuid) -> Result<()> {
+/// Ends the comparison that got this mark. If it was so slow that its mark ran out and
+/// another one has started, the mark of that one stays.
+pub async fn end_sync(pool: &PgPool, space_id: Uuid, mark: DateTime<Utc>) -> Result<()> {
     sqlx::query!(
-        "UPDATE spaces SET syncing_until = NULL WHERE id = $1",
-        space_id
+        "UPDATE spaces SET syncing_until = NULL WHERE id = $1 AND syncing_until = $2",
+        space_id,
+        mark
     )
     .execute(pool)
     .await?;
@@ -1655,8 +1678,6 @@ pub struct Sync {
     pub remove: Vec<String>,
     /// Pages with another `meta.json`: path, title if it could be read, hash.
     pub update: Vec<(String, Option<String>, Option<String>)>,
-    /// Everything was read, so there is nothing to do for an hour.
-    pub done: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1751,14 +1772,6 @@ pub async fn apply_sync(pool: &PgPool, space: &Membership, sync: &Sync) -> Resul
         done.added += added.rows_affected() as usize;
     }
 
-    if sync.done {
-        sqlx::query!(
-            "UPDATE spaces SET next_sync_at = now() + interval '1 hour' WHERE id = $1",
-            space.space_id
-        )
-        .execute(&mut *tx)
-        .await?;
-    }
     tx.commit().await?;
     Ok(done)
 }
@@ -2735,7 +2748,6 @@ pub mod tests {
                 .map(String::from)
                 .into(),
             update: vec![("pages/busy".into(), Some("Other".into()), None)],
-            done: true,
         };
         let done = apply_sync(&pool, &space, &sync).await.unwrap();
         let expected = Synced {
@@ -2750,6 +2762,54 @@ pub mod tests {
         assert_eq!(left, ["p/x", "pages/busy", "pages/new"]);
         let page = page(&pool, id, "p/x").await.unwrap().unwrap();
         assert!(!page.listed, "the place decides, not meta.json");
-        assert!(!claim_sync(&pool, id).await.unwrap(), "done for an hour");
+    }
+
+    /// A comparison whose mark has run out must not end the next one.
+    #[tokio::test]
+    async fn a_slow_comparison_does_not_end_the_next_one() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let id = test_space(&pool, unique_id()).await;
+        let claim = |confirmed| {
+            let pool = pool.clone();
+            async move { claim_sync(&pool, id, confirmed).await.unwrap() }
+        };
+        let make_old = |what: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let sql = format!("UPDATE spaces SET {what} = now() WHERE id = $1");
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let SyncClaim::Claimed(first) = claim(false).await else {
+            panic!("nothing is running");
+        };
+        // Nothing else starts for two minutes, not even a confirmed removal.
+        for confirmed in [false, true] {
+            let running = claim(confirmed).await;
+            assert!(matches!(running, SyncClaim::Running(110..=120)));
+        }
+        make_old("syncing_until").await;
+        assert!(matches!(claim(false).await, SyncClaim::TooSoon(50..=60)));
+        make_old("next_sync_at").await;
+        let SyncClaim::Claimed(second) = claim(false).await else {
+            panic!("the first one is over");
+        };
+
+        end_sync(&pool, id, first).await.unwrap();
+        assert!(matches!(claim(true).await, SyncClaim::Running(_)));
+        end_sync(&pool, id, second).await.unwrap();
+        // The minute after `/index` is not for a confirmed removal, which has its own.
+        assert!(matches!(claim(false).await, SyncClaim::TooSoon(_)));
+        let SyncClaim::Claimed(third) = claim(true).await else {
+            panic!("a confirmed removal does not wait");
+        };
+        end_sync(&pool, id, third).await.unwrap();
+        assert!(matches!(claim(true).await, SyncClaim::TooSoon(50..=60)));
     }
 }

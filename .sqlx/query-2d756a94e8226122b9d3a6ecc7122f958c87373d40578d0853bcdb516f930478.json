@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spaces SET syncing_until = NULL WHERE id = $1 AND syncing_until = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2d756a94e8226122b9d3a6ecc7122f958c87373d40578d0853bcdb516f930478"
+}

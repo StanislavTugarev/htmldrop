@@ -26,6 +26,7 @@ Your pages live in your own repository, called a **space**. The bot only adds co
 | `/spaces` | your spaces; the owner can disconnect one here, a member can leave | members |
 | `/invite`, `/invite 5` | an invite link for one person or for five, valid for 7 days | the owner |
 | `/members` | list and remove members | the owner |
+| `/index` | compare the list of pages with the repository | the owner |
 | `/connect` | connect your GitHub repository | people listed in `SPACE_CREATORS` |
 | `/privacy` | what the bot stores | everyone |
 | `/forget_me` | delete your data from the bot, with your spaces | everyone |
@@ -37,7 +38,7 @@ To replace a page, press **Replace** in `/list` and send the new file. The addre
 
 - **Unlisted is not private.** An unlisted page has a hard-to-guess address and is not in the navigator, but in a public repository it is visible in the file list and in the pull requests.
 - **Deleted is not erased.** A deleted page disappears from the site and stays in the git history.
-- **The list follows the repository.** When the owner opens `/list`, the bot compares it with the repository, at most once an hour: pages added, renamed or removed there by hand are added, renamed or removed in the list. The bot only reads the repository for this. If most of the list would disappear, it asks first.
+- **Pages can be changed by hand too.** The bot finds the pages that a repository already has when you connect it. After changing something there yourself, send `/index`: pages that you added, renamed or removed are added, renamed or removed in the list. The bot only reads the repository for this. If most of the list would disappear, it asks first.
 - **Search engines** are asked not to index the pages: the bot adds a `noindex` tag if a page has no `robots` tag of its own. Nothing else in the file is changed.
 - **Authors are not published.** Telegram ids and names are kept in the bot's database, never in the repository. [`PRIVACY.md`](PRIVACY.md) says what the hosted bot stores and how to delete it.
 - **There are limits**, by default: 20 publications and 5 `/connect` per hour for a person, 5 connected spaces, 50 members and 500 pages in a space, 5 files waiting to be published.

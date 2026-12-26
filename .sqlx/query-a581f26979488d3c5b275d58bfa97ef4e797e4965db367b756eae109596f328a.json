@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spaces\n           SET syncing_until = now() + $3::text::interval,\n               next_sync_at =\n                 CASE WHEN $2 THEN next_sync_at ELSE now() + interval '1 minute' END,\n               next_sync_confirm_at =\n                 CASE WHEN $2 THEN now() + interval '1 minute' ELSE next_sync_confirm_at END\n           WHERE id = $1\n           RETURNING syncing_until AS \"mark!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mark!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "spaces",
+            "name": "syncing_until"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a581f26979488d3c5b275d58bfa97ef4e797e4965db367b756eae109596f328a"
+}

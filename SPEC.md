@@ -116,8 +116,8 @@ Step by step: "Use this template" → Settings → Pages → Source: GitHub Acti
 
 A guideline; justified changes go in the report.
 
-- `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT, created_at)`
-- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, auth_kind TEXT CHECK IN ('pat','app'), installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, owner_github_id BIGINT NULL, admin_checked_at NULL, next_sync_at NULL, next_sync_confirm_at NULL, syncing_until NULL, created_at, UNIQUE(github_owner, github_repo))`
+- `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT)`
+- `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, owner_github_id BIGINT NULL, admin_checked_at NULL, next_sync_at NULL, next_sync_confirm_at NULL, syncing_until NULL, created_at, UNIQUE(github_owner, github_repo))`
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
 - `pages(space_id, path TEXT, id UUID UNIQUE, listed BOOL, title TEXT, meta_sha TEXT NULL, author_tg_id BIGINT, deleting_since NULL, created_at, updated_at, PK(space_id, path))`, where `path` is `pages/<slug>` or `p/<id>`. `id` is what buttons refer to: a path does not fit into `callback_data`
@@ -130,6 +130,8 @@ A guideline; justified changes go in the report.
 - `connect_attempts(tg_id, created_at)` — for the limit on `/connect`, 1 hour
 
 **Migrations only add things** (tables, nullable columns, wider checks). The previous version of the bot has to work on the new schema, otherwise a deploy cannot be rolled back. For the same reason the bot starts even if the database has migrations that it does not know.
+
+**This rule is lifted until the bot is open to everyone** (`SPACE_CREATORS=*`): for now it has one user. What nothing uses anymore is removed in the same change, columns and tables included. For everything removed, `deploy/README.md` has the SQL that puts it back before a rollback. When the bot opens, the rule is in force again.
 
 
 ## 6. Bot behavior
@@ -192,21 +194,26 @@ GitHub errors at any step: the user gets a clear message without technical detai
 
 ### Comparing the list with the repository
 
-When the owner opens `/list`, the bot shows the list from the database at once, compares it with `main` in the background, and sends the result as a separate message if there is anything to say. **The repository is only read; the bot changes its own list.**
+The bot compares its list with `main` in two cases: when the owner sends `/index`, and by itself right after a repository is connected. **The repository is only read; the bot changes its own list.** `/list` shows the database and asks GitHub nothing.
 
-- At most once an hour per space. After an error, or if there is more to read, once a minute. Before it, the owner's rights are checked as before a publication; without them there is no comparison.
-- One comparison at a time in a space, also with two instances of the bot: the database remembers that it is running. It takes at most 50 seconds. A confirmed removal of many pages does not wait for the hour, but works at most once a minute, however often the button is pressed.
+- **`/index`** is for the owner; with several spaces the bot asks which one. It answers at once that it is comparing, then turns this message into the result. There is always a result, also "The list matches the repository".
+- **After `/connect`** the result is a separate message with the number of pages found and added. If the repository has no pages, the bot is silent. If the comparison fails, the repository is connected all the same, and the bot suggests `/index` later. A space that comes back with pages in the database follows the usual rules, with the question before a large removal.
+- One comparison at a time in a space, and one a minute; the one after `/connect` counts too. The answer to an earlier `/index` says in how many seconds to try again. An answer to the question about a large removal works at once, and has a minute of its own.
+- The database remembers that a comparison is running, so this also holds for two instances of the bot. The comparison takes at most 50 seconds, its mark lasts two minutes, and a comparison ends only its own mark.
+- Before it, the owner's rights are checked as before a publication; without them there is no comparison.
 - A page is a folder right inside `pages/` or `p/` with an `index.html`. Its visibility is its place, not the `listed` field. The author of a new page is who published it according to `publications` (after its last deletion), otherwise the owner of the space.
 - **The repository is not trusted.** A folder whose name does not pass the check of a typed slug is skipped and counted. Titles are cut and escaped like any other. A `meta.json` over 16 KB is not read and counts as broken. Dates in the future are replaced with the current time. With a broken or missing `meta.json` a new page gets its path as the title, a known page keeps its title.
-- A changed title is noticed by the git hash of `meta.json`, so only changed files are read, at most 100 per `/list`.
+- A changed title is noticed by the git hash of `meta.json`, so only changed files are read, at most 100 in one comparison. If there are more, the bot says so and asks to send `/index` again.
 - Nothing is removed from the list if GitHub's answer is truncated. If more than three pages and more than half of the list would be removed, the bot removes nothing and asks with a button; the answer covers no more pages than the question.
 - No more pages are added than `MAX_PAGES_PER_SPACE`; the owner is told how many were not.
-- Addresses with an unfinished publication or deletion, or with any in the last 15 minutes, are left alone.
+- Addresses with an unfinished publication or deletion, or with any in the last 15 minutes, are left alone; the result says how many of them differ.
+- When a page of the list turns out to be missing in the repository, on "Replace" or on a deletion, the bot suggests `/index` (to a member: that the owner can send it).
 
 ### Commands
 
 - `/start [inv_<code>]`, `/help`
-- `/list` — my pages in the space (the owner sees all), with "Open" / "Replace" / "Delete" buttons. For the owner it also starts the comparison with the repository, see below
+- `/list` — my pages in the space (the owner sees all), with "Open" / "Replace" / "Delete" buttons
+- `/index` (owner) — compare the list of pages with the repository, see above
 - `/delete <slug|id>` — delete (with confirmation)
 - `/invite` (owner) — create an invite: valid for 7 days, `max_uses` 1 by default, `/invite 5` — for 5 uses; the reply is a link `https://t.me/<bot_username>?start=inv_<code>`
 - `/members` (owner) — list of members with a "Remove from the space" button (with confirmation)
@@ -328,15 +335,15 @@ BOT_ADMIN=                      # tg_id of the person who can block, empty = nob
   - A space without the id (connected before M6) counts as disconnected until the owner sends `/connect`.
 - **A space is identified by GitHub's numeric repository id** (`spaces.repo_id`), never by the name: after a repository is deleted, anyone can take its name.
   - The previous owner connects it again → pages, authors and members are back, under the new name if it was renamed.
-  - Another administrator connects a disconnected repository → a new space without the old members; the previous owner gets a message. Its first `/list` finds the pages in the repository and lists them as pages of the new owner. The old rows stay in the database, unreachable.
+  - Another administrator connects a disconnected repository → a new space without the old members; the previous owner gets a message. The pages in the repository are found right after connecting and listed as pages of the new owner. The old rows stay in the database, unreachable.
   - The space is in use by somebody else → refused. If the App was reinstalled since, the space no longer counts as in use: this is how a repository is taken back from someone who is not its administrator anymore.
   - A different repository has taken the name → the old space is disconnected and keeps its id, so it can come back if the repository was only renamed.
 - **Tokens:** the installation token is requested through octocrab for each operation and is limited to the space's repository. The user token is not stored.
 - After a GitHub error the bot checks whether the App still sees the repository. If not (uninstalled, suspended, repository deleted) — the space is marked as disconnected and the owner is notified. If the repository was renamed — the new name is stored and the next attempt works. Only a definite answer disconnects a space: 404 for the installation, "suspended", or a complete list without the repository. 5xx, timeouts, rate limits and other errors never do.
 - `/spaces` — list of my spaces, role, "Disconnect" buttons (owner, with confirmation). Disconnecting stops all work with the repository and keeps pages and members.
 - "Leave" in `/spaces`, for members, with confirmation. Their pages stay online and theirs, the owner manages them; coming back by an invite gives them back. Their drafts and a waiting "Replace" in this space are deleted, the owner is told who has left. A disconnected space can be left too.
-- With several spaces, `/list`, `/invite` and `/members` ask which one with buttons, `/delete` asks only if the page exists in several.
-- **Spaces of the versions with a PAT** have no `installation_id` either. They count as disconnected until the owner connects the repository with `/connect`; then pages and members are back. `auth_kind` is not read anymore; the column stays, because the previous version needs it after a rollback.
+- With several spaces, `/list`, `/index`, `/invite` and `/members` ask which one with buttons, `/delete` asks only if the page exists in several.
+- **Spaces of the versions with a PAT** have no `installation_id` either. They count as disconnected until the owner connects the repository with `/connect`; then pages and members are back.
 - The client is a plain function "given a `space`, return a ready `Octocrab`". No traits.
 
 ## 9. Tests
@@ -365,7 +372,7 @@ After each stage — stop and report.
 - **M7. Spaces and pages.**
   - Leaving a space (section 8).
   - A "Replace" button in `/list`: a new version of the file at the same address (section 6).
-  - Comparing `pages` with the repository when the owner opens `/list` (section 6), and a limit of pages in a space.
+  - Comparing `pages` with the repository after connecting and with `/index` (section 6), and a limit of pages in a space.
   - No "active space": the bot asks with buttons where to publish.
 - **M8. UX and the guide.** First start, a command menu, empty states, a consistent style of messages and buttons. `/guide`: a short version with a ready prompt for an AI (self-contained HTML, `localStorage` keys prefixed by slug, no hard dependency on `window.claude`) and the steps for one's own space; the full version is in the template README.
 - **M9. Languages: en, es, ru.**

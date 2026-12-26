@@ -634,7 +634,11 @@ async fn run_publish(
         return None;
     }
     if e.is::<PageGone>() {
-        let text = texts::not_replaced(texts::PAGE_NOT_IN_REPO);
+        let text = format!(
+            "{} {}",
+            texts::not_replaced(texts::PAGE_NOT_IN_REPO),
+            texts::index_hint(space.is_owner())
+        );
         bot.edit_message_text(chat_id, message_id, text).await.ok();
         db::delete_pending(&app.db, pending.id).await.ok();
         return None;

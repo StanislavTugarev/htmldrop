@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spaces\n                   SET github_owner = $2, github_repo = $3,\n                       installation_id = $4, pages_base_url = $5, disconnected_at = NULL,\n                       owner_github_id = $6, admin_checked_at = now()\n                   WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0f4797f98abee355449ef9a6c28034216378d55d8ad88a513e494d4f9f99af84"
+}
