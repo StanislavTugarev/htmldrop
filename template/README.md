@@ -73,7 +73,7 @@ Publishing goes through a pull request: the bot commits the page to a separate b
 The version and checksum of `build-index` are pinned in `.github/workflows/pages.yml`:
 
 ```yaml
-BUILD_INDEX_VERSION: v0.1.1
+BUILD_INDEX_VERSION: v0.1.2
 BUILD_INDEX_SHA256: …
 ```
 

@@ -19,8 +19,8 @@ env:
   # build-index runs with this repository's token, so it is pinned by version
   # and checksum. To upgrade, change both lines to the values from the release notes.
   BUILD_INDEX_REPO: StanislavTugarev/htmldrop
-  BUILD_INDEX_VERSION: v0.1.1
-  BUILD_INDEX_SHA256: 4e1d3d9e5662513e01284e95b2bab358265f24e0b688a750b94e92179b4059a8
+  BUILD_INDEX_VERSION: v0.1.2
+  BUILD_INDEX_SHA256: a2e9fb5a1369905636e5c2da298688f349d8ab0d15af905c7319647bc19a4055
 
 jobs:
   deploy:
