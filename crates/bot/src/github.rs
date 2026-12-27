@@ -1,7 +1,7 @@
 //! GitHub access: picking a client for a space and committing files through a
 //! pull request that is merged right away.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -66,6 +66,12 @@ fn status(e: &octocrab::Error) -> Option<(StatusCode, &str)> {
         octocrab::Error::GitHub { source, .. } => Some((source.status_code, &source.message)),
         _ => None,
     }
+}
+
+/// The HTTP status of GitHub's answer, if there was one.
+pub fn status_code(e: &anyhow::Error) -> Option<u16> {
+    let error = e.chain().find_map(|cause| cause.downcast_ref());
+    Some(status(error?)?.0.as_u16())
 }
 
 const PER_PAGE: usize = 100;
@@ -605,6 +611,8 @@ impl std::error::Error for AddressTaken {}
 pub struct Merged {
     pub pr_number: u64,
     pub merge_sha: String,
+    /// Written files: path → git hash.
+    pub blobs: HashMap<String, String>,
 }
 
 /// What exists on GitHub so far, for cleanup after a failure.
@@ -695,7 +703,7 @@ async fn try_commit_via_pr(
         .await
         .context("reading main commit")?;
 
-    let mut tree = Vec::new();
+    let (mut tree, mut blobs) = (Vec::new(), HashMap::new());
     for file in &c.files {
         let sha = match &file.content {
             Some(content) => {
@@ -706,6 +714,7 @@ async fn try_commit_via_pr(
                     )
                     .await
                     .with_context(|| format!("creating blob for {}", file.path))?;
+                blobs.insert(file.path.clone(), blob.sha.clone());
                 Some(blob.sha)
             }
             // `sha: null` removes the path from the tree.
@@ -759,6 +768,7 @@ async fn try_commit_via_pr(
     Ok(Merged {
         pr_number: pr.number,
         merge_sha,
+        blobs,
     })
 }
 

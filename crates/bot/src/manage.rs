@@ -12,7 +12,7 @@ use crate::db::{self, Deploy, Membership, NewPublication, Page};
 use crate::deploy;
 use crate::github::{self, Change, FileChange};
 use crate::page::random_id;
-use crate::telegram::{tg_id, App, Tg};
+use crate::telegram::{log_unsent, tg_id, App, Tg};
 use crate::texts;
 use crate::upload;
 
@@ -85,7 +85,7 @@ async fn list_view(
     let total = db::count_pages(&app.db, space.space_id, author).await?;
     if total == 0 {
         return Ok((
-            texts::no_pages(space.is_owner()),
+            texts::no_pages(&space.name(), space.is_owner()),
             InlineKeyboardMarkup::default(),
         ));
     }
@@ -288,9 +288,10 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         alert(texts::PAGE_GONE).await?;
         // A list or a notification keeps its other buttons.
         if prefix != CB_ASK {
-            bot.edit_message_text(chat_id, message_id, texts::PAGE_GONE)
-                .await
-                .ok();
+            let result = bot
+                .edit_message_text(chat_id, message_id, texts::PAGE_GONE)
+                .await;
+            log_unsent("say that a page is gone", result);
         }
         return Ok(());
     };
@@ -317,10 +318,12 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             }
             // The page is claimed: from here on only `run_delete` may stop, and it
             // releases the claim. Failing to update the chat must not.
-            bot.answer_callback_query(q.id.clone()).await.ok();
-            bot.edit_message_text(chat_id, message_id, texts::deleting(&page.title))
-                .await
-                .ok();
+            let result = bot.answer_callback_query(q.id.clone()).await;
+            log_unsent("answer a button", result);
+            let result = bot
+                .edit_message_text(chat_id, message_id, texts::deleting(&page.title))
+                .await;
+            log_unsent("show that a page is being deleted", result);
             let busy = app.busy.clone().read_owned().await;
             let (bot, app) = (bot.clone(), app.clone());
             tokio::spawn(async move {
@@ -365,7 +368,8 @@ async fn run_delete(
             if !was_there {
                 // On its own: the status message changes when the deploy ends.
                 let text = texts::was_not_in_repo(&page.title, space.is_owner());
-                bot.send_message(chat_id, text).await.ok();
+                let result = bot.send_message(chat_id, text).await;
+                log_unsent("say that a page was not in the repository", result);
             }
             return Some(deploy);
         }
@@ -376,9 +380,10 @@ async fn run_delete(
         tracing::error!(error = ?e, "failed to release page after a failed deletion");
     }
     if connect::lost_access(bot, app, space).await {
-        bot.edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
-            .await
-            .ok();
+        let result = bot
+            .edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
+            .await;
+        log_unsent("say that a space is lost", result);
         return None;
     }
     // Give the buttons back so the user can retry.
@@ -619,18 +624,10 @@ mod tests {
         }
 
         async fn add_page(&self, path: &str, title: &str) -> Page {
-            let listed = path.starts_with("pages/");
-            let id = db::upsert_page(
-                &self.app.db,
-                self.space_id,
-                path,
-                listed,
-                title,
-                self.author,
-                Utc::now(),
-            )
-            .await
-            .unwrap();
+            let page = db::tests::published(path, title, self.author, Utc::now());
+            let id = db::upsert_page(&self.app.db, self.space_id, &page)
+                .await
+                .unwrap();
             db::page_by_id(&self.app.db, id).await.unwrap().unwrap()
         }
 
@@ -686,7 +683,7 @@ mod tests {
             .unwrap();
         let (_, body) = take(&sent).remove(0);
         let text = body["text"].as_str().unwrap();
-        assert!(text.contains("12 total"), "{text}");
+        assert!(text.contains("</b>: 12 pages"), "{text}");
         assert!(text.contains("Hidden</a> (unlisted) — Author"), "{text}");
         assert!(text.contains("Page &lt;10&gt;"), "{text}");
         let buttons = button_data(&body);
@@ -709,7 +706,7 @@ mod tests {
             .unwrap();
         let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
         assert!(
-            text.contains("Your pages") && !text.contains("— Author"),
+            text.contains("published by you") && !text.contains("— Author"),
             "{text}"
         );
     }
@@ -845,7 +842,7 @@ mod tests {
         assert!(body["text"]
             .as_str()
             .unwrap()
-            .starts_with("Author published a page"));
+            .starts_with("ℹ️ Author published a page"));
         let buttons = button_data(&body);
         assert!(buttons[0].starts_with("https://") && buttons[0].ends_with("/x/"));
 

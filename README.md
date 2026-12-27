@@ -21,6 +21,7 @@ Your pages live in your own repository, called a **space**. The bot only adds co
 
 | Command | What it does | Who can use it |
 |---|---|---|
+| `/guide` | a prompt that makes an AI write a page for the bot, and how to connect a repository | members |
 | `/list` | published pages, with buttons to open, replace and delete | members see their own pages, the owner sees all |
 | `/delete <address>` | delete a page | the page's author and the owner |
 | `/spaces` | your spaces; the owner can disconnect one here, a member can leave | members |

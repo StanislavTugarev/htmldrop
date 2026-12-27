@@ -6,7 +6,7 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::db::{self, ForgetOutcome};
-use crate::telegram::{tg_id, App, Tg};
+use crate::telegram::{log_unsent, tg_id, App, Tg};
 use crate::texts;
 
 const CB_FORGET: &str = "fgt:yes";
@@ -65,20 +65,24 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     };
     // No id here: the logs are kept longer than the data.
     tracing::info!("a person has deleted their data");
-    bot.answer_callback_query(q.id.clone()).await.ok();
+    let result = bot.answer_callback_query(q.id.clone()).await;
+    log_unsent("answer a button", result);
     let text = texts::forgotten(&installations_url(app));
-    bot.edit_message_text(chat_id, message_id, text).await.ok();
+    let result = bot.edit_message_text(chat_id, message_id, text).await;
+    log_unsent("confirm that data is deleted", result);
 
     // The messages do not say who it was. Somebody may have blocked the bot.
     for (member, space) in members {
-        bot.send_message(ChatId(member), texts::space_closed(&space))
-            .await
-            .ok();
+        let result = bot
+            .send_message(ChatId(member), texts::space_closed(&space))
+            .await;
+        log_unsent("tell members about a closed space", result);
     }
     for (owner, space, pages) in new_authors {
-        bot.send_message(ChatId(owner), texts::pages_are_yours(&space, pages))
-            .await
-            .ok();
+        let result = bot
+            .send_message(ChatId(owner), texts::pages_are_yours(&space, pages))
+            .await;
+        log_unsent("tell an owner about pages", result);
     }
     Ok(())
 }

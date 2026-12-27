@@ -10,12 +10,12 @@ use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, Mess
 use uuid::Uuid;
 
 use crate::connect;
-use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Page, Pending};
+use crate::db::{self, Deploy, Membership, NewPending, NewPublication, Page, Pending, Published};
 use crate::deploy;
 use crate::github::{self, AddressTaken, Change, FileChange, PageGone, RepoVisibility};
 use crate::manage;
 use crate::page;
-use crate::telegram::{space_buttons, tg_id, App, Tg};
+use crate::telegram::{log_unsent, space_buttons, tg_id, App, Tg};
 use crate::texts;
 
 // Callback data: prefix + draft id. Every handler re-reads the draft and the
@@ -271,9 +271,10 @@ pub async fn on_text(bot: &Tg, msg: &Message, tg_id: i64, text: &str, app: &App)
 
     // The old preview is far up the chat by now: replace it with a fresh one.
     if let (Some(chat_id), Some(message_id)) = (pending.chat_id, pending.message_id) {
-        bot.delete_message(ChatId(chat_id), MessageId(message_id))
-            .await
-            .ok();
+        let result = bot
+            .delete_message(ChatId(chat_id), MessageId(message_id))
+            .await;
+        log_unsent("delete an old preview", result);
     }
     let pending = db::pending(&app.db, pending.id, tg_id)
         .await?
@@ -400,9 +401,8 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             .text(texts::STALE_DRAFT)
             .show_alert(true)
             .await?;
-        bot.edit_message_reply_markup(chat_id, message_id)
-            .await
-            .ok();
+        let result = bot.edit_message_reply_markup(chat_id, message_id).await;
+        log_unsent("remove buttons of an old draft", result);
         return Ok(());
     };
     // The draft and the page belong together: these are the only two ways to go on.
@@ -463,10 +463,11 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             bot.answer_callback_query(q.id.clone()).await?;
             let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
             // Telegram refuses an edit that changes nothing: GitHub is still silent.
-            bot.edit_message_text(chat_id, message_id, text)
+            let result = bot
+                .edit_message_text(chat_id, message_id, text)
                 .reply_markup(keyboard)
-                .await
-                .ok();
+                .await;
+            log_unsent("refresh a preview", result);
         }
         CB_SLUG => {
             db::set_awaiting_slug(&app.db, id, tg_id).await?;
@@ -571,10 +572,11 @@ async fn start_publish(
             .show_alert(true)
             .await?;
         let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
-        bot.edit_message_text(chat_id, message_id, text)
+        let result = bot
+            .edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
-            .await
-            .ok();
+            .await;
+        log_unsent("refresh a preview", result);
         return Ok(());
     }
     if !db::claim_pending(&app.db, pending.id, pending.tg_id).await? {
@@ -628,9 +630,10 @@ async fn run_publish(
         tracing::error!(error = ?e, "failed to release draft");
     }
     if connect::lost_access(bot, app, space).await {
-        bot.edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
-            .await
-            .ok();
+        let result = bot
+            .edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
+            .await;
+        log_unsent("say that a space is lost", result);
         return None;
     }
     if e.is::<PageGone>() {
@@ -639,7 +642,8 @@ async fn run_publish(
             texts::not_replaced(texts::PAGE_NOT_IN_REPO),
             texts::index_hint(space.is_owner())
         );
-        bot.edit_message_text(chat_id, message_id, text).await.ok();
+        let result = bot.edit_message_text(chat_id, message_id, text).await;
+        log_unsent("say that a page is gone", result);
         db::delete_pending(&app.db, pending.id).await.ok();
         return None;
     }
@@ -705,6 +709,7 @@ async fn publish(
     )
     .await?;
 
+    let meta_path = format!("{path}/meta.json");
     let result = async {
         let html = String::from_utf8(p.html.clone()).context("draft is not UTF-8")?;
         let html = page::insert_robots_meta(&html);
@@ -746,7 +751,7 @@ async fn publish(
                         content: Some(html),
                     },
                     FileChange {
-                        path: format!("{path}/meta.json"),
+                        path: meta_path.clone(),
                         content: Some(meta_json),
                     },
                 ],
@@ -773,7 +778,15 @@ async fn publish(
         Some(&sha256),
     )
     .await?;
-    db::upsert_page(&app.db, p.space_id, &path, p.listed, &p.title, p.tg_id, now).await?;
+    let published = Published {
+        path: &path,
+        listed: p.listed,
+        title: &p.title,
+        author_tg_id: p.tg_id,
+        meta_sha: merged.blobs.get(&meta_path).map(String::as_str),
+        at: now,
+    };
+    db::upsert_page(&app.db, p.space_id, &published).await?;
     db::delete_pending(&app.db, p.id).await?;
     tracing::info!(%publication_id, path, pr = merged.pr_number, action, "page merged");
     Ok((deploy, url))

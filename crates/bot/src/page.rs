@@ -92,7 +92,7 @@ pub fn extract_description(html: &str) -> Option<String> {
 /// A title from a `meta.json`, which anybody may have written: the same rules as for a
 /// title from HTML, except that it has no entities.
 pub fn clean_title(title: &str) -> Option<String> {
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = collapse(title);
     (!title.is_empty()).then(|| truncate_words(&title, TITLE_MAX_CHARS))
 }
 
@@ -331,8 +331,14 @@ fn attr<'a>(attrs: &'a Attrs, name: &str) -> Option<&'a str> {
 
 /// Decodes common entities and collapses whitespace.
 fn clean_text(s: &str) -> String {
-    decode_entities(s)
-        .split_whitespace()
+    collapse(&decode_entities(s))
+}
+
+/// Without control characters, which nobody sees and of which Postgres refuses `\0`.
+fn collapse(s: &str) -> String {
+    let words = s.split(|c: char| c.is_whitespace() || c.is_control());
+    words
+        .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -611,6 +617,15 @@ mod tests {
     fn robots_outside_head_does_not_count() {
         let html = r#"<html><head><title>x</title></head><body><meta name="robots" content="index"></body></html>"#;
         assert!(insert_robots_meta(html).starts_with(&format!("<html><head>{ROBOTS_META}")));
+    }
+
+    /// Postgres refuses `\0`, and one such title would stop a whole comparison.
+    #[test]
+    fn titles_have_no_control_characters() {
+        assert_eq!(clean_title("a\0b\u{7}  c\n").as_deref(), Some("a b c"));
+        assert_eq!(clean_title("\0 \u{1b}"), None);
+        let html = "<title>A\0B</title>";
+        assert_eq!(extract_title(html).as_deref(), Some("A B"));
     }
 
     #[test]

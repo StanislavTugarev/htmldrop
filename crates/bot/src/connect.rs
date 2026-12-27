@@ -34,7 +34,7 @@ use crate::db::{
 };
 use crate::github::{self, PagesCheck, UserAccess};
 use crate::sync;
-use crate::telegram::{random_code, tg_id, App, Tg};
+use crate::telegram::{log_unsent, random_code, tg_id, App, Tg};
 use crate::texts;
 
 // Callback data. Payloads are ids only.
@@ -454,9 +454,10 @@ async fn connect_repo(
             tracing::info!(%space_id, tg_id = who.tg_id, repo = name, restored,
                 taken_over = previous_owner.is_some(), "repository connected");
             if let Some(owner) = previous_owner {
-                bot.send_message(ChatId(owner), texts::space_taken_over(&name))
-                    .await
-                    .ok();
+                let result = bot
+                    .send_message(ChatId(owner), texts::space_taken_over(&name))
+                    .await;
+                log_unsent("tell the previous owner about a takeover", result);
             }
             let text = texts::connected(&name, &site, restored, &install_url(&app.cfg));
             return Ok((text, Some(space_id)));
@@ -542,7 +543,8 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
                 let name =
                     texts::display_name(&q.from.first_name, q.from.username.as_deref(), tg_id);
                 let note = texts::member_left(&name, &space.name());
-                bot.send_message(ChatId(space.owner_tg_id), note).await.ok();
+                let result = bot.send_message(ChatId(space.owner_tg_id), note).await;
+                log_unsent("tell the owner that a member has left", result);
             }
             bot.answer_callback_query(q.id.clone())
                 .text(texts::LEFT)
@@ -610,7 +612,8 @@ pub async fn ensure_admin(bot: &Tg, app: &App, space: &Membership) -> Result<()>
     if db::disconnect_former_admin(&app.db, space).await? {
         tracing::warn!(space_id = %space.space_id, "the owner is not an administrator, space disconnected");
         let text = texts::space_lost_admin(&space.name());
-        bot.send_message(ChatId(space.owner_tg_id), text).await.ok();
+        let result = bot.send_message(ChatId(space.owner_tg_id), text).await;
+        log_unsent("tell the owner about lost rights", result);
     }
     bail!("the space's owner is not an administrator of the repository");
 }
@@ -636,12 +639,13 @@ async fn try_lost_access(bot: &Tg, app: &App, space: &Membership) -> Result<bool
     let Some(repo) = github::find_repo(&app.cfg, space).await? else {
         if db::disconnect_space(&app.db, space.space_id, space.installation_id).await? {
             tracing::warn!(space_id = %space.space_id, "access to the repository is lost, space disconnected");
-            bot.send_message(
-                ChatId(space.owner_tg_id),
-                texts::space_lost_owner(&space.name()),
-            )
-            .await
-            .ok();
+            let result = bot
+                .send_message(
+                    ChatId(space.owner_tg_id),
+                    texts::space_lost_owner(&space.name()),
+                )
+                .await;
+            log_unsent("tell the owner about lost access", result);
         }
         // Not lost if the owner has connected it again in the meantime.
         return Ok(connected().await?.is_none());

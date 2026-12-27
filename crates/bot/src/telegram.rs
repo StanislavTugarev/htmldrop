@@ -20,6 +20,7 @@ use teloxide::types::{
     AllowedUpdate, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User,
 };
 use teloxide::update_listeners::{polling_default, webhooks, UpdateListener};
+use teloxide::{ApiError, RequestError};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -166,9 +167,8 @@ async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {
     };
     if let Err(e) = handle_message(&bot, &msg, &user, &app).await {
         tracing::error!(error = ?e, tg_id = user.id.0, "message handler failed");
-        bot.send_message(msg.chat.id, texts::SOMETHING_WRONG)
-            .await
-            .ok();
+        let result = bot.send_message(msg.chat.id, texts::SOMETHING_WRONG).await;
+        log_unsent("report a failed message handler", result);
     }
     Ok(())
 }
@@ -176,12 +176,41 @@ async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {
 async fn on_callback(bot: Tg, q: CallbackQuery, app: App) -> Result<()> {
     if let Err(e) = handle_callback(&bot, &q, &app).await {
         tracing::error!(error = ?e, tg_id = q.from.id.0, "callback handler failed");
-        bot.answer_callback_query(q.id.clone())
+        let result = bot
+            .answer_callback_query(q.id.clone())
             .text(texts::SOMETHING_WRONG)
-            .await
-            .ok();
+            .await;
+        log_unsent("report a failed button handler", result);
     }
     Ok(())
+}
+
+/// For a message whose failure must not stop the work. The log gets what the message was
+/// for and the kind of the failure.
+pub fn log_unsent<T>(what: &'static str, result: Result<T, RequestError>) {
+    match result {
+        // The message already says that.
+        Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => {}
+        Err(e) => tracing::warn!(
+            what,
+            reason = failure_kind(&e),
+            "Telegram did not take a message"
+        ),
+    }
+}
+
+/// Not the error itself: it may repeat the text that was sent.
+fn failure_kind(e: &RequestError) -> String {
+    match e {
+        RequestError::Api(ApiError::CantParseEntities(_)) => "CantParseEntities".into(),
+        RequestError::Api(ApiError::Unknown(_)) => "unknown refusal".into(),
+        RequestError::Api(e) => format!("{e:?}"),
+        RequestError::RetryAfter(wait) => format!("retry after {} seconds", wait.seconds()),
+        RequestError::Network(e) if e.is_timeout() => "timeout".into(),
+        RequestError::Network(_) => "network".into(),
+        RequestError::InvalidJson { .. } => "invalid answer".into(),
+        RequestError::MigrateToChatId(_) | RequestError::Io(_) => "other".into(),
+    }
 }
 
 pub fn tg_id(user: &User) -> Result<i64> {
@@ -282,12 +311,27 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     match command {
         Some(("connect", _)) => return connect::on_connect(bot, msg.chat.id, user, app).await,
         Some(("spaces", _)) => return connect::on_spaces(bot, msg.chat.id, tg_id, app).await,
+        Some(("guide", _)) => {
+            let text = texts::guide(app.cfg.max_html_bytes, can_connect);
+            bot.send_message(msg.chat.id, text).await?;
+            return Ok(());
+        }
+        Some(("help", _)) => {
+            let is_owner = all.iter().any(|s| s.is_owner() && !s.disconnected);
+            bot.send_message(msg.chat.id, texts::help(is_owner, can_connect))
+                .await?;
+            return Ok(());
+        }
         _ => {}
     }
-    let spaces: Vec<Membership> = all.into_iter().filter(|s| !s.disconnected).collect();
+    let (disconnected, spaces): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.disconnected);
     if spaces.is_empty() {
-        bot.send_message(msg.chat.id, texts::no_spaces(can_connect))
-            .await?;
+        let text = if disconnected.is_empty() {
+            texts::welcome()
+        } else {
+            texts::all_disconnected(&disconnected, can_connect)
+        };
+        bot.send_message(msg.chat.id, text).await?;
         return Ok(());
     }
 
@@ -309,10 +353,15 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
 
     // Commands about one space ask which one if there are several.
     let owned: Vec<&Membership> = spaces.iter().filter(|m| m.is_owner()).collect();
-    let is_owner = !owned.is_empty();
     let reply = match command {
-        Some(("start", _)) => texts::greeting(&spaces, is_owner, can_connect),
-        Some(("help", _)) => texts::help(is_owner, can_connect),
+        Some(("start", _)) => {
+            let mut has_pages = false;
+            for space in &spaces {
+                let author = (!space.is_owner()).then_some(tg_id);
+                has_pages |= db::count_pages(&app.db, space.space_id, author).await? > 0;
+            }
+            texts::greeting(&spaces, has_pages)
+        }
         Some(("list", _)) => {
             if let [space] = &spaces[..] {
                 return manage::on_list(bot, msg.chat.id, space, tg_id, app).await;
@@ -351,7 +400,7 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
             }
         },
         Some(_) => texts::UNKNOWN_COMMAND.to_string(),
-        None => texts::help(is_owner, can_connect),
+        None => texts::SEND_A_FILE.to_string(),
     };
     bot.send_message(msg.chat.id, reply).await?;
     Ok(())
@@ -485,6 +534,9 @@ async fn members_view(space: &Membership, app: &App) -> Result<(String, InlineKe
                 format!("{CB_REMOVE_ASK}{}:{}", space.space_id, m.tg_id),
             )]);
         }
+    }
+    if rows.is_empty() {
+        text.push_str(texts::NO_MEMBERS);
     }
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
@@ -698,6 +750,30 @@ mod tests {
         assert_eq!(parse_command("hello", "htmldrop_bot"), None);
         assert_eq!(parse_command("/", "htmldrop_bot"), None);
         assert_eq!(parse_command("", "htmldrop_bot"), None);
+    }
+
+    #[test]
+    fn a_failure_does_not_repeat_the_message() {
+        let text = || "Unsupported start tag \"secret\"".to_string();
+        let unclear = std::io::Error::other(text());
+        for (e, expected) in [
+            (
+                ApiError::CantParseEntities(text()).into(),
+                "CantParseEntities",
+            ),
+            (ApiError::Unknown(text()).into(), "unknown refusal"),
+            (ApiError::BotBlocked.into(), "BotBlocked"),
+            (RequestError::Io(Arc::new(unclear)), "other"),
+            (
+                RequestError::InvalidJson {
+                    source: Arc::new(serde_json::from_str::<i64>("x").unwrap_err()),
+                    raw: text().into(),
+                },
+                "invalid answer",
+            ),
+        ] {
+            assert_eq!(failure_kind(&e), expected);
+        }
     }
 
     #[test]
