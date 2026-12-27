@@ -19,28 +19,30 @@ This repository was made from [htmldrop-template](https://github.com/StanislavTu
 
 ## How to make a page with an AI
 
-The bot takes any self-contained `.html` file. If you make pages with Claude or another AI, start with this prompt (`/guide` in the bot sends it too) and write at the end what the page is about:
+The bot takes any self-contained `.html` file. If you make pages with Claude or another AI, start with this prompt (`/guide` in the bot sends it too). Replace the text in square brackets with a description of your page, and keep in mind that whatever a visitor changes on the page is saved only on that visitor's device.
 
 ```text
-Make a web page as one self-contained .html file.
+Make a web page: [describe the page here]
 
-- Put all CSS, JavaScript and images inside the file. Load nothing from other sites: no CDN, web fonts or trackers.
+Requirements:
+- One self-contained .html file. Put all CSS, JavaScript and images inside it. Load nothing from other sites: no CDN, web fonts or trackers.
 - Start with <!doctype html>. Set the language, UTF-8, a viewport, a short <title> and a <meta name="description">: both are shown in the list of pages.
 - It must work on a phone, in light and dark themes.
-- It is static hosting: there is no server. The page is public, so put no passwords, API keys or private data in it.
+- It is static hosting: there is no server and no shared storage. The page is public, so put no passwords, API keys or private data in it.
+- Anything a visitor changes on the page (checkboxes, notes, votes) can be saved only in that visitor's browser, on that device. Other people and other devices do not see it. If the page has such controls, say so next to them, for example "Saved on this device only".
+- If my description needs changes that everyone can see, do not fake it: tell me before you start that this hosting cannot do it, and ask what to do instead.
 - Keep the file under 5 MB.
 - Other pages share the same localStorage. Start every key with a short name of this page, for example "trip-budget:".
 - Other pages on the same site can read localStorage and cookies, so store no passwords, keys or private data there.
 - Do not depend on window.claude or other chat features. If you use them, check that they exist, and make the page work without them.
 - Give me the result as a file to download.
-
-The page:
 ```
 
 Why the prompt asks for this:
 
 - **One file.** The bot publishes exactly the file that you send. Pictures or scripts next to it are not published, and what is loaded from other sites can disappear or watch your readers.
 - **The title and the description** become the name of the page and the text under it in the navigator. The address is made from the title; you can change it in the preview.
+- **What visitors change.** GitHub Pages only shows files, so checkboxes, notes and votes stay in the browser of the person who made them. An AI can easily make a "shared" list that is not shared; the prompt asks it to warn you first, and to say on the page where the data is.
 - **Names in `localStorage`.** All your pages, also those from other repositories of the same owner, are on one site, `https://<owner>.github.io`. Without a name of its own a page can overwrite what another page has saved.
 - **`window.claude`** exists only inside Claude. The bot warns you if a page calls it without checking.
 
