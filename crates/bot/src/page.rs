@@ -92,7 +92,7 @@ pub fn extract_description(html: &str) -> Option<String> {
 /// A title from a `meta.json`, which anybody may have written: the same rules as for a
 /// title from HTML, except that it has no entities.
 pub fn clean_title(title: &str) -> Option<String> {
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = collapse(title);
     (!title.is_empty()).then(|| truncate_words(&title, TITLE_MAX_CHARS))
 }
 
@@ -331,8 +331,14 @@ fn attr<'a>(attrs: &'a Attrs, name: &str) -> Option<&'a str> {
 
 /// Decodes common entities and collapses whitespace.
 fn clean_text(s: &str) -> String {
-    decode_entities(s)
-        .split_whitespace()
+    collapse(&decode_entities(s))
+}
+
+/// Without control characters, which nobody sees and of which Postgres refuses `\0`.
+fn collapse(s: &str) -> String {
+    let words = s.split(|c: char| c.is_whitespace() || c.is_control());
+    words
+        .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }

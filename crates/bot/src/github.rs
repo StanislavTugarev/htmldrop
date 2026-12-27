@@ -68,6 +68,12 @@ fn status(e: &octocrab::Error) -> Option<(StatusCode, &str)> {
     }
 }
 
+/// The HTTP status of GitHub's answer, if there was one.
+pub fn status_code(e: &anyhow::Error) -> Option<u16> {
+    let error = e.chain().find_map(|cause| cause.downcast_ref());
+    Some(status(error?)?.0.as_u16())
+}
+
 const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
 

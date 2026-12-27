@@ -776,9 +776,8 @@ async fn a_space_has_a_limit_of_pages() {
     t.stop().await;
 }
 
-/// A large repository is read in parts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_large_repository_takes_several_commands() {
+async fn a_large_repository_is_read_at_once() {
     let Some(mut t) = shared(|_| ()).await else {
         return;
     };
@@ -787,14 +786,130 @@ async fn a_large_repository_takes_several_commands() {
     }
     let text = t.index().await;
     assert!(text.contains("in the repository: 130."), "{text}");
-    assert!(text.contains("added: 100."), "{text}");
-    assert!(text.contains("Send /index again in a minute"), "{text}");
-    assert_eq!(t.world.lock().blobs_read, 100);
-    let text = t.index().await;
-    assert!(text.contains("added: 30."), "{text}");
-    assert!(!text.contains("again in a minute"), "{text}");
+    assert!(text.contains("added: 130."), "{text}");
+    assert!(!text.contains("Not read"), "{text}");
     assert_eq!(t.world.lock().blobs_read, 130);
     t.stop().await;
+}
+
+/// A file that GitHub did not give is not a broken file: its page stays as it is, and
+/// everything else is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_file_waits_for_the_next_comparison() {
+    let Some(mut t) = shared(|_| ()).await else {
+        return;
+    };
+    t.add("pages/known", Some(&meta("Known")));
+    assert!(t.index().await.contains("added: 1."));
+    let hash = |t: &Shared| {
+        let pool = t.db.pool.clone();
+        async move {
+            let sql = "SELECT meta_sha FROM pages WHERE path = 'pages/known'";
+            let hash: Option<String> = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            hash.unwrap()
+        }
+    };
+    let before = hash(&t).await;
+
+    t.add("pages/known", Some(&meta("Changed")));
+    t.add("pages/fails", Some(&meta("Fails")));
+    for n in 0..6 {
+        t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
+    }
+    t.world.lock().blob_failures = vec![
+        ("Changed", StatusCode::BAD_GATEWAY),
+        ("Fails", StatusCode::NOT_FOUND),
+    ];
+    let text = t.index().await;
+    assert!(text.contains("in the repository: 8."), "{text}");
+    assert!(text.contains("added: 6."), "{text}");
+    assert!(text.contains("Not read: 2."), "{text}");
+    assert!(text.contains("Send /index again in a minute"), "{text}");
+    assert!(!text.contains("matches"), "{text}");
+    let pages = t.pages().await;
+    assert_eq!(pages.len(), 7);
+    assert_eq!(pages[0], "pages/known|Known|Olga");
+    assert_eq!(hash(&t).await, before);
+
+    // Only what is left is read.
+    t.world.lock().blob_failures.clear();
+    t.world.lock().blobs_read = 0;
+    let text = t.index().await;
+    assert!(text.contains("added: 1, renamed: 1."), "{text}");
+    assert!(!text.contains("Not read"), "{text}");
+    assert_eq!(t.world.lock().blobs_read, 2);
+    assert_eq!(t.pages().await[1], "pages/known|Changed|Olga");
+    t.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_github_is_not_asked_for_every_file() {
+    let Some(mut t) = shared(|_| ()).await else {
+        return;
+    };
+    t.add("pages/gone", Some(&meta("Gone")));
+    assert!(t.index().await.contains("added: 1."));
+    t.remove("pages/gone");
+    for n in 0..100 {
+        t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
+    }
+    t.world.lock().blob_failures = vec![("Page", StatusCode::BAD_GATEWAY)];
+    t.world.lock().blobs_read = 0;
+    let text = t.index().await;
+    assert!(text.contains("removed: 1."), "{text}");
+    assert!(text.contains("Not read: 100."), "{text}");
+    assert_eq!(t.pages().await, Vec::<String>::new());
+    // At most 5 failures and 8 files on their way, 4 requests for each.
+    let requests = t.world.lock().blobs_read;
+    assert!(requests <= 13 * 4, "{requests}");
+    t.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_read_in_time_is_saved() {
+    let Some(mut t) = shared(|_| ()).await else {
+        return;
+    };
+    for n in 0..40 {
+        t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
+    }
+    t.world.lock().blobs_hang_after = Some(20);
+    let text = t.index().await;
+    assert!(text.contains("added: 20."), "{text}");
+    assert!(text.contains("Not read: 20."), "{text}");
+    assert_eq!(t.pages().await.len(), 20);
+
+    t.world.lock().blobs_hang_after = None;
+    t.world.lock().blobs_read = 0;
+    let text = t.index().await;
+    assert!(text.contains("added: 20."), "{text}");
+    assert!(!text.contains("Not read"), "{text}");
+    assert_eq!(t.world.lock().blobs_read, 20);
+    t.stop().await;
+}
+
+/// The App loses the repository between the list of files and the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_lost_while_reading_is_disconnected() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+    ] {
+        let Some(mut t) = shared(|_| ()).await else {
+            return;
+        };
+        for n in 0..3 {
+            t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
+        }
+        t.world.lock().lost_while_reading = Some(status);
+        t.olga.say("/index");
+        t.olga.expect("Comparing").await;
+        t.olga.expect("I have lost access to").await;
+        t.olga.expect("is disconnected from the bot now").await;
+        assert_eq!(t.pages().await, Vec::<String>::new());
+        t.stop().await;
+    }
 }
 
 /// Connecting a repository starts one comparison by itself.

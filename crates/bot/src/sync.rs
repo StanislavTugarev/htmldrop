@@ -8,11 +8,13 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
+use octocrab::Octocrab;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::connect;
@@ -28,14 +30,23 @@ const CB_INDEX: &str = "syi:"; // syi:<space>: `/index` for this space
 const CB_REMOVE: &str = "syr:"; // syr:<space>:<n>: remove up to n pages from the list
 const CB_KEEP: &str = "syk:";
 
-/// `meta.json` files read at once, and at most in one comparison.
+/// `meta.json` files read at once.
 const PARALLEL: usize = 8;
-const READ_LIMIT: usize = 100;
+/// After so many failures in a row GitHub is not asked for the rest.
+const MAX_FAILURES: usize = 5;
 /// A larger `meta.json` counts as broken and is not read.
 const META_MAX_BYTES: u64 = 16 * 1024;
 /// The space is marked for two minutes, and that includes one or two messages to Telegram
 /// before the comparison, 17 seconds each at most. So two comparisons do not overlap.
 const TIME_LIMIT: Duration = Duration::from_secs(50);
+/// Reading files ends after so long, and what was read is saved in the rest of the time.
+const READ_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(40)
+};
+/// How long to wait for the answer whether the repository is still accessible.
+const ACCESS_LIMIT: Duration = Duration::from_secs(5);
 /// So many pages may disappear from the list without a question.
 const REMOVE_FREELY: usize = 3;
 
@@ -151,8 +162,9 @@ async fn run(
     confirmed: usize,
 ) -> Outcome {
     let result = async {
+        let read_until = Instant::now() + READ_LIMIT;
         connect::ensure_admin(bot, app, space).await?;
-        compare(app, space, confirmed).await
+        compare(bot, app, space, confirmed, read_until).await
     };
     let result = tokio::time::timeout(TIME_LIMIT, result).await;
     if let Err(e) = db::end_sync(&app.db, space.space_id, mark).await {
@@ -186,8 +198,9 @@ pub struct Report {
     pub over_limit: usize,
     /// Pages to remove, if there are too many of them to do it without asking.
     pub ask_to_remove: usize,
-    /// Some `meta.json` files were left for the next time.
-    pub unread: bool,
+    /// `meta.json` files that were not read: GitHub failed or the time was over. Their
+    /// pages stay as they are, the next comparison reads them.
+    pub unread: usize,
     /// GitHub has not listed all files, so nothing was removed.
     pub incomplete: bool,
     /// Differences that were left alone: something was published or deleted there in the
@@ -195,7 +208,13 @@ pub struct Report {
     pub recent: usize,
 }
 
-async fn compare(app: &App, space: &Membership, confirmed: usize) -> Result<Report> {
+async fn compare(
+    bot: &Tg,
+    app: &App,
+    space: &Membership,
+    confirmed: usize,
+    read_until: Instant,
+) -> Result<Report> {
     let started = Utc::now();
     let known = db::known_pages(&app.db, space.space_id).await?;
     let busy = db::busy_paths(&app.db, space.space_id).await?;
@@ -256,40 +275,17 @@ async fn compare(app: &App, space: &Membership, confirmed: usize) -> Result<Repo
         let meta = repo.pages.get(&p.path)?;
         (sha(meta) != p.meta_sha && !busy.contains(&p.path)).then_some((&p.path, meta))
     });
-    let mut wanted: Vec<_> = changed.chain(new).collect();
-    let readable = |meta: &Option<MetaFile>| match meta {
-        Some(m) if m.size <= META_MAX_BYTES => Some(m.sha.clone()),
-        _ => None,
-    };
-    let mut reads = 0;
-    let before = wanted.len();
-    wanted.retain(|(_, meta)| {
-        reads += usize::from(readable(meta).is_some());
-        reads <= READ_LIMIT || readable(meta).is_none()
-    });
-    report.unread = wanted.len() < before;
-
-    let mut metas = Vec::new();
-    for part in wanted.chunks(PARALLEL) {
-        let mut tasks = JoinSet::new();
-        for (path, meta) in part {
-            let (gh, space, path) = (gh.clone(), space.clone(), path.to_string());
-            let (sha, readable) = (sha(meta), readable(meta));
-            tasks.spawn(async move {
-                let meta = match readable {
-                    Some(sha) => github::read_meta(&gh, &space, &sha).await?,
-                    None => None,
-                };
-                Ok::<_, anyhow::Error>((path, sha, meta))
-            });
-        }
-        while let Some(read) = tasks.join_next().await {
-            metas.push(read.context("reading a meta.json panicked")??);
-        }
+    let wanted = changed.chain(new);
+    let wanted = wanted.map(|(path, meta)| (path.clone(), meta.clone()));
+    let read = read_metas(&gh, space, wanted.collect(), read_until).await;
+    report.unread = read.unread;
+    // One missing file is only that, but the reason may be the whole repository.
+    if read.refused && lost_access(bot, app, space).await {
+        bail!("access to the repository was lost while reading it");
     }
 
     let (mut add, mut update) = (Vec::new(), Vec::new());
-    for (path, meta_sha, meta) in metas {
+    for (path, meta_sha, meta) in read.metas {
         let title = meta.as_ref().and_then(|m| page::clean_title(&m.title));
         if known_paths.contains(path.as_str()) {
             update.push((path, title, meta_sha));
@@ -315,6 +311,88 @@ async fn compare(app: &App, space: &Membership, confirmed: usize) -> Result<Repo
     };
     report.done = db::apply_sync(&app.db, space, &sync).await?;
     Ok(report)
+}
+
+struct Read {
+    /// Path of the page, hash of its `meta.json`, and what is in it unless it is
+    /// missing or broken.
+    metas: Vec<(String, Option<String>, Option<site::Meta>)>,
+    unread: usize,
+    /// GitHub has answered 401, 403 or 404 at least once.
+    refused: bool,
+}
+
+/// Reads the `meta.json` files of these pages, until the time is over or GitHub fails
+/// several times in a row. A file that could not be read is not a broken one: it is
+/// only counted.
+async fn read_metas(
+    gh: &Octocrab,
+    space: &Membership,
+    pages: Vec<(String, Option<MetaFile>)>,
+    until: Instant,
+) -> Read {
+    let mut read = Read {
+        metas: Vec::new(),
+        unread: 0,
+        refused: false,
+    };
+    let mut queue = Vec::new();
+    for (path, meta) in pages {
+        match meta {
+            Some(meta) if meta.size <= META_MAX_BYTES => queue.push((path, meta.sha)),
+            // Nothing to read, or too much.
+            meta => read.metas.push((path, meta.map(|m| m.sha), None)),
+        }
+    }
+    let total = queue.len();
+    let mut queue = queue.into_iter();
+    let (mut done, mut failures, mut in_a_row) = (0, 0, 0);
+    let mut last_status = None;
+    let mut tasks = JoinSet::new();
+    while in_a_row < MAX_FAILURES {
+        while tasks.len() < PARALLEL && Instant::now() < until {
+            let Some((path, sha)) = queue.next() else {
+                break;
+            };
+            let (gh, space) = (gh.clone(), space.clone());
+            tasks.spawn(async move {
+                let meta = github::read_meta(&gh, &space, &sha).await?;
+                Ok::<_, anyhow::Error>((path, Some(sha), meta))
+            });
+        }
+        // The tasks that are still running are aborted together with the set.
+        let Ok(Some(result)) = tokio::time::timeout_at(until, tasks.join_next()).await else {
+            break;
+        };
+        match result.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(meta) => {
+                read.metas.push(meta);
+                done += 1;
+                in_a_row = 0;
+            }
+            Err(e) => {
+                last_status = github::status_code(&e);
+                read.refused |= matches!(last_status, Some(401 | 403 | 404));
+                failures += 1;
+                in_a_row += 1;
+            }
+        }
+    }
+    read.unread = total - done;
+    if read.unread > 0 {
+        tracing::warn!(space_id = %space.space_id, total, unread = read.unread, failures,
+            last_status, "not all meta.json files read");
+    }
+    read
+}
+
+/// The same as `connect::lost_access`, but does not wait long for GitHub: what was read
+/// has to be saved. A check that takes longer goes on by itself.
+async fn lost_access(bot: &Tg, app: &App, space: &Membership) -> bool {
+    let (bot, app, space) = (bot.clone(), app.clone(), space.clone());
+    let check = tokio::spawn(async move { connect::lost_access(&bot, &app, &space).await });
+    let answer = tokio::time::timeout(ACCESS_LIMIT, check).await;
+    matches!(answer, Ok(Ok(true)))
 }
 
 fn report_view(space: &Membership, report: &Report) -> (String, InlineKeyboardMarkup) {

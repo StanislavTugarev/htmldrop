@@ -1715,62 +1715,72 @@ pub async fn apply_sync(pool: &PgPool, space: &Membership, sync: &Sync) -> Resul
     .await?;
     done.removed = removed.rows_affected() as usize;
 
+    // One query for all pages: there may be hundreds of them.
+    let (mut paths, mut titles, mut shas) = (Vec::new(), Vec::new(), Vec::new());
     for (path, title, meta_sha) in &sync.update {
-        if busy.contains(path) {
-            continue;
-        }
-        let renamed = sqlx::query_scalar!(
-            r#"UPDATE pages p SET title = COALESCE($3, prev.title), meta_sha = $4
-               FROM pages prev
-               WHERE prev.id = p.id AND p.space_id = $1 AND p.path = $2
-               RETURNING p.title <> prev.title AS "renamed!""#,
-            space.space_id,
-            path,
-            title.as_deref(),
-            meta_sha.as_deref()
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        done.renamed += usize::from(renamed == Some(true));
+        paths.push(path.clone());
+        titles.push(title.clone());
+        shas.push(meta_sha.clone());
     }
+    let renamed = sqlx::query_scalar!(
+        r#"UPDATE pages p SET title = COALESCE(found.title, prev.title), meta_sha = found.meta_sha
+           FROM unnest($2::text[], $3::text[], $4::text[]) AS found(path, title, meta_sha)
+           JOIN pages prev ON prev.space_id = $1 AND prev.path = found.path
+           WHERE prev.id = p.id AND p.path <> ALL($5) AND p.updated_at < $6
+           RETURNING p.title <> prev.title AS "renamed!""#,
+        space.space_id,
+        &paths,
+        &titles as &[Option<String>],
+        &shas as &[Option<String>],
+        &busy,
+        sync.started
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    done.renamed = renamed.into_iter().filter(|renamed| *renamed).count();
 
+    let (mut paths, mut titles, mut shas) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut created, mut updated) = (Vec::new(), Vec::new());
     for page in &sync.add {
-        if busy.contains(&page.path) {
-            continue;
-        }
-        // Since the last deletion: before it, that was another page.
-        let author = sqlx::query_scalar!(
-            r#"SELECT tg_id FROM publications p
-               WHERE space_id = $1 AND path = $2 AND action <> 'delete'
-                 AND status NOT IN ('started', 'failed')
-                 AND NOT EXISTS (
-                   SELECT 1 FROM publications d
-                   WHERE d.space_id = $1 AND d.path = $2 AND d.action = 'delete'
-                     AND d.status NOT IN ('started', 'failed') AND d.created_at > p.created_at)
-               ORDER BY created_at LIMIT 1"#,
-            space.space_id,
-            page.path
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let added = sqlx::query!(
-            r#"INSERT INTO pages
-                 (space_id, path, listed, title, meta_sha, author_tg_id, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-               ON CONFLICT (space_id, path) DO NOTHING"#,
-            space.space_id,
-            page.path,
-            page.path.starts_with("pages/"),
-            page.title,
-            page.meta_sha,
-            author.unwrap_or(owner),
-            page.created_at,
-            page.updated_at
-        )
-        .execute(&mut *tx)
-        .await?;
-        done.added += added.rows_affected() as usize;
+        paths.push(page.path.clone());
+        titles.push(page.title.clone());
+        shas.push(page.meta_sha.clone());
+        created.push(page.created_at);
+        updated.push(page.updated_at);
     }
+    // The author is looked for since the last deletion: before it, that was another page.
+    let added = sqlx::query!(
+        r#"INSERT INTO pages
+             (space_id, path, listed, title, meta_sha, author_tg_id, created_at, updated_at)
+           SELECT $1, n.path, n.path LIKE 'pages/%', n.title, n.meta_sha,
+                  COALESCE(
+                    (SELECT p.tg_id FROM publications p
+                     WHERE p.space_id = $1 AND p.path = n.path AND p.action <> 'delete'
+                       AND p.status NOT IN ('started', 'failed')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM publications d
+                         WHERE d.space_id = $1 AND d.path = n.path AND d.action = 'delete'
+                           AND d.status NOT IN ('started', 'failed')
+                           AND d.created_at > p.created_at)
+                     ORDER BY p.created_at LIMIT 1),
+                    $2),
+                  n.created_at, n.updated_at
+           FROM unnest($3::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[])
+             AS n(path, title, meta_sha, created_at, updated_at)
+           WHERE n.path <> ALL($8)
+           ON CONFLICT (space_id, path) DO NOTHING"#,
+        space.space_id,
+        owner,
+        &paths,
+        &titles,
+        &shas as &[Option<String>],
+        &created,
+        &updated,
+        &busy
+    )
+    .execute(&mut *tx)
+    .await?;
+    done.added = added.rows_affected() as usize;
 
     tx.commit().await?;
     Ok(done)
@@ -2717,6 +2727,8 @@ pub mod tests {
             ("pages/busy", old),
             ("pages/old", old),
             ("pages/new", started),
+            ("pages/renamed", old),
+            ("pages/kept", old),
         ] {
             upsert_page(&pool, id, path, true, "T", owner, updated)
                 .await
@@ -2747,19 +2759,36 @@ pub mod tests {
             remove: ["pages/busy", "pages/old", "pages/new"]
                 .map(String::from)
                 .into(),
-            update: vec![("pages/busy".into(), Some("Other".into()), None)],
+            update: ["pages/busy", "pages/new", "pages/renamed", "pages/kept"]
+                .map(|path| {
+                    let title = (path != "pages/kept").then(|| "Other".to_string());
+                    (path.to_string(), title, Some("hash".to_string()))
+                })
+                .into(),
         };
         let done = apply_sync(&pool, &space, &sync).await.unwrap();
         let expected = Synced {
             added: 1,
             removed: 1,
-            renamed: 0,
+            renamed: 1,
         };
         assert_eq!(done, expected);
-        let left = known_pages(&pool, id).await.unwrap();
-        let mut left: Vec<_> = left.iter().map(|p| p.path.as_str()).collect();
-        left.sort();
-        assert_eq!(left, ["p/x", "pages/busy", "pages/new"]);
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT path || ' ' || title || ' ' || COALESCE(meta_sha, '-') FROM pages
+             WHERE space_id = $1 ORDER BY path COLLATE \"C\"",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let expected = [
+            "p/x Found -",
+            "pages/busy T -",
+            "pages/kept T hash",
+            "pages/new T -",
+            "pages/renamed Other hash",
+        ];
+        assert_eq!(left, expected);
         let page = page(&pool, id, "p/x").await.unwrap().unwrap();
         assert!(!page.listed, "the place decides, not meta.json");
     }

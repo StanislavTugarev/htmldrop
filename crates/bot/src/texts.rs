@@ -587,8 +587,12 @@ pub fn synced(space: &str, r: &Report) -> String {
             r.ask_to_remove
         ));
     }
-    if r.unread {
-        text.push_str("\n\nI have not read everything yet. Send /index again in a minute.");
+    if r.unread > 0 {
+        text.push_str(&format!(
+            "\n\n⚠️ Not read: {}. I have left these pages as they are. Send /index again in a \
+             minute.",
+            r.unread
+        ));
     }
     let found = Report {
         found: r.found,

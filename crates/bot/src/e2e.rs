@@ -80,8 +80,14 @@ struct Fake {
     trees_broken: bool,
     /// How many times all files of `main` were listed.
     trees_read: usize,
-    /// Files read one by one.
+    /// Requests for files, one by one.
     blobs_read: usize,
+    /// What GitHub answers instead of a file with this text in it.
+    blob_failures: Vec<(&'static str, StatusCode)>,
+    /// The App is uninstalled as soon as somebody asks for a file.
+    lost_while_reading: Option<StatusCode>,
+    /// GitHub never answers after so many requests for files.
+    blobs_hang_after: Option<usize>,
     /// GitHub says that there are more repositories than it lists.
     incomplete_lists: bool,
 }
@@ -137,6 +143,13 @@ async fn serve(
         if route.contains("/collaborators/") && w.lock().slow_rights {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        if route.contains("/git/blobs/") {
+            let mut w = w.lock();
+            if let Some(status) = w.lost_while_reading {
+                w.installations.clear();
+                return github_error(status, "Gone");
+            }
+        }
         let host = headers.get("host").unwrap().to_str().unwrap();
         if let Some(answer) = w.lock().app_repo(&method, route, token, host) {
             return answer;
@@ -145,6 +158,13 @@ async fn serve(
         let route = route.splitn(3, '/').nth(2).unwrap_or("");
         if route.ends_with("/merge") && w.lock().slow_merges {
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let hangs = {
+            let w = w.lock();
+            w.blobs_hang_after.is_some_and(|n| w.blobs_read >= n)
+        };
+        if hangs && method == Method::GET && route.starts_with("git/blobs/") {
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
         return w.lock().github(&method, route, &json_body);
     }
@@ -434,7 +454,12 @@ impl Fake {
                 self.blobs_read += 1;
                 let mut files = self.main().values();
                 let file = files.find(|f| blob_sha(f) == r["git/blobs/".len()..]);
-                return file.unwrap().clone().into_response();
+                let file = file.unwrap().clone();
+                let failure = self.blob_failures.iter().find(|(t, _)| file.contains(t));
+                return match failure {
+                    Some((_, status)) => github_error(*status, "No file"),
+                    None => file.into_response(),
+                };
             }
             ("GET", r) if r.starts_with("git/trees/") => {
                 // By the commit, as a new page is checked.
