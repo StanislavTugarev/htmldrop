@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
+use site::Lang;
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{Document, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
@@ -108,22 +109,23 @@ async fn target(app: &App, p: &Pending, space: &Membership) -> Result<Target> {
 /// the reason why not. The page is found by its id: another one may have taken the
 /// address since.
 pub async fn replaceable(
+    lang: Lang,
     app: &App,
     page_id: Uuid,
     tg_id: i64,
-) -> Result<std::result::Result<(Page, Membership), &'static str>> {
+) -> Result<std::result::Result<(Page, Membership), String>> {
     let Some(page) = db::page_by_id(&app.db, page_id).await? else {
-        return Ok(Err(texts::PAGE_GONE));
+        return Ok(Err(texts::page_gone(lang)));
     };
     let Some(space) = db::membership(&app.db, page.space_id, tg_id).await? else {
-        return Ok(Err(texts::SPACE_UNAVAILABLE));
+        return Ok(Err(texts::space_unavailable(lang)));
     };
     Ok(if !manage::can_manage(&page, &space, tg_id) {
-        Err(texts::CANNOT_REPLACE)
+        Err(texts::cannot_replace(lang))
     } else if space.blocked {
-        Err(texts::SPACE_BLOCKED_BUTTON)
+        Err(texts::space_blocked_button(lang))
     } else if db::is_being_deleted(&app.db, page_id).await? {
-        Err(texts::ALREADY_DELETING)
+        Err(texts::already_deleting(lang))
     } else {
         Ok((page, space))
     })
@@ -139,6 +141,7 @@ fn space_key(space: &Membership) -> String {
 /// preview, after asking for the space if the member has several.
 pub async fn on_document(
     bot: &Tg,
+    lang: Lang,
     msg: &Message,
     doc: &Document,
     tg_id: i64,
@@ -147,7 +150,7 @@ pub async fn on_document(
 ) -> Result<()> {
     let replaced = match db::expected_replacement(&app.db, tg_id).await? {
         None => None,
-        Some(page_id) => match replaceable(app, page_id, tg_id).await? {
+        Some(page_id) => match replaceable(lang, app, page_id, tg_id).await? {
             Ok(replaced) => Some(replaced),
             // Not a new page instead: the file was meant for that one.
             Err(refusal) => {
@@ -164,14 +167,15 @@ pub async fn on_document(
     let file_name = doc.file_name.as_deref();
     let mime = doc.mime_type.as_ref().map(|m| m.essence_str());
     if !page::is_html_file(file_name, mime) {
-        bot.send_message(msg.chat.id, texts::NOT_HTML_FILE).await?;
+        bot.send_message(msg.chat.id, texts::not_html_file(lang))
+            .await?;
         return Ok(());
     }
     let max = app.cfg.max_html_bytes;
     if doc.file.size as usize > max {
         bot.send_message(
             msg.chat.id,
-            texts::file_problem(&page::FileProblem::TooLarge { max_bytes: max }),
+            texts::file_problem(lang, &page::FileProblem::TooLarge { max_bytes: max }),
         )
         .await?;
         return Ok(());
@@ -185,7 +189,7 @@ pub async fn on_document(
     let html = match page::validate(bytes, max) {
         Ok(html) => html,
         Err(problem) => {
-            bot.send_message(msg.chat.id, texts::file_problem(&problem))
+            bot.send_message(msg.chat.id, texts::file_problem(lang, &problem))
                 .await?;
             return Ok(());
         }
@@ -194,7 +198,7 @@ pub async fn on_document(
     let file_name = file_name.unwrap_or("page.html");
     let title = page::extract_title(&html)
         .or_else(|| page::file_stem(file_name))
-        .unwrap_or_else(|| texts::UNTITLED.to_string());
+        .unwrap_or_else(|| texts::untitled(lang));
     let description = page::extract_description(&html);
     let mut slug = page::suggest_slug(&title);
     let mut unlisted_id = page::random_id(page::UNLISTED_ID_LEN);
@@ -226,7 +230,7 @@ pub async fn on_document(
     .await?;
     let Some(id) = id else {
         tracing::warn!("no room for another draft");
-        bot.send_message(msg.chat.id, texts::NO_ROOM_FOR_DRAFTS)
+        bot.send_message(msg.chat.id, texts::no_room_for_drafts(lang))
             .await?;
         return Ok(());
     };
@@ -236,7 +240,7 @@ pub async fn on_document(
         db::forget_replacement(&app.db, tg_id, page.id).await?;
     } else if spaces.len() > 1 {
         let data = |s: &Membership| format!("{CB_SPACE}{id}:{}", space_key(s));
-        bot.send_message(msg.chat.id, texts::choose_space_for(&title))
+        bot.send_message(msg.chat.id, texts::choose_space_for(lang, &title))
             .reply_markup(space_buttons(spaces, data))
             .await?;
         return Ok(());
@@ -244,25 +248,32 @@ pub async fn on_document(
     let pending = db::pending(&app.db, id, tg_id)
         .await?
         .context("draft vanished right after insert")?;
-    send_preview(bot, msg.chat.id, &pending, space, app).await
+    send_preview(bot, lang, msg.chat.id, &pending, space, app).await
 }
 
 /// Handles plain text while a draft waits for a new slug. Returns false if no
 /// draft is waiting, so the caller can treat the text as something else.
-pub async fn on_text(bot: &Tg, msg: &Message, tg_id: i64, text: &str, app: &App) -> Result<bool> {
+pub async fn on_text(
+    bot: &Tg,
+    lang: Lang,
+    msg: &Message,
+    tg_id: i64,
+    text: &str,
+    app: &App,
+) -> Result<bool> {
     let Some(pending) = db::pending_awaiting_slug(&app.db, tg_id).await? else {
         return Ok(false);
     };
     let Some(space) = db::membership(&app.db, pending.space_id, tg_id).await? else {
         db::delete_pending(&app.db, pending.id).await?;
-        bot.send_message(msg.chat.id, texts::SPACE_UNAVAILABLE)
+        bot.send_message(msg.chat.id, texts::space_unavailable(lang))
             .await?;
         return Ok(true);
     };
     let slug = match page::normalize_manual_slug(text) {
         Ok(slug) => slug,
         Err(problem) => {
-            bot.send_message(msg.chat.id, texts::slug_problem(&problem))
+            bot.send_message(msg.chat.id, texts::slug_problem(lang, &problem))
                 .await?;
             return Ok(true);
         }
@@ -279,18 +290,19 @@ pub async fn on_text(bot: &Tg, msg: &Message, tg_id: i64, text: &str, app: &App)
     let pending = db::pending(&app.db, pending.id, tg_id)
         .await?
         .context("draft vanished after slug change")?;
-    send_preview(bot, msg.chat.id, &pending, &space, app).await?;
+    send_preview(bot, lang, msg.chat.id, &pending, &space, app).await?;
     Ok(true)
 }
 
 async fn send_preview(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     pending: &Pending,
     space: &Membership,
     app: &App,
 ) -> Result<()> {
-    let (text, keyboard) = preview(bot, pending, space, app, None).await?;
+    let (text, keyboard) = preview(bot, lang, pending, space, app, None).await?;
     let sent = bot
         .send_message(chat_id, text)
         .reply_markup(keyboard)
@@ -302,6 +314,7 @@ async fn send_preview(
 /// Preview text and buttons for a draft, optionally prefixed with a notice.
 async fn preview(
     bot: &Tg,
+    lang: Lang,
     p: &Pending,
     space: &Membership,
     app: &App,
@@ -309,9 +322,9 @@ async fn preview(
 ) -> Result<(String, InlineKeyboardMarkup)> {
     let replaced = match p.page_id {
         None => None,
-        Some(page_id) => match replaceable(app, page_id, p.tg_id).await? {
+        Some(page_id) => match replaceable(lang, app, page_id, p.tg_id).await? {
             Ok((page, _)) => Some(page.title),
-            Err(refusal) => return Ok((refusal.to_string(), InlineKeyboardMarkup::default())),
+            Err(refusal) => return Ok((refusal, InlineKeyboardMarkup::default())),
         },
     };
     let path = p.repo_path();
@@ -319,7 +332,7 @@ async fn preview(
         .with_context(|| format!("no public URL for {path}"))?;
     let target = target(app, p, space).await?;
     if target == Target::Unchecked && connect::lost_access(bot, app, space).await {
-        let text = texts::space_lost(&space.name());
+        let text = texts::space_lost(lang, &space.name());
         return Ok((text, InlineKeyboardMarkup::default()));
     }
     // Unlisted pages are only hidden if nobody can browse the repository.
@@ -334,23 +347,26 @@ async fn preview(
             }
         })
     };
-    let text = texts::preview(&texts::Preview {
-        notice,
-        replaces: replaced.as_deref(),
-        title: &p.title,
-        description: p.description.as_deref(),
-        url: &url,
-        listed: p.listed,
-        file_name: &p.file_name,
-        size_bytes: p.html.len(),
-        warnings: &page::warnings(&String::from_utf8_lossy(&p.html)),
-        target,
-        repo_visibility,
-    });
+    let text = texts::preview(
+        lang,
+        &texts::Preview {
+            notice,
+            replaces: replaced.as_deref(),
+            title: &p.title,
+            description: p.description.as_deref(),
+            url: &url,
+            listed: p.listed,
+            file_name: &p.file_name,
+            size_bytes: p.html.len(),
+            warnings: &page::warnings(&String::from_utf8_lossy(&p.html)),
+            target,
+            repo_visibility,
+        },
+    );
 
     let id = p.id;
     let mut rows = Vec::new();
-    let publish_label = texts::publish_button(target);
+    let publish_label = texts::publish_button(lang, target);
     if let Some(label) = publish_label {
         let action = match target {
             Target::Unchecked => CB_CHECK,
@@ -368,24 +384,30 @@ async fn preview(
         let mut second = Vec::new();
         if p.listed {
             second.push(InlineKeyboardButton::callback(
-                texts::CHANGE_SLUG_BUTTON,
+                texts::change_slug_button(lang),
                 format!("{CB_SLUG}{id}"),
             ));
         }
         second.push(InlineKeyboardButton::callback(
-            texts::visibility_button(p.listed),
+            texts::visibility_button(lang, p.listed),
             format!("{CB_VISIBILITY}{id}"),
         ));
         rows.push(second);
     }
     rows.push(vec![InlineKeyboardButton::callback(
-        texts::CANCEL_BUTTON,
+        texts::cancel_button(lang),
         format!("{CB_CANCEL}{id}"),
     )]);
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
 
-pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
+pub async fn on_callback(
+    bot: &Tg,
+    lang: Lang,
+    q: &CallbackQuery,
+    data: &str,
+    app: &App,
+) -> Result<()> {
     let tg_id = tg_id(&q.from)?;
     let (prefix, payload) = data.split_at(CB_PUBLISH.len());
     let (id, space_key) = payload.split_once(':').unwrap_or((payload, ""));
@@ -398,7 +420,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
 
     let Some(pending) = db::pending(&app.db, id, tg_id).await? else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::STALE_DRAFT)
+            .text(texts::stale_draft(lang))
             .show_alert(true)
             .await?;
         let result = bot.edit_message_reply_markup(chat_id, message_id).await;
@@ -411,28 +433,28 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             bot.answer_callback_query(q.id.clone()).await?;
             return Ok(());
         }
-        return match replaceable(app, page_id, tg_id).await? {
+        return match replaceable(lang, app, page_id, tg_id).await? {
             Ok((_, space)) => {
-                start_publish(bot, q, pending, space, true, chat_id, message_id, app).await
+                start_publish(bot, lang, q, pending, space, true, chat_id, message_id, app).await
             }
             Err(refusal) => {
                 db::delete_pending(&app.db, id).await?;
                 bot.answer_callback_query(q.id.clone())
-                    .text(refusal)
+                    .text(&refusal)
                     .show_alert(true)
                     .await?;
-                bot.edit_message_text(chat_id, message_id, texts::not_replaced(refusal))
+                bot.edit_message_text(chat_id, message_id, texts::not_replaced(lang, &refusal))
                     .await?;
                 Ok(())
             }
         };
     }
     if prefix == CB_SPACE {
-        return choose_space(bot, q, &pending, space_key, chat_id, message_id, app).await;
+        return choose_space(bot, lang, q, &pending, space_key, chat_id, message_id, app).await;
     }
     let Some(space) = db::membership(&app.db, pending.space_id, tg_id).await? else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::SPACE_UNAVAILABLE)
+            .text(texts::space_unavailable(lang))
             .await?;
         return Ok(());
     };
@@ -444,7 +466,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             bot.edit_message_text(
                 chat_id,
                 message_id,
-                texts::publish_cancelled(&pending.title),
+                texts::publish_cancelled(lang, &pending.title),
             )
             .await?;
         }
@@ -454,14 +476,14 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             let pending = db::pending(&app.db, id, tg_id)
                 .await?
                 .context("draft vanished")?;
-            let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
+            let (text, keyboard) = preview(bot, lang, &pending, &space, app, None).await?;
             bot.edit_message_text(chat_id, message_id, text)
                 .reply_markup(keyboard)
                 .await?;
         }
         CB_CHECK => {
             bot.answer_callback_query(q.id.clone()).await?;
-            let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
+            let (text, keyboard) = preview(bot, lang, &pending, &space, app, None).await?;
             // Telegram refuses an edit that changes nothing: GitHub is still silent.
             let result = bot
                 .edit_message_text(chat_id, message_id, text)
@@ -472,12 +494,18 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         CB_SLUG => {
             db::set_awaiting_slug(&app.db, id, tg_id).await?;
             bot.answer_callback_query(q.id.clone()).await?;
-            bot.send_message(chat_id, texts::ask_slug(page::SLUG_MAX_LEN, &pending.slug))
-                .await?;
+            bot.send_message(
+                chat_id,
+                texts::ask_slug(lang, page::SLUG_MAX_LEN, &pending.slug),
+            )
+            .await?;
         }
         CB_PUBLISH | CB_OVERWRITE => {
             let warned = prefix == CB_OVERWRITE;
-            start_publish(bot, q, pending, space, warned, chat_id, message_id, app).await?
+            start_publish(
+                bot, lang, q, pending, space, warned, chat_id, message_id, app,
+            )
+            .await?
         }
         _ => {
             bot.answer_callback_query(q.id.clone()).await?;
@@ -487,8 +515,10 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
 }
 
 /// Moves the draft to the chosen space and turns the question into the preview.
+#[allow(clippy::too_many_arguments)]
 async fn choose_space(
     bot: &Tg,
+    lang: Lang,
     q: &CallbackQuery,
     pending: &Pending,
     key: &str,
@@ -502,7 +532,7 @@ async fn choose_space(
         .filter(|s| !s.disconnected && space_key(s) == key);
     let (Some(space), None) = (matching.next(), matching.next()) else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::SPACE_UNAVAILABLE)
+            .text(texts::space_unavailable(lang))
             .await?;
         return Ok(());
     };
@@ -511,7 +541,7 @@ async fn choose_space(
         .await?
         .context("draft vanished")?;
     bot.answer_callback_query(q.id.clone()).await?;
-    let (text, keyboard) = preview(bot, &pending, space, app, None).await?;
+    let (text, keyboard) = preview(bot, lang, &pending, space, app, None).await?;
     bot.edit_message_text(chat_id, message_id, text)
         .reply_markup(keyboard)
         .await?;
@@ -522,6 +552,7 @@ async fn choose_space(
 #[allow(clippy::too_many_arguments)]
 async fn start_publish(
     bot: &Tg,
+    lang: Lang,
     q: &CallbackQuery,
     pending: Pending,
     space: Membership,
@@ -532,7 +563,7 @@ async fn start_publish(
 ) -> Result<()> {
     if space.blocked {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::SPACE_BLOCKED_BUTTON)
+            .text(texts::space_blocked_button(lang))
             .show_alert(true)
             .await?;
         return Ok(());
@@ -540,7 +571,7 @@ async fn start_publish(
     let limit = app.cfg.rate_limit_per_hour;
     if db::publications_last_hour(&app.db, pending.tg_id).await? >= i64::from(limit) {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::rate_limited(limit))
+            .text(texts::rate_limited(lang, limit))
             .show_alert(true)
             .await?;
         return Ok(());
@@ -549,9 +580,9 @@ async fn start_publish(
     // appeared since, or the sender may have lost the owner role.
     let target = target(app, &pending, &space).await?;
     let refusal = match target {
-        Target::Blocked => Some(texts::SLUG_TAKEN),
-        Target::Unchecked => Some(texts::ADDRESS_UNCHECKED),
-        t if t.is_overwrite() && !warned => Some(texts::ADDRESS_TAKEN_NOW),
+        Target::Blocked => Some(texts::slug_taken(lang)),
+        Target::Unchecked => Some(texts::address_unchecked(lang)),
+        t if t.is_overwrite() && !warned => Some(texts::address_taken_now(lang)),
         _ => None,
     };
     let adds_a_page = matches!(target, Target::New | Target::OverwriteUnknown);
@@ -561,7 +592,7 @@ async fn start_publish(
         && db::count_pages(&app.db, space.space_id, None).await? >= i64::from(max_pages)
     {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::too_many_pages(max_pages))
+            .text(texts::too_many_pages(lang, max_pages))
             .show_alert(true)
             .await?;
         return Ok(());
@@ -571,7 +602,7 @@ async fn start_publish(
             .text(refusal)
             .show_alert(true)
             .await?;
-        let (text, keyboard) = preview(bot, &pending, &space, app, None).await?;
+        let (text, keyboard) = preview(bot, lang, &pending, &space, app, None).await?;
         let result = bot
             .edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
@@ -581,20 +612,23 @@ async fn start_publish(
     }
     if !db::claim_pending(&app.db, pending.id, pending.tg_id).await? {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::ALREADY_PUBLISHING)
+            .text(texts::already_publishing(lang))
             .await?;
         return Ok(());
     }
     bot.answer_callback_query(q.id.clone()).await?;
     // Editing without reply_markup also removes the buttons.
-    bot.edit_message_text(chat_id, message_id, texts::publishing(&pending.title))
+    bot.edit_message_text(chat_id, message_id, texts::publishing(lang, &pending.title))
         .await?;
 
     // GitHub calls and deploy polling take minutes: never block the update handler.
     let busy = app.busy.clone().read_owned().await;
     let (bot, app) = (bot.clone(), app.clone());
     tokio::spawn(async move {
-        let merged = run_publish(&bot, &app, pending, &space, target, chat_id, message_id).await;
+        let merged = run_publish(
+            &bot, lang, &app, pending, &space, target, chat_id, message_id,
+        )
+        .await;
         drop(busy);
         if let Some(deploy) = merged {
             deploy::follow(&bot, &app, &space, &deploy).await;
@@ -604,8 +638,10 @@ async fn start_publish(
 }
 
 /// Publishes the draft and shows the outcome. Returns the deploy to wait for.
+#[allow(clippy::too_many_arguments)]
 async fn run_publish(
     bot: &Tg,
+    lang: Lang,
     app: &App,
     pending: Pending,
     space: &Membership,
@@ -619,7 +655,7 @@ async fn run_publish(
     };
     let e = match result {
         Ok((deploy, url)) => {
-            let text = texts::waiting_for_deploy(&pending.title, &url);
+            let text = texts::waiting_for_deploy(lang, &pending.title, &url);
             deploy::edit_status(bot, &deploy, text).await;
             return Some(deploy);
         }
@@ -631,7 +667,7 @@ async fn run_publish(
     }
     if connect::lost_access(bot, app, space).await {
         let result = bot
-            .edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
+            .edit_message_text(chat_id, message_id, texts::space_lost(lang, &space.name()))
             .await;
         log_unsent("say that a space is lost", result);
         return None;
@@ -639,8 +675,8 @@ async fn run_publish(
     if e.is::<PageGone>() {
         let text = format!(
             "{} {}",
-            texts::not_replaced(texts::PAGE_NOT_IN_REPO),
-            texts::index_hint(space.is_owner())
+            texts::not_replaced(lang, &texts::page_not_in_repo(lang)),
+            texts::index_hint(lang, space.is_owner())
         );
         let result = bot.edit_message_text(chat_id, message_id, text).await;
         log_unsent("say that a page is gone", result);
@@ -649,10 +685,10 @@ async fn run_publish(
     }
     // Give the buttons back so the user can retry.
     let notice = match e.downcast_ref::<AddressTaken>() {
-        Some(_) => texts::ADDRESS_TAKEN_NOW,
-        None => texts::PUBLISH_FAILED,
+        Some(_) => texts::address_taken_now(lang),
+        None => texts::publish_failed(lang),
     };
-    let edited = match preview(bot, &pending, space, app, Some(notice)).await {
+    let edited = match preview(bot, lang, &pending, space, app, Some(&notice)).await {
         Ok((text, keyboard)) => bot
             .edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
@@ -745,6 +781,7 @@ async fn publish(
                 // The last look, on the commit that ours goes on top of.
                 new_dir: (target == Target::New).then_some(path.as_str()),
                 existing_dir: (target == Target::Replace).then_some(path.as_str()),
+                unchanged: None,
                 files: vec![
                     FileChange {
                         path: format!("{path}/index.html"),

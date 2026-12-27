@@ -1,4 +1,4 @@
-//! Connecting repositories through the GitHub App: `/connect` with its web pages,
+//! Account repositories through the GitHub App: `/connect` with its web pages,
 //! `/spaces`, and noticing that access is gone.
 //!
 //! The way of a user: link in Telegram → our page asks to confirm the Telegram
@@ -24,22 +24,24 @@ use rand::RngExt;
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use site::Lang;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, User};
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::{
-    self, BlockTarget, CodeOutcome, ConnectOption, ConnectOutcome, Connecting, Membership,
+    self, Account, BlockTarget, CodeOutcome, ConnectOption, ConnectOutcome, Membership,
 };
 use crate::github::{self, PagesCheck, UserAccess};
+use crate::language;
 use crate::sync;
-use crate::telegram::{log_unsent, random_code, tg_id, App, Tg};
+use crate::telegram::{account_of, log_unsent, random_code, tg_id, App, Tg};
 use crate::texts;
 
 // Callback data. Payloads are ids only.
 const CB_OPTION: &str = "cno:"; // cno:<option>: connect this repository
-const CB_SPACES: &str = "spl:"; // spl: back to the list of spaces
+pub const CB_SPACES: &str = "spl:"; // spl: back to the list of spaces
 const CB_DISCONNECT_ASK: &str = "spd:"; // spd:<space>: ask to confirm
 const CB_DISCONNECT: &str = "spy:"; // spy:<space>: confirmed
 const CB_LEAVE_ASK: &str = "sla:"; // sla:<space>: ask to confirm
@@ -65,32 +67,30 @@ pub fn is_connect_callback(data: &str) -> bool {
     .any(|p| data.starts_with(p))
 }
 
-fn connecting(user: &User) -> Result<Connecting> {
-    Ok(Connecting {
-        tg_id: tg_id(user)?,
-        username: user.username.clone(),
-        first_name: user.first_name.clone(),
-    })
-}
-
 /// `/connect`: sends a personal link.
-pub async fn on_connect(bot: &Tg, chat_id: ChatId, user: &User, app: &App) -> Result<()> {
-    let who = connecting(user)?;
+pub async fn on_connect(
+    bot: &Tg,
+    lang: Lang,
+    chat_id: ChatId,
+    user: &User,
+    app: &App,
+) -> Result<()> {
+    let who = account_of(user, lang)?;
     if !app.cfg.can_connect(who.tg_id) {
-        bot.send_message(chat_id, texts::CONNECT_UNAVAILABLE)
+        bot.send_message(chat_id, texts::connect_unavailable(lang))
             .await?;
         return Ok(());
     }
     let link = random_code(SECRET_LEN);
     let limit = app.cfg.connects_per_hour;
     if !db::start_connect(&app.db, &link, &who, limit).await? {
-        bot.send_message(chat_id, texts::connect_limited(limit))
+        bot.send_message(chat_id, texts::connect_limited(lang, limit))
             .await?;
         return Ok(());
     }
     let url = format!("{}/github/connect?t={link}", app.cfg.github_app.base_url);
-    let button = InlineKeyboardButton::url(texts::CONNECT_BUTTON, Url::parse(&url)?);
-    bot.send_message(chat_id, texts::connect_intro())
+    let button = InlineKeyboardButton::url(texts::connect_button(lang), Url::parse(&url)?);
+    bot.send_message(chat_id, texts::connect_intro(lang))
         .reply_markup(InlineKeyboardMarkup::new([[button]]))
         .await?;
     Ok(())
@@ -116,12 +116,13 @@ fn code_hash(cfg: &Config, code: &str) -> Vec<u8> {
 /// the text as something else.
 pub async fn on_code(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     user: &User,
     code: &str,
     app: &App,
 ) -> Result<bool> {
-    let who = connecting(user)?;
+    let who = account_of(user, lang)?;
     let options = match db::take_code(&app.db, who.tg_id, &code_hash(&app.cfg, code)).await? {
         CodeOutcome::NotExpected => return Ok(false),
         CodeOutcome::Foreign => {
@@ -129,23 +130,23 @@ pub async fn on_code(
                 tg_id = who.tg_id,
                 "code of another person's /connect, attempt cancelled"
             );
-            bot.send_message(chat_id, texts::CODE_FOREIGN).await?;
+            bot.send_message(chat_id, texts::code_foreign(lang)).await?;
             return Ok(true);
         }
         CodeOutcome::Wrong { tries_left } => {
-            bot.send_message(chat_id, texts::code_wrong(tries_left))
+            bot.send_message(chat_id, texts::code_wrong(lang, tries_left))
                 .await?;
             return Ok(true);
         }
         CodeOutcome::Accepted(options) => options,
     };
     if !app.cfg.can_connect(who.tg_id) {
-        bot.send_message(chat_id, texts::CONNECT_UNAVAILABLE)
+        bot.send_message(chat_id, texts::connect_unavailable(lang))
             .await?;
         return Ok(true);
     }
     if let [only] = &options[..] {
-        connect_and_report(bot, chat_id, app, &who, only).await?;
+        connect_and_report(bot, lang, chat_id, app, &who, only).await?;
         return Ok(true);
     }
     let rows = options.iter().take(MAX_OPTIONS).map(|o| {
@@ -153,9 +154,12 @@ pub async fn on_code(
         vec![InlineKeyboardButton::callback(o.repo.full_name(), data)]
     });
     let more = options.len() > MAX_OPTIONS;
-    bot.send_message(chat_id, texts::choose_repo(more, &install_url(&app.cfg)))
-        .reply_markup(InlineKeyboardMarkup::new(rows))
-        .await?;
+    bot.send_message(
+        chat_id,
+        texts::choose_repo(lang, more, &install_url(&app.cfg)),
+    )
+    .reply_markup(InlineKeyboardMarkup::new(rows))
+    .await?;
     Ok(true)
 }
 
@@ -171,8 +175,11 @@ pub fn router(app: App) -> Router {
 
 const PAGE: &str = include_str!("connect.html");
 
-fn page(status: StatusCode, title: &str, body: &str) -> Response {
-    let html = PAGE.replace("{title}", title).replace("{body}", body);
+fn page(status: StatusCode, lang: Lang, (title, body): (String, String)) -> Response {
+    let html = PAGE
+        .replace("{lang}", lang.code())
+        .replace("{title}", &title)
+        .replace("{body}", &body);
     let headers = [
         (header::CONTENT_TYPE, "text/html; charset=utf-8"),
         (header::CACHE_CONTROL, "no-store"),
@@ -189,15 +196,32 @@ fn page(status: StatusCode, title: &str, body: &str) -> Response {
     (status, headers, html).into_response()
 }
 
-fn failed(e: anyhow::Error) -> Response {
+fn failed(lang: Lang, e: anyhow::Error) -> Response {
     tracing::error!(error = ?e, "connecting a repository failed");
-    let (title, body) = texts::WEB_FAILED;
-    page(StatusCode::INTERNAL_SERVER_ERROR, title, body)
+    let text = texts::web_failed(lang);
+    page(StatusCode::INTERNAL_SERVER_ERROR, lang, text)
 }
 
-fn expired() -> Response {
-    let (title, body) = texts::WEB_EXPIRED;
-    page(StatusCode::FORBIDDEN, title, body)
+fn expired(lang: Lang) -> Response {
+    page(StatusCode::FORBIDDEN, lang, texts::web_expired(lang))
+}
+
+/// The first language that the browser asks for. Only for people whose attempt is not
+/// known.
+fn browser_language(headers: &HeaderMap) -> Lang {
+    let wanted = headers.get(header::ACCEPT_LANGUAGE);
+    let wanted = wanted.and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let first = wanted.split([',', ';', '-']).next().unwrap_or_default();
+    Lang::from_code(&first.trim().to_lowercase()).unwrap_or_default()
+}
+
+/// The language of whoever started the attempt that goes on in this browser.
+async fn attempt_language(app: &App, headers: &HeaderMap) -> Lang {
+    let known = match cookie(headers) {
+        Some(browser) => db::connect_language(&app.db, browser).await.ok().flatten(),
+        None => None,
+    };
+    known.unwrap_or_else(|| browser_language(headers))
 }
 
 fn redirect(url: &str) -> Response {
@@ -242,35 +266,40 @@ struct Link {
 
 /// Shows which Telegram account the link belongs to. Changes nothing: links are
 /// also opened by previews and scanners.
-async fn show_confirmation(State(app): State<App>, Query(link): Query<Link>) -> Response {
+async fn show_confirmation(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(link): Query<Link>,
+) -> Response {
     match db::connect_request(&app.db, &link.t).await {
         Ok(Some(who)) => {
             let account = texts::account(who.username.as_deref(), &who.first_name, who.tg_id);
-            let (title, body) = texts::web_confirm(&account, &link.t);
-            page(StatusCode::OK, title, &body)
+            let text = texts::web_confirm(who.lang, &account, &link.t);
+            page(StatusCode::OK, who.lang, text)
         }
-        Ok(None) => expired(),
-        Err(e) => failed(e),
+        Ok(None) => expired(browser_language(&headers)),
+        Err(e) => failed(browser_language(&headers), e),
     }
 }
 
 async fn confirm(State(app): State<App>, headers: HeaderMap, Form(link): Form<Link>) -> Response {
     try_confirm(&app, &headers, &link.t)
         .await
-        .unwrap_or_else(failed)
+        .unwrap_or_else(|e| failed(browser_language(&headers), e))
 }
 
 async fn try_confirm(app: &App, headers: &HeaderMap, link: &str) -> Result<Response> {
+    let lang = browser_language(headers);
     // A form on somebody else's site must not confirm on the user's behalf.
     let own = Url::parse(&app.cfg.github_app.base_url)?.origin();
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if origin != Some(own.ascii_serialization().as_str()) {
         tracing::warn!(?origin, "confirmation from another site rejected");
-        return Ok(expired());
+        return Ok(expired(lang));
     }
     let (browser, state) = (random_code(SECRET_LEN), random_code(SECRET_LEN));
     if !db::confirm_connect(&app.db, link, &browser, &state).await? {
-        return Ok(expired());
+        return Ok(expired(lang));
     }
     let mut response = redirect(&sign_in_url(&app.cfg, &state)?);
     let cookie = format!("{COOKIE}={browser}; Path=/; Max-Age=900; Secure; HttpOnly; SameSite=Lax");
@@ -284,16 +313,17 @@ async fn try_confirm(app: &App, headers: &HeaderMap, link: &str) -> Result<Respo
 /// Nothing in the URL is trusted: the user signs in again, which takes no clicks,
 /// and GitHub tells us what they can access now.
 async fn setup(State(app): State<App>, headers: HeaderMap) -> Response {
+    let lang = attempt_language(&app, &headers).await;
     let result = async {
         let state = random_code(SECRET_LEN);
         match cookie(&headers) {
             Some(browser) if db::renew_connect_state(&app.db, browser, &state).await? => {
                 Ok(redirect(&sign_in_url(&app.cfg, &state)?))
             }
-            _ => Ok(expired()),
+            _ => Ok(expired(lang)),
         }
     };
-    result.await.unwrap_or_else(failed)
+    result.await.unwrap_or_else(|e| failed(lang, e))
 }
 
 #[derive(Deserialize)]
@@ -309,23 +339,28 @@ async fn callback(
     headers: HeaderMap,
     Query(answer): Query<Answer>,
 ) -> Response {
-    try_callback(&app, cookie(&headers), answer)
+    let lang = attempt_language(&app, &headers).await;
+    try_callback(&app, lang, cookie(&headers), answer)
         .await
-        .unwrap_or_else(failed)
+        .unwrap_or_else(|e| failed(lang, e))
 }
 
-async fn try_callback(app: &App, browser: Option<&str>, answer: Answer) -> Result<Response> {
+async fn try_callback(
+    app: &App,
+    lang: Lang,
+    browser: Option<&str>,
+    answer: Answer,
+) -> Result<Response> {
     let browser = browser.unwrap_or_default();
     let Some(who) = db::take_connect_state(&app.db, browser, &answer.state).await? else {
         tracing::warn!("GitHub sign-in without a matching cookie and state rejected");
-        return Ok(expired());
+        return Ok(expired(lang));
     };
     if !app.cfg.can_connect(who.tg_id) {
-        return Ok(expired());
+        return Ok(expired(lang));
     }
     let Some(code) = answer.code else {
-        let (title, body) = texts::WEB_CANCELLED;
-        return Ok(page(StatusCode::OK, title, body));
+        return Ok(page(StatusCode::OK, lang, texts::web_cancelled(lang)));
     };
     let access = github::user_access(&app.cfg, &code).await?;
     if !access.installed {
@@ -335,10 +370,11 @@ async fn try_callback(app: &App, browser: Option<&str>, answer: Answer) -> Resul
 }
 
 /// Remembers the repositories that can be connected and shows the code for it.
-async fn offer(app: &App, who: &Connecting, browser: &str, access: UserAccess) -> Result<Response> {
+async fn offer(app: &App, who: &Account, browser: &str, access: UserAccess) -> Result<Response> {
+    let lang = who.lang;
     if db::is_blocked(&app.db, BlockTarget::Github(access.user_id)).await? {
-        let (title, body) = texts::web_github_blocked();
-        return Ok(page(StatusCode::FORBIDDEN, title, &body));
+        let text = texts::web_github_blocked(lang);
+        return Ok(page(StatusCode::FORBIDDEN, lang, text));
     }
     let spaces = db::memberships(&app.db, who.tg_id).await?;
     let connected: Vec<_> = spaces
@@ -356,9 +392,9 @@ async fn offer(app: &App, who: &Connecting, browser: &str, access: UserAccess) -
             .iter()
             .map(|r| (r.repo.full_name(), r.admin))
             .collect();
-        let (title, body) = texts::web_nothing_to_connect(&skipped, &install_url(&app.cfg));
+        let text = texts::web_nothing_to_connect(lang, &skipped, &install_url(&app.cfg));
         // The attempt goes on: GitHub sends the user back to `setup`.
-        return Ok(page(StatusCode::OK, title, &body));
+        return Ok(page(StatusCode::OK, lang, text));
     }
     // Someone may let the App into every repository they have: likely ones go first.
     new.sort_by_key(|r| !r.has_pages);
@@ -376,26 +412,27 @@ async fn offer(app: &App, who: &Connecting, browser: &str, access: UserAccess) -
 
     let code = format!("{:06}", rand::rng().random_range(0..1_000_000));
     if !db::expect_code(&app.db, browser, &code_hash(&app.cfg, &code), &options).await? {
-        return Ok(expired());
+        return Ok(expired(lang));
     }
     let account = texts::account(who.username.as_deref(), &who.first_name, who.tg_id);
-    let (title, body) = texts::web_code(&account, &code, &app.bot_username);
-    Ok(page(StatusCode::OK, title, &body))
+    let text = texts::web_code(lang, &account, &code, &app.bot_username);
+    Ok(page(StatusCode::OK, lang, text))
 }
 
 /// Connects a repository and tells the user how it went.
 async fn connect_and_report(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     app: &App,
-    who: &Connecting,
+    who: &Account,
     option: &ConnectOption,
 ) -> Result<()> {
-    let (text, space_id) = match connect_repo(bot, app, who, option).await {
+    let (text, space_id) = match connect_repo(bot, lang, app, who, option).await {
         Ok(result) => result,
         Err(e) => {
             tracing::error!(error = ?e, "connecting a repository failed");
-            (texts::connect_failed(&option.repo.full_name()), None)
+            (texts::connect_failed(lang, &option.repo.full_name()), None)
         }
     };
     bot.send_message(chat_id, text).await?;
@@ -406,13 +443,13 @@ async fn connect_and_report(
     // `/connect`.
     let started = async {
         match db::membership(&app.db, space_id, who.tg_id).await? {
-            Some(space) => sync::after_connect(bot, chat_id, space, app).await,
+            Some(space) => sync::after_connect(bot, lang, chat_id, space, app).await,
             None => Ok(()),
         }
     };
     if let Err(e) = started.await {
         tracing::error!(error = ?e, %space_id, "pages of a connected repository not read");
-        bot.send_message(chat_id, texts::SYNC_FAILED_AFTER_CONNECT)
+        bot.send_message(chat_id, texts::sync_failed_after_connect(lang))
             .await?;
     }
     Ok(())
@@ -423,8 +460,9 @@ async fn connect_and_report(
 /// error.
 async fn connect_repo(
     bot: &Tg,
+    lang: Lang,
     app: &App,
-    who: &Connecting,
+    who: &Account,
     option: &ConnectOption,
 ) -> Result<(String, Option<Uuid>)> {
     let repo = &option.repo;
@@ -432,8 +470,8 @@ async fn connect_repo(
     let gh = github::installation_client(&app.cfg, option.installation_id, Some(repo.id))?;
     let site = match github::check_pages(&gh, repo).await? {
         PagesCheck::Ready(url) => url,
-        PagesCheck::NoPages => return Ok((texts::connect_no_pages(&name), None)),
-        PagesCheck::NoWorkflow => return Ok((texts::connect_no_workflow(&name), None)),
+        PagesCheck::NoPages => return Ok((texts::connect_no_pages(lang, &name), None)),
+        PagesCheck::NoWorkflow => return Ok((texts::connect_no_workflow(lang, &name), None)),
     };
     let outcome = db::connect_space(
         &app.db,
@@ -454,25 +492,28 @@ async fn connect_repo(
             tracing::info!(%space_id, tg_id = who.tg_id, repo = name, restored,
                 taken_over = previous_owner.is_some(), "repository connected");
             if let Some(owner) = previous_owner {
+                let owner_lang = db::language_of(&app.db, owner).await;
                 let result = bot
-                    .send_message(ChatId(owner), texts::space_taken_over(&name))
+                    .send_message(ChatId(owner), texts::space_taken_over(owner_lang, &name))
                     .await;
                 log_unsent("tell the previous owner about a takeover", result);
             }
-            let text = texts::connected(&name, &site, restored, &install_url(&app.cfg));
+            let text = texts::connected(lang, &name, &site, restored, &install_url(&app.cfg));
             return Ok((text, Some(space_id)));
         }
-        ConnectOutcome::TakenByOther => texts::connect_taken(&name),
-        ConnectOutcome::Blocked => texts::connect_blocked(&name),
-        ConnectOutcome::TooMany => texts::too_many_spaces(&name, app.cfg.max_spaces_per_person),
+        ConnectOutcome::TakenByOther => texts::connect_taken(lang, &name),
+        ConnectOutcome::Blocked => texts::connect_blocked(lang, &name),
+        ConnectOutcome::TooMany => {
+            texts::too_many_spaces(lang, &name, app.cfg.max_spaces_per_person)
+        }
     };
     Ok((refusal, None))
 }
 
 // --- /spaces ---------------------------------------------------------------
 
-pub async fn on_spaces(bot: &Tg, chat_id: ChatId, tg_id: i64, app: &App) -> Result<()> {
-    let (text, keyboard) = spaces_view(app, tg_id).await?;
+pub async fn on_spaces(bot: &Tg, lang: Lang, chat_id: ChatId, tg_id: i64, app: &App) -> Result<()> {
+    let (text, keyboard) = spaces_view(lang, app, tg_id).await?;
     bot.send_message(chat_id, text)
         .reply_markup(keyboard)
         .await?;
@@ -483,24 +524,38 @@ fn can_disconnect(space: &Membership) -> bool {
     space.is_owner() && !space.disconnected
 }
 
-async fn spaces_view(app: &App, tg_id: i64) -> Result<(String, InlineKeyboardMarkup)> {
+async fn spaces_view(lang: Lang, app: &App, tg_id: i64) -> Result<(String, InlineKeyboardMarkup)> {
     let spaces = db::memberships(&app.db, tg_id).await?;
-    let text = texts::spaces(&spaces, app.cfg.can_connect(tg_id));
-    let rows = spaces.iter().filter_map(|s| {
-        let (label, data) = if can_disconnect(s) {
-            (texts::disconnect_button(&s.name()), CB_DISCONNECT_ASK)
+    let text = texts::spaces(lang, &spaces, app.cfg.can_connect(tg_id));
+    let mut rows = Vec::new();
+    for s in &spaces {
+        let mut button = |label, data| rows.push([InlineKeyboardButton::callback(label, data)]);
+        if can_disconnect(s) {
+            button(
+                texts::site_language_button(lang, &s.name()),
+                language::site_callback(s),
+            );
+            button(
+                texts::disconnect_button(lang, &s.name()),
+                format!("{CB_DISCONNECT_ASK}{}", s.space_id),
+            );
         } else if !s.is_owner() {
-            (texts::leave_button(&s.name()), CB_LEAVE_ASK)
-        } else {
-            return None;
-        };
-        let data = format!("{data}{}", s.space_id);
-        Some(vec![InlineKeyboardButton::callback(label, data)])
-    });
+            button(
+                texts::leave_button(lang, &s.name()),
+                format!("{CB_LEAVE_ASK}{}", s.space_id),
+            );
+        }
+    }
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
 
-pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
+pub async fn on_callback(
+    bot: &Tg,
+    lang: Lang,
+    q: &CallbackQuery,
+    data: &str,
+    app: &App,
+) -> Result<()> {
     let tg_id = tg_id(&q.from)?;
     let (prefix, payload) = data.split_at(CB_OPTION.len());
     let Some(message) = &q.message else {
@@ -513,19 +568,27 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         let option = db::connect_option(&app.db, payload.parse()?, tg_id).await?;
         let Some(option) = option.filter(|_| app.cfg.can_connect(tg_id)) else {
             bot.answer_callback_query(q.id.clone())
-                .text(texts::OPTION_EXPIRED)
+                .text(texts::option_expired(lang))
                 .show_alert(true)
                 .await?;
             return Ok(());
         };
         bot.answer_callback_query(q.id.clone()).await?;
         // A new message: the other repositories can be connected too.
-        return connect_and_report(bot, chat_id, app, &connecting(&q.from)?, &option).await;
+        return connect_and_report(
+            bot,
+            lang,
+            chat_id,
+            app,
+            &account_of(&q.from, lang)?,
+            &option,
+        )
+        .await;
     }
 
     let (text, keyboard) = if prefix == CB_SPACES {
         bot.answer_callback_query(q.id.clone()).await?;
-        spaces_view(app, tg_id).await?
+        spaces_view(lang, app, tg_id).await?
     } else if [CB_LEAVE_ASK, CB_LEAVE].contains(&prefix) {
         // A disconnected space can be left too.
         let space_id: Uuid = payload.parse()?;
@@ -533,7 +596,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         let space = spaces.into_iter().find(|s| s.space_id == space_id);
         let Some(space) = space.filter(|s| !s.is_owner()) else {
             bot.answer_callback_query(q.id.clone())
-                .text(texts::SPACE_UNAVAILABLE)
+                .text(texts::space_unavailable(lang))
                 .await?;
             return Ok(());
         };
@@ -542,31 +605,32 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
                 tracing::info!(%space_id, tg_id, "member left the space");
                 let name =
                     texts::display_name(&q.from.first_name, q.from.username.as_deref(), tg_id);
-                let note = texts::member_left(&name, &space.name());
+                let owner_lang = db::language_of(&app.db, space.owner_tg_id).await;
+                let note = texts::member_left(owner_lang, &name, &space.name());
                 let result = bot.send_message(ChatId(space.owner_tg_id), note).await;
                 log_unsent("tell the owner that a member has left", result);
             }
             bot.answer_callback_query(q.id.clone())
-                .text(texts::LEFT)
+                .text(texts::left(lang))
                 .await?;
-            spaces_view(app, tg_id).await?
+            spaces_view(lang, app, tg_id).await?
         } else {
             bot.answer_callback_query(q.id.clone()).await?;
             let pages = db::count_pages(&app.db, space_id, Some(tg_id)).await?;
             let keyboard = InlineKeyboardMarkup::new([[
                 InlineKeyboardButton::callback(
-                    texts::LEAVE_CONFIRM_BUTTON,
+                    texts::leave_confirm_button(lang),
                     format!("{CB_LEAVE}{space_id}"),
                 ),
-                InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_SPACES),
+                InlineKeyboardButton::callback(texts::cancel_button(lang), CB_SPACES),
             ]]);
-            (texts::leave_confirm(&space.name(), pages), keyboard)
+            (texts::leave_confirm(lang, &space.name(), pages), keyboard)
         }
     } else {
         let space = db::membership(&app.db, payload.parse()?, tg_id).await?;
         let Some(space) = space.filter(can_disconnect) else {
             bot.answer_callback_query(q.id.clone())
-                .text(texts::SPACE_UNAVAILABLE)
+                .text(texts::space_unavailable(lang))
                 .await?;
             return Ok(());
         };
@@ -575,19 +639,19 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
                 tracing::info!(space_id = %space.space_id, tg_id, "space disconnected by its owner");
             }
             bot.answer_callback_query(q.id.clone())
-                .text(texts::DISCONNECTED)
+                .text(texts::disconnected(lang))
                 .await?;
-            spaces_view(app, tg_id).await?
+            spaces_view(lang, app, tg_id).await?
         } else {
             bot.answer_callback_query(q.id.clone()).await?;
             let keyboard = InlineKeyboardMarkup::new([[
                 InlineKeyboardButton::callback(
-                    texts::DISCONNECT_CONFIRM_BUTTON,
+                    texts::disconnect_confirm_button(lang),
                     format!("{CB_DISCONNECT}{}", space.space_id),
                 ),
-                InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_SPACES),
+                InlineKeyboardButton::callback(texts::cancel_button(lang), CB_SPACES),
             ]]);
-            (texts::disconnect_confirm(&space.name()), keyboard)
+            (texts::disconnect_confirm(lang, &space.name()), keyboard)
         }
     };
     bot.edit_message_text(chat_id, message_id, text)
@@ -611,7 +675,8 @@ pub async fn ensure_admin(bot: &Tg, app: &App, space: &Membership) -> Result<()>
     }
     if db::disconnect_former_admin(&app.db, space).await? {
         tracing::warn!(space_id = %space.space_id, "the owner is not an administrator, space disconnected");
-        let text = texts::space_lost_admin(&space.name());
+        let lang = db::language_of(&app.db, space.owner_tg_id).await;
+        let text = texts::space_lost_admin(lang, &space.name());
         let result = bot.send_message(ChatId(space.owner_tg_id), text).await;
         log_unsent("tell the owner about lost rights", result);
     }
@@ -639,10 +704,11 @@ async fn try_lost_access(bot: &Tg, app: &App, space: &Membership) -> Result<bool
     let Some(repo) = github::find_repo(&app.cfg, space).await? else {
         if db::disconnect_space(&app.db, space.space_id, space.installation_id).await? {
             tracing::warn!(space_id = %space.space_id, "access to the repository is lost, space disconnected");
+            let lang = db::language_of(&app.db, space.owner_tg_id).await;
             let result = bot
                 .send_message(
                     ChatId(space.owner_tg_id),
-                    texts::space_lost_owner(&space.name()),
+                    texts::space_lost_owner(lang, &space.name()),
                 )
                 .await;
             log_unsent("tell the owner about lost access", result);

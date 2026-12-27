@@ -119,7 +119,7 @@ And the full version of `/guide`: the prompt for an AI, why it asks for what it 
 
 A guideline; justified changes go in the report.
 
-- `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT)`
+- `users(tg_id BIGINT PK, username TEXT NULL, first_name TEXT, language TEXT NULL CHECK IN ('en','es','ru'))`
 - `spaces(id UUID PK, owner_tg_id BIGINT → users, github_owner TEXT, github_repo TEXT, installation_id BIGINT NULL, repo_id BIGINT NULL UNIQUE, pages_base_url TEXT, disconnected_at NULL, owner_github_id BIGINT NULL, admin_checked_at NULL, next_sync_at NULL, next_sync_confirm_at NULL, syncing_until NULL, created_at, UNIQUE(github_owner, github_repo))`
 - `memberships(space_id → spaces, tg_id → users, role TEXT CHECK IN ('owner','member'), created_at, PK(space_id, tg_id))`
 - `invites(code TEXT PK, space_id, created_by, expires_at, max_uses INT, uses INT DEFAULT 0)`
@@ -127,7 +127,7 @@ A guideline; justified changes go in the report.
 - `publications(id UUID PK, space_id, path, tg_id, action TEXT CHECK IN ('publish','update','delete'), pr_number INT NULL, merge_sha TEXT NULL, status TEXT, error TEXT NULL, title, content_sha256 NULL, chat_id, message_id, created_at)` — audit log + basis for the rate limit + everything needed to resume waiting for a deploy after a restart
 - `pending_uploads(id UUID PK, tg_id, space_id, html BYTEA, title TEXT, description TEXT NULL, slug TEXT, listed BOOL, page_id UUID NULL, created_at)` — dialog state between "sent a file" and "pressed Publish". Expires after 1 hour (clean up at startup and every N minutes). **Dialog state lives only in the database**, not in memory: Cloud Run may restart or replace the instance.
 - `replacements(tg_id PK → users, page_id → pages, created_at)`, both `ON DELETE CASCADE` — who has pressed "Replace" and is going to send a file, 15 minutes
-- `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id UNIQUE, username NULL, first_name, code_hash NULL, code_tries INT, created_at)` — one `/connect` attempt, 15 minutes
+- `connect_requests(link_hash PK, browser_hash NULL UNIQUE, state_hash NULL UNIQUE, tg_id UNIQUE, username NULL, first_name, language NULL, code_hash NULL, code_tries INT, created_at)` — one `/connect` attempt, 15 minutes
 - `connect_options(id UUID PK, tg_id, installation_id, repo_id, github_owner, github_repo, github_user_id, position INT, confirmed BOOL, created_at)` — repositories that the user administers, as GitHub said at the sign-in, 15 minutes. They can be connected only after the code from the browser (`confirmed`)
 - `blocks(target_kind CHECK IN ('person','repo','github'), target_id BIGINT, kind CHECK IN ('person','repo','github'), id BIGINT, created_at, PK(target_kind, target_id, kind, id))` — one decision of the administrator (the target) is one or several rows. Ids only, no foreign keys: a block outlives the person's data
 - `connect_attempts(tg_id, created_at)` — for the limit on `/connect`, 1 hour
@@ -224,6 +224,7 @@ The bot compares its list with `main` in two cases: when the owner sends `/index
 - `/index` (owner) — compare the list of pages with the repository, see above
 - `/delete <slug|id>` — delete (with confirmation)
 - `/invite` (owner) — create an invite: valid for 7 days, `max_uses` 1 by default, `/invite 5` — for 5 uses; the reply is a link `https://t.me/<bot_username>?start=inv_<code>`
+- `/language` — English, Spanish or Russian, section 6.3
 - `/members` (owner) — list of members with a "Remove from the space" button (with confirmation)
 - `/connect` — connect a repository, `/spaces` — my spaces (section 8)
 - `/privacy` — what the bot stores, in short, with a link to `PRIVACY.md`
@@ -237,7 +238,7 @@ The command menu is one for everyone. `/start` and `/delete` are not in it: they
 - Messages use `ParseMode::Html`; all text from users and files is escaped.
 - `callback_data` ≤ 64 bytes: a short action prefix + a UUID (`pub:<uuid>`), not data.
 - Every callback re-checks permissions and freshness (the draft has not expired, the user is its author).
-- All user-facing bot texts are in English for now (other languages come with M9) and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
+- All user-facing bot texts live **in one module** (`texts.rs`), with the translations of a sentence side by side, not as string literals across handlers. No i18n crates. See section 6.3.
 
 - **One style**, described at the top of `texts.rs`: a fixed set of signs, questions that say what will happen with the buttons "Yes, …" and "Cancel", failures that say what has become of the page and what to do next. The last part of a page's link is called its address, not a slug.
 - A sentence is written as a whole, with values put into it. A number with its noun ("3 pages") comes from one function, so that other languages can have their forms.
@@ -272,6 +273,17 @@ The command menu is one for everyone. `/start` and `/delete` are not in it: they
 - `/connect` refuses a blocked person, GitHub account or repository. A blocked GitHub account is told so right after the sign-in, on the page.
 - The bot does not tell the blocked person or the owner by itself; they see it when they try. Published pages stay online.
 - Unblocking a target removes everything blocked together with it. A space blocked on its own and through its owner stays blocked until both blocks are lifted.
+
+### 6.3. Languages
+
+- English, Spanish and Russian. The language of a person is taken from Telegram's `language_code` at their first message and stored in `users`; after that only `/language` changes it. Any other language of Telegram means English. Nothing is stored about strangers: they get `/privacy`, `/forget_me` and refusals in the language of their Telegram.
+- **A message to another person is in that person's language**, also when it is sent after a restart: status messages, notifications to owners and members.
+- **The pages of `/connect`** are in the language of whoever started connecting (`connect_requests.language`). If the attempt is not known, the browser's `Accept-Language` decides.
+- The command menu follows Telegram, not `/language`: `setMyCommands` with `language_code`.
+- `texts.rs`: every sentence has all three translations, so a missing one does not compile. Values in them are named, and a value that one of the translations does not use does not compile either; a test compares values, tags, commands and signs. Numbers with nouns come from one function that knows the plural forms.
+- Russian addresses people as «вы», without a capital letter, Spanish as «tú». Texts do not say whether a person is a man or a woman. The administrator's commands, pull requests and documents are in English.
+- The prompt of `/guide` is translated and asks for the page in the language of the description. A test checks that all three ask for the same.
+- **The language of a site**: the owner chooses it in `/spaces`, the bot writes `lang` to `site.json` through a PR and keeps the other fields. Only the three codes are accepted. A `site.json` that the generator could not read is left alone, and so is one that somebody has changed in the meantime. If the space's `pages.yml` has `BUILD_INDEX_VERSION` older than v0.1.2, or none that can be read, the owner gets the two lines to replace: the App has no permission to change workflows, and must not get it. A blocked space cannot change its language.
 
 ## 7. Run modes and deployment
 
@@ -389,11 +401,7 @@ After each stage — stop and report.
   - Comparing `pages` with the repository after connecting and with `/index` (section 6), and a limit of pages in a space.
   - No "active space": the bot asks with buttons where to publish.
 - **M8. UX and the guide.** First start, a command menu, empty states, a consistent style of messages and buttons. `/guide`: a short version with a ready prompt for an AI (self-contained HTML, `localStorage` keys with a short name of the page in front, no hard dependency on `window.claude`) and the steps for one's own space; the full version is in the template README.
-- **M9. Languages: en, es, ru.**
-  - The default comes from Telegram's `language_code`, English for other languages, `/language` changes it. The choice is stored in `users`.
-  - A message to another person is in that person's language. The pages of `/connect` are in the language of whoever started connecting.
-  - Russian addresses people as «вы», Spanish as «tú». Pull requests and documents stay in English. Command descriptions go through `setMyCommands` with `language_code`.
-  - Navigator language: the owner chooses it in `/spaces`, the bot writes `lang` to `site.json` through a PR. This needs `build-index` v0.1.2. The bot reads `BUILD_INDEX_VERSION` from the space's `pages.yml`, and if it is older, tells the owner which two lines to update: the App has no permission to change workflows, and must not get it.
+- **M9. Languages: en, es, ru.** The bot (section 6.3) and the navigator (section 4, `build-index` v0.1.2).
 
 M6 and M6b: a PR and a report, then a separate approval for the merge and the deploy. M7–M9: one approval covers the merge and the deploy of the stage.
 

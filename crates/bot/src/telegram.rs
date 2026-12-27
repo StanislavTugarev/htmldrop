@@ -11,6 +11,7 @@ use axum::Router;
 use chrono::{Duration, Utc};
 use rand::distr::Alphanumeric;
 use rand::RngExt;
+use site::Lang;
 use sqlx::PgPool;
 use teloxide::adaptors::DefaultParseMode;
 use teloxide::error_handlers::LoggingErrorHandler;
@@ -28,7 +29,8 @@ use uuid::Uuid;
 use crate::admin;
 use crate::config::{BotMode, Config};
 use crate::connect;
-use crate::db::{self, BlockTarget, InviteOutcome, Membership};
+use crate::db::{self, Account, BlockTarget, InviteOutcome, Membership};
+use crate::language;
 use crate::manage;
 use crate::privacy;
 use crate::sync;
@@ -53,14 +55,20 @@ pub struct App {
 
 const INVITE_TTL_DAYS: i64 = 7;
 
+/// The menu follows the language of Telegram, not `/language`: Telegram chooses between
+/// these lists by itself.
 pub async fn set_commands(bot: &Tg) -> Result<()> {
-    bot.set_my_commands(
-        texts::COMMANDS
-            .iter()
-            .map(|(command, description)| BotCommand::new(*command, *description))
-            .collect::<Vec<_>>(),
-    )
-    .await?;
+    for lang in Lang::ALL {
+        let commands = texts::commands(lang)
+            .into_iter()
+            .map(|(command, description)| BotCommand::new(command, description));
+        let request = bot.set_my_commands(commands);
+        // Without a language code: for everyone whose language has no list.
+        match lang {
+            Lang::En => request.await?,
+            _ => request.language_code(lang.code()).await?,
+        };
+    }
     Ok(())
 }
 
@@ -165,20 +173,24 @@ async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {
     let Some(user) = msg.from.clone() else {
         return Ok(());
     };
-    if let Err(e) = handle_message(&bot, &msg, &user, &app).await {
+    let lang = language(&user, &app).await;
+    if let Err(e) = handle_message(&bot, lang, &msg, &user, &app).await {
         tracing::error!(error = ?e, tg_id = user.id.0, "message handler failed");
-        let result = bot.send_message(msg.chat.id, texts::SOMETHING_WRONG).await;
+        let result = bot
+            .send_message(msg.chat.id, texts::something_wrong(lang))
+            .await;
         log_unsent("report a failed message handler", result);
     }
     Ok(())
 }
 
 async fn on_callback(bot: Tg, q: CallbackQuery, app: App) -> Result<()> {
-    if let Err(e) = handle_callback(&bot, &q, &app).await {
+    let lang = language(&q.from, &app).await;
+    if let Err(e) = handle_callback(&bot, lang, &q, &app).await {
         tracing::error!(error = ?e, tg_id = q.from.id.0, "callback handler failed");
         let result = bot
             .answer_callback_query(q.id.clone())
-            .text(texts::SOMETHING_WRONG)
+            .text(texts::something_wrong(lang))
             .await;
         log_unsent("report a failed button handler", result);
     }
@@ -213,6 +225,33 @@ fn failure_kind(e: &RequestError) -> String {
     }
 }
 
+/// What Telegram says about the language of a person: “ru”, “es-419”. English if there is
+/// no translation.
+fn telegram_language(user: &User) -> Lang {
+    let code = user.language_code.as_deref().unwrap_or_default();
+    let code = code.split('-').next().unwrap_or_default();
+    Lang::from_code(&code.to_lowercase()).unwrap_or_default()
+}
+
+async fn language(user: &User, app: &App) -> Lang {
+    let telegram = telegram_language(user);
+    let known = async { db::language(&app.db, tg_id(user)?, telegram).await };
+    known.await.unwrap_or_else(|e| {
+        tracing::warn!(error = ?e, "failed to read a language");
+        telegram
+    })
+}
+
+/// `lang` is only for people who are new to the database.
+pub fn account_of(user: &User, lang: Lang) -> Result<Account> {
+    Ok(Account {
+        tg_id: tg_id(user)?,
+        username: user.username.clone(),
+        first_name: user.first_name.clone(),
+        lang,
+    })
+}
+
 pub fn tg_id(user: &User) -> Result<i64> {
     i64::try_from(user.id.0).context("Telegram user id does not fit into i64")
 }
@@ -245,17 +284,19 @@ fn parse_command<'a>(text: &'a str, bot_username: &str) -> Option<Command<'a>> {
     })
 }
 
-async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Result<()> {
+async fn handle_message(bot: &Tg, lang: Lang, msg: &Message, user: &User, app: &App) -> Result<()> {
     let tg_id = tg_id(user)?;
     let cmd = msg.text().and_then(|t| parse_command(t, &app.bot_username));
     let command = cmd.as_ref().map(|c| (c.name.as_str(), c.arg));
 
     match command {
         Some(("privacy", _)) => {
-            bot.send_message(msg.chat.id, texts::privacy()).await?;
+            bot.send_message(msg.chat.id, texts::privacy(lang)).await?;
             return Ok(());
         }
-        Some(("forget_me", _)) => return privacy::on_forget_me(bot, msg.chat.id, tg_id, app).await,
+        Some(("forget_me", _)) => {
+            return privacy::on_forget_me(bot, lang, msg.chat.id, tg_id, app).await
+        }
         _ => {}
     }
     let blocked = db::is_blocked(&app.db, BlockTarget::Person(tg_id)).await?;
@@ -265,7 +306,7 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     // the warning is for blocked people too. They have no `/connect` of their own.
     if let (Some(("start", arg)), false) = (command, blocked) {
         if let Some(code) = arg.strip_prefix("inv_") {
-            return accept_invite(bot, msg, user, tg_id, code, app).await;
+            return accept_invite(bot, lang, msg, &account_of(user, lang)?, code, app).await;
         }
     }
 
@@ -275,13 +316,13 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         None => msg.text().and_then(connect::parse_code),
     };
     if let Some(code) = &code {
-        if connect::on_code(bot, msg.chat.id, user, code, app).await? {
+        if connect::on_code(bot, lang, msg.chat.id, user, code, app).await? {
             return Ok(());
         }
     }
 
     if blocked {
-        bot.send_message(msg.chat.id, texts::blocked_person())
+        bot.send_message(msg.chat.id, texts::blocked_person(lang))
             .await?;
         return Ok(());
     }
@@ -294,7 +335,8 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     let all = db::memberships(&app.db, tg_id).await?;
     let can_connect = app.cfg.can_connect(tg_id);
     if all.is_empty() && !can_connect {
-        bot.send_message(msg.chat.id, texts::ACCESS_DENIED).await?;
+        bot.send_message(msg.chat.id, texts::access_denied(lang))
+            .await?;
         return Ok(());
     }
     db::refresh_user(&app.db, tg_id, user.username.as_deref(), &user.first_name).await?;
@@ -303,22 +345,26 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     if code.is_some() && can_connect {
         let is_slug = cmd.is_none() && db::pending_awaiting_slug(&app.db, tg_id).await?.is_some();
         if !is_slug {
-            bot.send_message(msg.chat.id, texts::CODE_EXPIRED).await?;
+            bot.send_message(msg.chat.id, texts::code_expired(lang))
+                .await?;
             return Ok(());
         }
     }
 
     match command {
-        Some(("connect", _)) => return connect::on_connect(bot, msg.chat.id, user, app).await,
-        Some(("spaces", _)) => return connect::on_spaces(bot, msg.chat.id, tg_id, app).await,
+        Some(("connect", _)) => {
+            return connect::on_connect(bot, lang, msg.chat.id, user, app).await
+        }
+        Some(("spaces", _)) => return connect::on_spaces(bot, lang, msg.chat.id, tg_id, app).await,
+        Some(("language", _)) => return language::on_language(bot, lang, msg.chat.id).await,
         Some(("guide", _)) => {
-            let text = texts::guide(app.cfg.max_html_bytes, can_connect);
+            let text = texts::guide(lang, app.cfg.max_html_bytes, can_connect);
             bot.send_message(msg.chat.id, text).await?;
             return Ok(());
         }
         Some(("help", _)) => {
             let is_owner = all.iter().any(|s| s.is_owner() && !s.disconnected);
-            bot.send_message(msg.chat.id, texts::help(is_owner, can_connect))
+            bot.send_message(msg.chat.id, texts::help(lang, is_owner, can_connect))
                 .await?;
             return Ok(());
         }
@@ -327,9 +373,9 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     let (disconnected, spaces): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.disconnected);
     if spaces.is_empty() {
         let text = if disconnected.is_empty() {
-            texts::welcome()
+            texts::welcome(lang)
         } else {
-            texts::all_disconnected(&disconnected, can_connect)
+            texts::all_disconnected(lang, &disconnected, can_connect)
         };
         bot.send_message(msg.chat.id, text).await?;
         return Ok(());
@@ -339,14 +385,14 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
         let blocked_name = spaces[0].name();
         let spaces: Vec<Membership> = spaces.into_iter().filter(|s| !s.blocked).collect();
         if spaces.is_empty() {
-            bot.send_message(msg.chat.id, texts::space_blocked(&blocked_name))
+            bot.send_message(msg.chat.id, texts::space_blocked(lang, &blocked_name))
                 .await?;
             return Ok(());
         }
-        return upload::on_document(bot, msg, doc, tg_id, &spaces, app).await;
+        return upload::on_document(bot, lang, msg, doc, tg_id, &spaces, app).await;
     }
     if let (None, Some(text)) = (&cmd, msg.text()) {
-        if upload::on_text(bot, msg, tg_id, text, app).await? {
+        if upload::on_text(bot, lang, msg, tg_id, text, app).await? {
             return Ok(());
         }
     }
@@ -360,35 +406,38 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
                 let author = (!space.is_owner()).then_some(tg_id);
                 has_pages |= db::count_pages(&app.db, space.space_id, author).await? > 0;
             }
-            texts::greeting(&spaces, has_pages)
+            texts::greeting(lang, &spaces, has_pages)
         }
         Some(("list", _)) => {
             if let [space] = &spaces[..] {
-                return manage::on_list(bot, msg.chat.id, space, tg_id, app).await;
+                return manage::on_list(bot, lang, msg.chat.id, space, tg_id, app).await;
             }
-            return choose_space(bot, msg.chat.id, &spaces, manage::list_callback).await;
+            return choose_space(bot, lang, msg.chat.id, &spaces, manage::list_callback).await;
         }
         Some(("delete", arg)) => {
-            return manage::on_delete_command(bot, msg.chat.id, &spaces, tg_id, arg, app).await;
+            return manage::on_delete_command(bot, lang, msg.chat.id, &spaces, tg_id, arg, app)
+                .await;
         }
         Some(("invite", arg)) => match (&owned[..], parse_max_uses(arg, app)) {
-            ([], _) => texts::OWNER_ONLY.to_string(),
-            (_, None) => texts::invite_usage(app.cfg.max_members_per_space),
-            ([space], Some(max_uses)) => create_invite(bot, space, tg_id, max_uses, app).await?,
+            ([], _) => texts::owner_only(lang),
+            (_, None) => texts::invite_usage(lang, app.cfg.max_members_per_space),
+            ([space], Some(max_uses)) => {
+                create_invite(bot, lang, space, tg_id, max_uses, app).await?
+            }
             (_, Some(max_uses)) => {
                 let data = |s: &Membership| format!("{CB_INVITE}{}:{max_uses}", s.space_id);
-                return choose_space(bot, msg.chat.id, owned, data).await;
+                return choose_space(bot, lang, msg.chat.id, owned, data).await;
             }
         },
         Some(("index", _)) => match &owned[..] {
-            [] => texts::OWNER_ONLY.to_string(),
-            [space] => return sync::on_index(bot, msg.chat.id, space, None, app).await,
-            _ => return choose_space(bot, msg.chat.id, owned, sync::index_callback).await,
+            [] => texts::owner_only(lang),
+            [space] => return sync::on_index(bot, lang, msg.chat.id, space, None, app).await,
+            _ => return choose_space(bot, lang, msg.chat.id, owned, sync::index_callback).await,
         },
         Some(("members", _)) => match &owned[..] {
-            [] => texts::OWNER_ONLY.to_string(),
+            [] => texts::owner_only(lang),
             [space] => {
-                let (text, keyboard) = members_view(space, app).await?;
+                let (text, keyboard) = members_view(lang, space, app).await?;
                 bot.send_message(msg.chat.id, text)
                     .reply_markup(keyboard)
                     .await?;
@@ -396,11 +445,11 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
             }
             _ => {
                 let data = |s: &Membership| format!("{CB_MEMBERS}{}", s.space_id);
-                return choose_space(bot, msg.chat.id, owned, data).await;
+                return choose_space(bot, lang, msg.chat.id, owned, data).await;
             }
         },
-        Some(_) => texts::UNKNOWN_COMMAND.to_string(),
-        None => texts::SEND_A_FILE.to_string(),
+        Some(_) => texts::unknown_command(lang),
+        None => texts::send_a_file(lang),
     };
     bot.send_message(msg.chat.id, reply).await?;
     Ok(())
@@ -409,11 +458,12 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
 /// Asks which space a command is about. The answer replaces the question.
 async fn choose_space<'a>(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     spaces: impl IntoIterator<Item = &'a Membership>,
     data: impl Fn(&Membership) -> String,
 ) -> Result<()> {
-    bot.send_message(chat_id, texts::CHOOSE_SPACE)
+    bot.send_message(chat_id, texts::choose_space(lang))
         .reply_markup(space_buttons(spaces, data))
         .await?;
     Ok(())
@@ -429,33 +479,26 @@ pub fn space_buttons<'a>(
 
 async fn accept_invite(
     bot: &Tg,
+    lang: Lang,
     msg: &Message,
-    user: &User,
-    tg_id: i64,
+    who: &Account,
     code: &str,
     app: &App,
 ) -> Result<()> {
-    let outcome = db::accept_invite(
-        &app.db,
-        code,
-        tg_id,
-        user.username.as_deref(),
-        &user.first_name,
-        app.cfg.max_members_per_space,
-    )
-    .await?;
+    let outcome = db::accept_invite(&app.db, code, who, app.cfg.max_members_per_space).await?;
     let reply = match &outcome {
-        InviteOutcome::Invalid => texts::INVITE_INVALID.to_string(),
-        InviteOutcome::Full => texts::SPACE_FULL.to_string(),
-        InviteOutcome::AlreadyMember(m) => texts::invite_already_member(&m.name()),
-        InviteOutcome::Joined(m) => texts::invite_joined(&m.name(), &m.pages_base_url),
+        InviteOutcome::Invalid => texts::invite_invalid(lang),
+        InviteOutcome::Full => texts::space_full(lang),
+        InviteOutcome::AlreadyMember(m) => texts::invite_already_member(lang, &m.name()),
+        InviteOutcome::Joined(m) => texts::invite_joined(lang, &m.name(), &m.pages_base_url),
     };
     bot.send_message(msg.chat.id, reply).await?;
 
     if let InviteOutcome::Joined(m) = outcome {
-        tracing::info!(tg_id, space_id = %m.space_id, "user joined space via invite");
-        let name = texts::display_name(&user.first_name, user.username.as_deref(), tg_id);
-        let note = texts::member_joined(&name, &m.name());
+        tracing::info!(tg_id = who.tg_id, space_id = %m.space_id, "user joined space via invite");
+        let name = texts::display_name(&who.first_name, who.username.as_deref(), who.tg_id);
+        let owner_lang = db::language_of(&app.db, m.owner_tg_id).await;
+        let note = texts::member_joined(owner_lang, &name, &m.name());
         // The owner may have never started the bot; that is not the joiner's problem.
         if let Err(e) = bot.send_message(ChatId(m.owner_tg_id), note).await {
             tracing::warn!(error = ?e, "failed to notify space owner about a new member");
@@ -485,20 +528,21 @@ fn parse_max_uses(arg: &str, app: &App) -> Option<i32> {
 /// Returns the text for the owner: the invite or why there is none.
 async fn create_invite(
     bot: &Tg,
+    lang: Lang,
     space: &Membership,
     tg_id: i64,
     max_uses: i32,
     app: &App,
 ) -> Result<String> {
     if space.blocked {
-        return Ok(texts::space_blocked(&space.name()));
+        return Ok(texts::space_blocked(lang, &space.name()));
     }
     if let Err(e) = connect::ensure_admin(bot, app, space).await {
         tracing::warn!(error = ?e, space_id = %space.space_id, "no invite created");
         return Ok(if connect::lost_access(bot, app, space).await {
-            texts::space_lost(&space.name())
+            texts::space_lost(lang, &space.name())
         } else {
-            texts::INVITE_FAILED.to_string()
+            texts::invite_failed(lang)
         });
     }
     let code = random_code(20);
@@ -508,6 +552,7 @@ async fn create_invite(
 
     let link = format!("https://t.me/{}?start=inv_{}", app.bot_username, code);
     Ok(texts::invite_created(
+        lang,
         &space.name(),
         max_uses,
         expires_at,
@@ -521,22 +566,26 @@ const CB_MEMBERS: &str = "mls:"; // mls:<space>: show the member list
 const CB_REMOVE_ASK: &str = "mra:"; // mra:<space>:<tg_id>: ask to confirm removal
 const CB_REMOVE_MEMBER: &str = "mrm:"; // mrm:<space>:<tg_id>: confirmed removal
 
-async fn members_view(space: &Membership, app: &App) -> Result<(String, InlineKeyboardMarkup)> {
+async fn members_view(
+    lang: Lang,
+    space: &Membership,
+    app: &App,
+) -> Result<(String, InlineKeyboardMarkup)> {
     let members = db::members(&app.db, space.space_id).await?;
-    let mut text = texts::members_header(&space.name());
+    let mut text = texts::members_header(lang, &space.name());
     let mut rows = Vec::new();
     for m in &members {
         let name = texts::display_name(&m.first_name, m.username.as_deref(), m.tg_id);
-        text.push_str(&texts::members_line(&name, m.role == "owner"));
+        text.push_str(&texts::members_line(lang, &name, m.role == "owner"));
         if m.role == "member" {
             rows.push(vec![InlineKeyboardButton::callback(
-                texts::remove_member_button(&name),
+                texts::remove_member_button(lang, &name),
                 format!("{CB_REMOVE_ASK}{}:{}", space.space_id, m.tg_id),
             )]);
         }
     }
     if rows.is_empty() {
-        text.push_str(texts::NO_MEMBERS);
+        text.push_str(&texts::no_members(lang));
     }
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }
@@ -547,14 +596,14 @@ fn parse_space_member(payload: &str) -> Result<(Uuid, i64)> {
     Ok((space_id.parse()?, target.parse()?))
 }
 
-async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
+async fn handle_callback(bot: &Tg, lang: Lang, q: &CallbackQuery, app: &App) -> Result<()> {
     let data = q.data.as_deref().unwrap_or_default();
     if privacy::is_privacy_callback(data) {
-        return privacy::on_callback(bot, q, data, app).await;
+        return privacy::on_callback(bot, lang, q, data, app).await;
     }
     if db::is_blocked(&app.db, BlockTarget::Person(tg_id(&q.from)?)).await? {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::BLOCKED_BUTTON)
+            .text(texts::blocked_button(lang))
             .show_alert(true)
             .await?;
         return Ok(());
@@ -563,31 +612,34 @@ async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
         return admin::on_callback(bot, q, data, app).await;
     }
     if upload::is_upload_callback(data) {
-        return upload::on_callback(bot, q, data, app).await;
+        return upload::on_callback(bot, lang, q, data, app).await;
+    }
+    if language::is_language_callback(data) {
+        return language::on_callback(bot, lang, q, data, app).await;
     }
     if sync::is_sync_callback(data) {
-        return sync::on_callback(bot, q, data, app).await;
+        return sync::on_callback(bot, lang, q, data, app).await;
     }
     if manage::is_manage_callback(data) {
-        return manage::on_callback(bot, q, data, app).await;
+        return manage::on_callback(bot, lang, q, data, app).await;
     }
     if connect::is_connect_callback(data) {
-        return connect::on_callback(bot, q, data, app).await;
+        return connect::on_callback(bot, lang, q, data, app).await;
     }
     if let Some(payload) = data.strip_prefix(CB_INVITE) {
         let (space_id, max_uses) = payload.split_once(':').context("malformed callback data")?;
-        return invite_callback(bot, q, app, space_id.parse()?, max_uses).await;
+        return invite_callback(bot, lang, q, app, space_id.parse()?, max_uses).await;
     }
     if let Some(payload) = data.strip_prefix(CB_MEMBERS) {
-        return member_callback(bot, q, app, payload.parse()?, None, false).await;
+        return member_callback(bot, lang, q, app, payload.parse()?, None, false).await;
     }
     if let Some(payload) = data.strip_prefix(CB_REMOVE_ASK) {
         let (space_id, target) = parse_space_member(payload)?;
-        return member_callback(bot, q, app, space_id, Some(target), false).await;
+        return member_callback(bot, lang, q, app, space_id, Some(target), false).await;
     }
     if let Some(payload) = data.strip_prefix(CB_REMOVE_MEMBER) {
         let (space_id, target) = parse_space_member(payload)?;
-        return member_callback(bot, q, app, space_id, Some(target), true).await;
+        return member_callback(bot, lang, q, app, space_id, Some(target), true).await;
     }
     bot.answer_callback_query(q.id.clone()).await?;
     Ok(())
@@ -595,6 +647,7 @@ async fn handle_callback(bot: &Tg, q: &CallbackQuery, app: &App) -> Result<()> {
 
 async fn invite_callback(
     bot: &Tg,
+    lang: Lang,
     q: &CallbackQuery,
     app: &App,
     space_id: Uuid,
@@ -605,12 +658,12 @@ async fn invite_callback(
     let space = db::membership(&app.db, space_id, tg_id).await?;
     let (Some(space), Some(message)) = (space.filter(|s| s.is_owner()), &q.message) else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::OWNER_ONLY)
+            .text(texts::owner_only(lang))
             .await?;
         return Ok(());
     };
     bot.answer_callback_query(q.id.clone()).await?;
-    let text = create_invite(bot, &space, tg_id, max_uses, app).await?;
+    let text = create_invite(bot, lang, &space, tg_id, max_uses, app).await?;
     bot.edit_message_text(message.chat().id, message.id(), text)
         .await?;
     Ok(())
@@ -620,6 +673,7 @@ async fn invite_callback(
 /// confirm removal (`confirmed` false) or remove (`confirmed` true).
 async fn member_callback(
     bot: &Tg,
+    lang: Lang,
     q: &CallbackQuery,
     app: &App,
     space_id: Uuid,
@@ -630,7 +684,7 @@ async fn member_callback(
     let space = db::membership(&app.db, space_id, tg_id(&q.from)?).await?;
     let Some(space) = space.filter(|s| s.is_owner()) else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::OWNER_ONLY)
+            .text(texts::owner_only(lang))
             .await?;
         return Ok(());
     };
@@ -648,18 +702,18 @@ async fn member_callback(
                 .find(|m| m.tg_id == target && m.role == "member")
             else {
                 bot.answer_callback_query(q.id.clone())
-                    .text(texts::NOT_A_MEMBER_ANYMORE)
+                    .text(texts::not_a_member_anymore(lang))
                     .await?;
-                return refresh_members_message(bot, chat_id, message_id, &space, app).await;
+                return refresh_members_message(bot, lang, chat_id, message_id, &space, app).await;
             };
             let name = texts::display_name(&m.first_name, m.username.as_deref(), m.tg_id);
             let keyboard = InlineKeyboardMarkup::new(vec![vec![
                 InlineKeyboardButton::callback(
-                    texts::REMOVE_CONFIRM_BUTTON,
+                    texts::remove_confirm_button(lang),
                     format!("{CB_REMOVE_MEMBER}{space_id}:{target}"),
                 ),
                 InlineKeyboardButton::callback(
-                    texts::CANCEL_BUTTON,
+                    texts::cancel_button(lang),
                     format!("{CB_MEMBERS}{space_id}"),
                 ),
             ]]);
@@ -667,7 +721,7 @@ async fn member_callback(
             bot.edit_message_text(
                 chat_id,
                 message_id,
-                texts::remove_member_confirm(&name, &space.name()),
+                texts::remove_member_confirm(lang, &name, &space.name()),
             )
             .reply_markup(keyboard)
             .await?;
@@ -680,28 +734,29 @@ async fn member_callback(
             }
             bot.answer_callback_query(q.id.clone())
                 .text(if removed {
-                    texts::MEMBER_REMOVED
+                    texts::member_removed(lang)
                 } else {
-                    texts::NOT_A_MEMBER_ANYMORE
+                    texts::not_a_member_anymore(lang)
                 })
                 .await?;
-            refresh_members_message(bot, chat_id, message_id, &space, app).await
+            refresh_members_message(bot, lang, chat_id, message_id, &space, app).await
         }
         (None, _) => {
             bot.answer_callback_query(q.id.clone()).await?;
-            refresh_members_message(bot, chat_id, message_id, &space, app).await
+            refresh_members_message(bot, lang, chat_id, message_id, &space, app).await
         }
     }
 }
 
 async fn refresh_members_message(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     message_id: MessageId,
     space: &Membership,
     app: &App,
 ) -> Result<()> {
-    let (text, keyboard) = members_view(space, app).await?;
+    let (text, keyboard) = members_view(lang, space, app).await?;
     bot.edit_message_text(chat_id, message_id, text)
         .reply_markup(keyboard)
         .await?;
@@ -722,6 +777,27 @@ mod tests {
     #[test]
     fn parses_plain_command() {
         assert_eq!(parse_command("/help", "htmldrop_bot"), cmd("help", ""));
+    }
+
+    #[test]
+    fn languages_of_telegram() {
+        for (code, expected) in [
+            (Some("ru"), Lang::Ru),
+            (Some("ru-RU"), Lang::Ru),
+            (Some("es-419"), Lang::Es),
+            (Some("ES"), Lang::Es),
+            (Some("en-GB"), Lang::En),
+            (Some("uk"), Lang::En),
+            (Some("est"), Lang::En),
+            (Some(""), Lang::En),
+            (None, Lang::En),
+        ] {
+            let user = serde_json::json!({
+                "id": 1, "is_bot": false, "first_name": "A", "language_code": code,
+            });
+            let user: User = serde_json::from_value(user).unwrap();
+            assert_eq!(telegram_language(&user), expected, "{code:?}");
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub struct Browser {
     bot: String,
     github_user: &'static str,
     cookie: Option<String>,
+    /// `Accept-Language`.
+    pub language: &'static str,
 }
 
 impl Browser {
@@ -26,6 +28,7 @@ impl Browser {
             bot: bot.address.clone(),
             github_user,
             cookie: None,
+            language: "en-US,en;q=0.9",
         }
     }
 
@@ -45,6 +48,7 @@ impl Browser {
         if let Some(origin) = origin {
             request = request.header(header::ORIGIN, origin);
         }
+        request = request.header(header::ACCEPT_LANGUAGE, self.language);
         if let Some(cookie) = &self.cookie {
             request = request.header(header::COOKIE, format!("other=1; {cookie}"));
         }

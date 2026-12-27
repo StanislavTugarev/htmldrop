@@ -100,18 +100,6 @@ impl Shared {
     }
 }
 
-impl Person {
-    /// Presses a button that was meant for somebody else.
-    fn press_forwarded(&self, data: &str) {
-        let mut w = self.world.lock();
-        let id = w.id();
-        w.updates.push(json!({ "update_id": id, "callback_query": {
-            "id": format!("{}:1", self.id), "chat_instance": "1", "from": self.user(),
-            "message": message(self.id, 1), "data": data,
-        }}));
-    }
-}
-
 fn meta(title: &str) -> String {
     json!({
         "title": title, "description": "", "listed": true,
@@ -279,7 +267,7 @@ async fn a_replacement_is_refused_when_things_have_changed() {
     let (_, replace) = t.olga.button("Replace 1").unwrap();
     t.sql("UPDATE pages SET author_tg_id = (SELECT owner_tg_id FROM spaces)")
         .await;
-    t.max.press_forwarded(&replace);
+    t.max.press_data(&replace);
     t.max
         .expect("Only the page's author or the space owner")
         .await;
@@ -616,7 +604,7 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.remove("pages/b1");
     // Nobody else can press it.
     let (_, data) = t.olga.button("Yes, remove 4 pages").unwrap();
-    t.max.press_forwarded(&data);
+    t.max.press_data(&data);
     t.max.expect("Only the space owner").await;
     t.olga.press("Yes, remove 4 pages");
     t.olga
@@ -672,7 +660,7 @@ async fn ten_presses_make_one_comparison() {
     t.world.lock().trees_read = 0;
     t.sql("UPDATE spaces SET syncing_until = now() + interval '1 minute', next_sync_at = NULL")
         .await;
-    t.olga.press_forwarded(&data);
+    t.olga.press_data(&data);
     t.olga.expect("Try again in").await;
     t.olga.say("/index");
     t.olga.expect("I am already comparing").await;
@@ -683,7 +671,7 @@ async fn ten_presses_make_one_comparison() {
         .await;
 
     for _ in 0..10 {
-        t.olga.press_forwarded(&data);
+        t.olga.press_data(&data);
     }
     for _ in 0..500 {
         if refused(&t) == 9 && t.pages().await.is_empty() {

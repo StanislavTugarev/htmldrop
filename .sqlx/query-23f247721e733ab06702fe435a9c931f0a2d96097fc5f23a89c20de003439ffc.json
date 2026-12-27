@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE connect_requests SET state_hash = NULL\n           WHERE browser_hash = $1 AND state_hash = $2\n             AND created_at > now() - $3::text::interval\n           RETURNING tg_id, username, first_name",
+  "query": "UPDATE connect_requests SET state_hash = NULL\n           WHERE browser_hash = $1 AND state_hash = $2\n             AND created_at > now() - $3::text::interval\n           RETURNING tg_id, username, first_name, language",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "first_name"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "language",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connect_requests",
+            "name": "language"
+          }
+        }
       }
     ],
     "parameters": {
@@ -47,8 +58,9 @@
     "nullable": [
       false,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "b42e564f24851276258e95a5b2d14d27023000d7f34a3c386354557141c6167e"
+  "hash": "23f247721e733ab06702fe435a9c931f0a2d96097fc5f23a89c20de003439ffc"
 }

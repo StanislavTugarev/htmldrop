@@ -406,7 +406,7 @@ pub async fn check_pages(gh: &Octocrab, repo: &Repo) -> Result<PagesCheck> {
     };
     let workflow: Result<serde_json::Value, _> = gh
         .get(
-            format!("{base}/contents/.github/workflows/pages.yml"),
+            format!("{base}/contents/{WORKFLOW}"),
             Some(&[("ref", BASE_BRANCH)]),
         )
         .await;
@@ -532,19 +532,69 @@ pub async fn repo_pages(gh: &Octocrab, space: &Membership) -> Result<RepoPages> 
 
 /// Reads and parses a `meta.json`. `None` if it is broken.
 pub async fn read_meta(gh: &Octocrab, space: &Membership, sha: &str) -> Result<Option<site::Meta>> {
+    let text = read_blob(gh, space, sha).await;
+    let text = text.context("reading meta.json")?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+/// The workflow that builds the site of a space.
+pub const WORKFLOW: &str = ".github/workflows/pages.yml";
+/// Neither of these files has a reason to be longer.
+const SITE_FILE_MAX_BYTES: u64 = 64 * 1024;
+
+pub struct SiteFile {
+    pub sha: String,
+    /// `None` if it is too long or not UTF-8.
+    pub text: Option<String>,
+}
+
+/// `site.json`, if there is one, and the text of the workflow, if it can be read.
+pub async fn site_files(
+    gh: &Octocrab,
+    space: &Membership,
+) -> Result<(Option<SiteFile>, Option<String>)> {
+    let repo = format!("/repos/{}/{}", space.github_owner, space.github_repo);
+    let tree = tree(gh, &repo, BASE_BRANCH).await?;
+    let find = |path: &str| {
+        tree.tree
+            .iter()
+            .find(|e| e.path == path && e.kind == "blob")
+    };
+    let site = match find("site.json") {
+        Some(e) if e.size <= SITE_FILE_MAX_BYTES => Some(SiteFile {
+            sha: e.sha.clone(),
+            text: read_blob(gh, space, &e.sha)
+                .await
+                .context("reading site.json")?,
+        }),
+        Some(e) => Some(SiteFile {
+            sha: e.sha.clone(),
+            text: None,
+        }),
+        None if tree.truncated => bail!("repository file list is truncated by GitHub"),
+        None => None,
+    };
+    let workflow = match find(WORKFLOW) {
+        Some(e) if e.size <= SITE_FILE_MAX_BYTES => read_blob(gh, space, &e.sha)
+            .await
+            .context("reading the workflow")?,
+        _ => None,
+    };
+    Ok((site, workflow))
+}
+
+/// The text of a file by its git hash; `None` if it is not UTF-8.
+async fn read_blob(gh: &Octocrab, space: &Membership, sha: &str) -> Result<Option<String>> {
     let (owner, repo) = (&space.github_owner, &space.github_repo);
     let raw = HeaderValue::from_static("application/vnd.github.raw+json");
     let headers = HeaderMap::from_iter([(ACCEPT, raw)]);
     let route = format!("/repos/{owner}/{repo}/git/blobs/{sha}");
     let response = gh._get_with_headers(route, Some(headers)).await;
-    let response = octocrab::map_github_error(response.context("reading meta.json")?).await;
-    match gh
-        .body_to_string(response.context("reading meta.json")?)
-        .await
-    {
-        Ok(text) => Ok(serde_json::from_str(&text).ok()),
+    let response = octocrab::map_github_error(response?).await?;
+    match gh.body_to_string(response).await {
+        Ok(text) => Ok(Some(text)),
         Err(octocrab::Error::InvalidUtf8 { .. }) => Ok(None),
-        Err(e) => Err(e).context("reading meta.json"),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -582,6 +632,14 @@ pub struct Change<'a> {
     pub new_dir: Option<&'a str>,
     /// A page that must still be there; otherwise the error is `PageGone`.
     pub existing_dir: Option<&'a str>,
+    /// A file that must still be as it was when it was read.
+    pub unchanged: Option<Unchanged<'a>>,
+}
+
+pub struct Unchanged<'a> {
+    pub path: &'a str,
+    /// `None` if there was no such file.
+    pub sha: Option<&'a str>,
 }
 
 /// The page to replace is not in the repository anymore.
@@ -693,6 +751,13 @@ async fn try_commit_via_pr(
             .contains(&index)
         {
             return Err(PageGone.into());
+        }
+    }
+    if let Some(file) = &c.unchanged {
+        let tree = tree(gh, &repo, &head.object.sha).await?;
+        let now = tree.tree.iter().find(|e| e.path == file.path);
+        if now.map(|e| e.sha.as_str()) != file.sha {
+            bail!("{} has changed since it was read", file.path);
         }
     }
     let head_commit: CommitResponse = gh
@@ -919,6 +984,7 @@ pub mod tests {
             body: "Published via htmldrop",
             new_dir: None,
             existing_dir: None,
+            unchanged: None,
             files: vec![
                 FileChange {
                     path: "pages/x/index.html".into(),
@@ -1130,6 +1196,7 @@ pub mod tests {
             body: "Published via htmldrop integration test",
             new_dir: None,
             existing_dir: None,
+            unchanged: None,
             files: vec![FileChange {
                 path: path.clone(),
                 content: Some(format!("<!doctype html><title>{id}</title>")),

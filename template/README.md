@@ -15,7 +15,7 @@ This repository was made from [htmldrop-template](https://github.com/StanislavTu
 2. In the new repository open **Settings → Pages** and set **Source** to **GitHub Actions**.
 3. Open **Actions** and run the **Deploy Pages** workflow by hand (**Run workflow**). When it finishes, an empty navigator opens at `https://<owner>.github.io/<repo>/`. The run that GitHub started for the initial commit is marked as skipped: Pages was still off at that moment.
 4. Send `/connect` to the bot, for example [@htmldrop_bot](https://t.me/htmldrop_bot). It opens a page that names your Telegram account, then GitHub asks you to sign in and to install the bot's GitHub App. Choose **Only select repositories** and this repository. Then the page shows a code: press the button under it, or type the code into the chat with the bot. **Do not send this code to anyone else.** You have to be an administrator of the repository and stay one: if you lose this right, the bot stops working with the repository until an administrator connects it. Whoever runs the bot has to allow you to connect repositories.
-5. The navigator's title and subtitle are set in `site.json`.
+5. The navigator's title and subtitle are set in `site.json`. Its language too: press **Site language** in `/spaces`, or write `"lang": "en"`, `"es"` or `"ru"` there. It changes dates and labels, your texts stay as they are.
 
 ## How to make a page with an AI
 
@@ -27,6 +27,7 @@ Make a web page: [describe the page here]
 Requirements:
 - One self-contained .html file. Put all CSS, JavaScript and images inside it. Load nothing from other sites: no CDN, web fonts or trackers.
 - Start with <!doctype html>. Set the language, UTF-8, a viewport, a short <title> and a <meta name="description">: both are shown in the list of pages.
+- Write the page in the same language as my description.
 - It must work on a phone, in light and dark themes.
 - It is static hosting: there is no server and no shared storage. The page is public, so put no passwords, API keys or private data in it.
 - Anything a visitor changes on the page (checkboxes, notes, votes) can be saved only in that visitor's browser, on that device. Other people and other devices do not see it. If the page has such controls, say so next to them, for example "Saved on this device only".
@@ -60,7 +61,7 @@ To change a page later, press **Replace** in `/list` and send the new file: the 
 |---|---|
 | `pages/<address>/index.html` | `https://<owner>.github.io/<repo>/<address>/` — shown in the navigator |
 | `p/<id>/index.html` | `https://<owner>.github.io/<repo>/p/<id>/` — unlisted, not in the navigator |
-| `site.json` | navigator heading |
+| `site.json` | navigator heading and language |
 
 Next to every page there is a `meta.json` (title, description, dates). The bot writes it and the navigator generator reads it. It is not copied to the site. The name `p` is reserved and cannot be used for a listed page.
 

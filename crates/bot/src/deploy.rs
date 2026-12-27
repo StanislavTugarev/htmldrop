@@ -104,6 +104,7 @@ async fn try_follow(bot: &Tg, app: &App, space: &Membership, d: &Deploy) -> Resu
 
     // Recording the result and showing it belong together.
     let _busy = app.busy.read().await;
+    let lang = db::language_of(&app.db, d.tg_id).await;
     let status = if done {
         "deployed"
     } else if db::is_superseded(&app.db, d).await? {
@@ -117,7 +118,7 @@ async fn try_follow(bot: &Tg, app: &App, space: &Membership, d: &Deploy) -> Resu
     tracing::info!(publication = %d.id, action = d.action, status, "deploy finished");
     if status == "superseded" {
         // Not a failure: the site shows, or will show, the newer change.
-        edit_status(bot, d, texts::superseded(&d.title)).await;
+        edit_status(bot, d, texts::superseded(lang, &d.title)).await;
         return Ok(());
     }
 
@@ -125,13 +126,15 @@ async fn try_follow(bot: &Tg, app: &App, space: &Membership, d: &Deploy) -> Resu
     let text = match (&expected, done) {
         (Expected::Content(_), true) => {
             let navigator = format!("{}/", space.pages_base_url.trim_end_matches('/'));
-            texts::deployed(&d.title, &url, listed.then_some(navigator.as_str()))
+            texts::deployed(lang, &d.title, &url, listed.then_some(navigator.as_str()))
         }
         (Expected::Content(_), false) => {
-            texts::deploy_timeout(d.pr_number, &space.actions_url(), &url)
+            texts::deploy_timeout(lang, d.pr_number, &space.actions_url(), &url)
         }
-        (Expected::Gone, true) => texts::deleted(&d.title),
-        (Expected::Gone, false) => texts::removal_timeout(&d.title, &space.actions_url(), &url),
+        (Expected::Gone, true) => texts::deleted(lang, &d.title),
+        (Expected::Gone, false) => {
+            texts::removal_timeout(lang, &d.title, &space.actions_url(), &url)
+        }
     };
     edit_status(bot, d, text).await;
 

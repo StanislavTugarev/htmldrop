@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO users (tg_id, username, first_name, language) VALUES ($1, $2, $3, $4)\n           ON CONFLICT (tg_id) DO UPDATE\n           SET username = EXCLUDED.username, first_name = EXCLUDED.first_name,\n               language = COALESCE(users.language, EXCLUDED.language)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b676c4cf31cd2c9e969bf11e70d20fe353a6a4e84454bfdb0172416a1d5c819f"
+}
