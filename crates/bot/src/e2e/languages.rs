@@ -180,9 +180,15 @@ async fn the_browser_speaks_like_the_chat() {
         "{}",
         page.body
     );
+    // Connecting stores her again, and does not change the language that she has chosen.
+    sqlx::query("UPDATE connect_requests SET language = 'ru'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     anna.say(&page.code());
     anna.expect("<b>anna/blog</b> está conectado").await;
     compared(&db.pool, &anna).await;
+    assert_eq!(stored(&db.pool, &anna).await.as_deref(), Some("es"));
 
     // Nobody knows who opens this one, except the browser.
     for (wanted, lang, text) in [
