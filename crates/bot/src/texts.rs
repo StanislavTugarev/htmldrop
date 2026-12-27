@@ -562,7 +562,7 @@ pub fn choose_site_language(lang: Lang, repo: &str) -> String {
          This changes its dates and labels. The title and the description of the site and the pages \
          themselves stay as they are. I will write the language to site.json with a pull request.",
         "¿En qué idioma quieres la página principal de <b>{repo}</b>?\n\n\
-         Cambiarán las fechas y los rótulos. El título y la descripción del sitio y las propias \
+         Cambiarán las fechas y los textos. El título y la descripción del sitio y las propias \
          páginas se quedan como están. Escribiré el idioma en site.json con un pull request.",
         "На каком языке сделать главную страницу <b>{repo}</b>?\n\n\
          Изменятся даты и надписи. Заголовок и описание сайта и сами страницы останутся как есть. \
