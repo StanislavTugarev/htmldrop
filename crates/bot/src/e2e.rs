@@ -88,8 +88,8 @@ struct Fake {
     blob_failures: Vec<(&'static str, StatusCode)>,
     /// The App is uninstalled as soon as somebody asks for a file.
     lost_while_reading: Option<StatusCode>,
-    /// GitHub never answers after so many requests for files.
-    blobs_hang_after: Option<usize>,
+    /// After so many requests for files GitHub becomes slow, but answers.
+    blobs_slow_after: Option<usize>,
     /// GitHub says that there are more repositories than it lists.
     incomplete_lists: bool,
 }
@@ -161,12 +161,12 @@ async fn serve(
         if route.ends_with("/merge") && w.lock().slow_merges {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let hangs = {
+        let slow = {
             let w = w.lock();
-            w.blobs_hang_after.is_some_and(|n| w.blobs_read >= n)
+            w.blobs_slow_after.is_some_and(|n| w.blobs_read >= n)
         };
-        if hangs && method == Method::GET && route.starts_with("git/blobs/") {
-            tokio::time::sleep(Duration::from_secs(60)).await;
+        if slow && method == Method::GET && route.starts_with("git/blobs/") {
+            tokio::time::sleep(Duration::from_millis(700)).await;
         }
         return w.lock().github(&method, route, &json_body);
     }

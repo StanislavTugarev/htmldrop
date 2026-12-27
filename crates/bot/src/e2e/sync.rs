@@ -895,21 +895,25 @@ async fn what_was_read_in_time_is_saved() {
     let Some(mut t) = shared(|_| ()).await else {
         return;
     };
-    for n in 0..40 {
+    const PAGES: usize = 80;
+    for n in 0..PAGES {
         t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
     }
-    t.world.lock().blobs_hang_after = Some(20);
+    // The rest would take five seconds, and there are three.
+    t.world.lock().blobs_slow_after = Some(20);
     let text = t.index().await;
-    assert!(text.contains("Added to the list: 20 pages"), "{text}");
-    assert!(text.contains("Not read: 20 files."), "{text}");
-    assert_eq!(t.pages().await.len(), 20);
+    let saved = t.pages().await.len();
+    assert!((20..PAGES).contains(&saved), "{saved}");
+    let added = format!("Added to the list: {saved} pages");
+    let unread = format!("Not read: {} files.", PAGES - saved);
+    assert!(text.contains(&added) && text.contains(&unread), "{text}");
 
-    t.world.lock().blobs_hang_after = None;
+    t.world.lock().blobs_slow_after = None;
     t.world.lock().blobs_read = 0;
     let text = t.index().await;
-    assert!(text.contains("Added to the list: 20 pages"), "{text}");
     assert!(!text.contains("Not read"), "{text}");
-    assert_eq!(t.world.lock().blobs_read, 20);
+    assert_eq!(t.pages().await.len(), PAGES);
+    assert_eq!(t.world.lock().blobs_read, PAGES - saved);
     t.stop().await;
 }
 
