@@ -7,8 +7,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Datelike, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Slugs that listed pages cannot use because they clash with site paths.
 pub const RESERVED_SLUGS: &[&str] = &["p"];
@@ -25,12 +25,91 @@ pub struct Meta {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Contents of `site.json`: the navigator heading.
+/// A language of the navigator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    En,
+    Es,
+    Ru,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::En, Lang::Es, Lang::Ru];
+
+    /// As in `site.json` and in the `lang` attribute of HTML.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Es => "es",
+            Lang::Ru => "ru",
+        }
+    }
+
+    /// Only the exact codes, nothing similar to them.
+    pub fn from_code(code: &str) -> Option<Lang> {
+        Lang::ALL.into_iter().find(|lang| lang.code() == code)
+    }
+}
+
+/// “3 Jan 2027”, “3 de enero de 2027”, “3 января 2027”.
+pub fn format_date(lang: Lang, date: DateTime<Utc>) -> String {
+    const ES: [&str; 12] = [
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ];
+    const RU: [&str; 12] = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    let (day, month, year) = (date.day(), date.month0() as usize, date.year());
+    match lang {
+        Lang::En => date.format("%-d %b %Y").to_string(),
+        Lang::Es => format!("{day} de {} de {year}", ES[month]),
+        Lang::Ru => format!("{day} {} {year}", RU[month]),
+    }
+}
+
+/// Contents of `site.json`: the navigator heading and its language.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiteConfig {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, deserialize_with = "known_lang")]
+    pub lang: Lang,
+}
+
+/// Whatever is written there, the site has to be built: anything but a known code
+/// means English.
+fn known_lang<'de, D: Deserializer<'de>>(value: D) -> Result<Lang, D::Error> {
+    let value = serde_json::Value::deserialize(value)?;
+    let lang = value.as_str().and_then(Lang::from_code);
+    Ok(lang.unwrap_or_else(|| {
+        warn(format!("site.json: unknown lang {value}, using English"));
+        Lang::default()
+    }))
 }
 
 impl Default for SiteConfig {
@@ -38,6 +117,7 @@ impl Default for SiteConfig {
         SiteConfig {
             title: "Pages".to_string(),
             description: String::new(),
+            lang: Lang::default(),
         }
     }
 }
@@ -135,7 +215,12 @@ pub fn render_index(site: &SiteConfig, entries: &[Entry]) -> String {
 
     let mut content = String::new();
     if sorted.is_empty() {
-        content.push_str("<p class=\"empty\">There are no pages here yet.</p>\n");
+        let text = match site.lang {
+            Lang::En => "There are no pages here yet.",
+            Lang::Es => "Aquí todavía no hay páginas.",
+            Lang::Ru => "Здесь пока нет страниц.",
+        };
+        content.push_str(&format!("<p class=\"empty\">{text}</p>\n"));
     } else {
         content.push_str("<ul class=\"cards\">\n");
         for e in sorted {
@@ -153,7 +238,7 @@ pub fn render_index(site: &SiteConfig, entries: &[Entry]) -> String {
             content.push_str(&format!(
                 "<time datetime=\"{}\">{}</time></a></li>\n",
                 e.meta.updated_at.to_rfc3339(),
-                e.meta.updated_at.format("%-d %b %Y")
+                format_date(site.lang, e.meta.updated_at)
             ));
         }
         content.push_str("</ul>\n");
@@ -167,6 +252,7 @@ pub fn render_index(site: &SiteConfig, entries: &[Entry]) -> String {
     fill(
         INDEX_TEMPLATE,
         &[
+            ("lang", site.lang.code()),
             ("title", &escape_html(&site.title)),
             ("description", &description),
             ("content", &content),
@@ -394,6 +480,7 @@ mod tests {
         let site = SiteConfig {
             title: "My <site>".into(),
             description: "a & b".into(),
+            lang: Lang::En,
         };
         let mut evil = meta("<script>alert('x')</script>", "2026-03-01T00:00:00Z");
         evil.description = "\"quoted\"".into();
@@ -422,6 +509,7 @@ mod tests {
         assert!(html.contains("<title>My &lt;site&gt;</title>"));
         assert!(html.contains("a &amp; b"));
         assert!(html.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
+        assert!(html.contains("<html lang=\"en\">"));
         assert!(html.contains("1 May 2026"));
         assert!(!html.contains("{{"));
     }
@@ -431,6 +519,88 @@ mod tests {
         let html = render_index(&SiteConfig::default(), &[]);
         assert!(html.contains("There are no pages here yet."));
         assert!(!html.contains("class=\"lead\""));
+    }
+
+    #[test]
+    fn dates_in_all_languages() {
+        let day = |s: &str| date(&format!("{s}T23:59:59Z"));
+        for (lang, expected) in [
+            (Lang::En, ["3 Jan 2027", "31 Dec 2026"]),
+            (Lang::Es, ["3 de enero de 2027", "31 de diciembre de 2026"]),
+            (Lang::Ru, ["3 января 2027", "31 декабря 2026"]),
+        ] {
+            assert_eq!(format_date(lang, day("2027-01-03")), expected[0]);
+            assert_eq!(format_date(lang, day("2026-12-31")), expected[1]);
+        }
+    }
+
+    /// The whole way from `site.json` to the page, for what people may write there.
+    #[test]
+    fn the_language_comes_from_site_json() {
+        let page = serde_json::to_string(&meta("Good", "2026-08-02T00:00:00Z")).unwrap();
+        for (field, lang, day, empty) in [
+            ("", "en", "2 Aug 2026", "There are no pages here yet."),
+            (
+                r#", "lang": "en""#,
+                "en",
+                "2 Aug 2026",
+                "There are no pages here yet.",
+            ),
+            (
+                r#", "lang": "es""#,
+                "es",
+                "2 de agosto de 2026",
+                "Aquí todavía no hay páginas.",
+            ),
+            (
+                r#", "lang": "ru""#,
+                "ru",
+                "2 августа 2026",
+                "Здесь пока нет страниц.",
+            ),
+            (r#", "lang": "de""#, "en", "2 Aug 2026", "no pages here"),
+            (r#", "lang": "RU""#, "en", "2 Aug 2026", "no pages here"),
+            (r#", "lang": """#, "en", "2 Aug 2026", "no pages here"),
+            (r#", "lang": null"#, "en", "2 Aug 2026", "no pages here"),
+            (r#", "lang": 7"#, "en", "2 Aug 2026", "no pages here"),
+            (r#", "lang": ["ru"]"#, "en", "2 Aug 2026", "no pages here"),
+            (
+                r#", "lang": "\"><script>""#,
+                "en",
+                "2 Aug 2026",
+                "no pages here",
+            ),
+        ] {
+            let root = TempDir::new();
+            let out = root.0.join("_site");
+            let index = || fs::read_to_string(out.join("index.html")).unwrap();
+            root.write("site.json", &format!(r#"{{"title": "Команда"{field}}}"#));
+            build(&root.0, &out).unwrap();
+            let html = index();
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")), "{field}");
+            assert!(html.contains(empty), "{field}");
+            assert!(html.contains("<title>Команда</title>"), "{field}");
+
+            root.write("pages/good/index.html", "good");
+            root.write("pages/good/meta.json", &page);
+            build(&root.0, &out).unwrap();
+            let html = index();
+            assert!(html.contains(&format!(">{day}</time>")), "{field}");
+            assert!(html.contains("datetime=\"2026-08-02T00:00:00+00:00\""));
+            assert!(!html.contains("{{") && !html.contains("<script>"));
+        }
+    }
+
+    #[test]
+    fn languages_have_their_codes() {
+        for lang in Lang::ALL {
+            assert_eq!(Lang::from_code(lang.code()), Some(lang));
+            let json = serde_json::to_string(&lang).unwrap();
+            assert_eq!(json, format!("\"{}\"", lang.code()));
+        }
+        for unknown in ["", "EN", "ru-RU", "de", " es"] {
+            assert_eq!(Lang::from_code(unknown), None);
+        }
     }
 
     #[test]

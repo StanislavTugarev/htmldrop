@@ -48,7 +48,9 @@ jobs:
           echo '<!doctype html><title>hi</title>' > "$RUNNER_TEMP/repo/pages/hello/index.html"
           echo '{"title":"Hello","listed":true,"published_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}' \
             > "$RUNNER_TEMP/repo/pages/hello/meta.json"
+          echo '{"title":"Hello","lang":"ru"}' > "$RUNNER_TEMP/repo/site.json"
           "dist/$ASSET" --root "$RUNNER_TEMP/repo" --out "$RUNNER_TEMP/site"
+          grep -q '<html lang="ru">' "$RUNNER_TEMP/site/index.html"
           grep -q './hello/' "$RUNNER_TEMP/site/index.html"
           test -f "$RUNNER_TEMP/site/hello/index.html"
 
