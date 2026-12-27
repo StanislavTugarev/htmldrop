@@ -85,7 +85,7 @@ impl Shared {
         self.sql("UPDATE spaces SET next_sync_at = NULL").await;
         self.olga.say("/index");
         self.olga.expect("Comparing the list of pages").await;
-        self.olga.expect("pages in the repository").await
+        self.olga.expect("In the repository:").await
     }
 
     /// Nothing else has come to Olga.
@@ -131,7 +131,7 @@ async fn a_member_leaves_a_space() {
     t.max.send_page("Draft", "draft");
     t.max.expect("Address:").await;
     t.max.say("/list");
-    t.max.expect("1 total").await;
+    t.max.expect(": 1 page").await;
     t.max.press("Replace 1");
     t.max.expect("Send me the new .html file for “Plan”").await;
 
@@ -146,11 +146,11 @@ async fn a_member_leaves_a_space() {
     t.max.expect("Your spaces").await;
     assert!(t.max.button(&format!("Disconnect {name}")).is_none());
     t.max.press(&format!("Leave {name}"));
-    t.max.expect("Your pages there: 1.").await;
+    t.max.expect("You have 1 page there.").await;
     t.max.press("Cancel");
     t.max.expect("Your spaces").await;
     t.max.press(&format!("Leave {name}"));
-    t.max.expect("Your pages there: 1.").await;
+    t.max.expect("You have 1 page there.").await;
     t.max.press("Yes, leave");
     t.max.expect("You have left the space").await;
     t.max.expect("You have no spaces yet").await;
@@ -177,7 +177,7 @@ async fn a_member_leaves_a_space() {
     t.max.say(&format!("/start {code}"));
     t.max.expect("You were added").await;
     t.max.say("/list");
-    t.max.expect("Your pages").await;
+    t.max.expect("published by you").await;
     t.stop().await;
 }
 
@@ -192,16 +192,16 @@ async fn a_page_is_replaced_at_the_same_address() {
     t.max.press("Make unlisted");
     t.max.expect("/site/p/").await;
     t.max.press("Publish");
-    t.max.expect("Done").await;
+    t.max.expect("is online").await;
     t.olga.expect("Max published an unlisted page").await;
     let path = t.pages().await[0].split('|').next().unwrap().to_string();
 
     t.max.say("/list");
-    t.max.expect("1 total").await;
+    t.max.expect(": 1 page").await;
     t.max.press("Replace 1");
     t.max.expect("for “Secret”").await;
     t.max.press("Cancel");
-    t.max.expect("the page stays as it is").await;
+    t.max.expect("The page stays as it is").await;
     t.max.press("Replace 1");
     t.max.expect("for “Secret”").await;
     t.max.send(json!({ "document": {
@@ -214,12 +214,12 @@ async fn a_page_is_replaced_at_the_same_address() {
     assert!(text.contains(&format!("/site/{url}/")), "{text}");
     assert!(text.contains("stays in the repository's git history"));
     assert!(text.contains("<b>Better</b>"));
-    for label in ["Change slug", "Make listed", "Publish"] {
+    for label in ["Change address", "Make listed", "Publish"] {
         let (newest, _) = t.max.button("Replace the page").unwrap();
         assert!(t.max.button(label).is_none_or(|(id, _)| id != newest));
     }
     t.max.press("Replace the page");
-    t.max.expect("Done").await;
+    t.max.expect("is online").await;
     t.olga.expect("Max updated an unlisted page").await;
     assert_eq!(t.pages().await, [format!("{path}|Better|Max")]);
     let index = format!("{path}/index.html");
@@ -227,20 +227,20 @@ async fn a_page_is_replaced_at_the_same_address() {
 
     // The owner replaces a member's page; it stays the member's.
     t.olga.say("/list");
-    t.olga.expect("1 total").await;
+    t.olga.expect(": 1 page").await;
     t.olga.press("Replace 1");
     t.olga.expect("for “Better”").await;
     t.olga.send_page("Best", "third");
     t.olga.expect("This replaces the page “Better”").await;
     t.olga.press("Replace the page");
-    t.olga.expect("Done").await;
+    t.olga.expect("is online").await;
     assert_eq!(t.pages().await, [format!("{path}|Best|Max")]);
 
     // One page at a time: the last button counts. Later files are ordinary again.
     t.max.publish("Other").await;
     t.olga.expect("Max published a page").await;
     t.max.say("/list");
-    t.max.expect("2 total").await;
+    t.max.expect(": 2 pages").await;
     t.max.press("Replace 1");
     t.max.expect("for “Other”").await;
     t.max.press("Replace 2");
@@ -275,7 +275,7 @@ async fn a_replacement_is_refused_when_things_have_changed() {
 
     // A member cannot replace somebody else's page, not even with a forwarded button.
     t.olga.say("/list");
-    t.olga.expect("1 total").await;
+    t.olga.expect(": 1 page").await;
     let (_, replace) = t.olga.button("Replace 1").unwrap();
     t.sql("UPDATE pages SET author_tg_id = (SELECT owner_tg_id FROM spaces)")
         .await;
@@ -290,7 +290,7 @@ async fn a_replacement_is_refused_when_things_have_changed() {
     .await;
     async fn prepare(t: &mut Shared) {
         t.max.say("/list");
-        t.max.expect("1 total").await;
+        t.max.expect(": 1 page").await;
         t.max.press("Replace 1");
         t.max.expect("Send me the new").await;
         t.max.send_page("New plan", "new");
@@ -405,7 +405,7 @@ async fn the_list_follows_the_repository() {
     t.world.lock().trees_read = 0;
     t.world.lock().github_failure = Some((StatusCode::BAD_GATEWAY, "Bad Gateway"));
     t.olga.say("/list");
-    t.olga.expect("3 total").await;
+    t.olga.expect(": 3 pages").await;
     t.silence().await;
     t.world.lock().github_failure = None;
     // `/index` is for the owner.
@@ -416,9 +416,9 @@ async fn the_list_follows_the_repository() {
     // Just published: left alone, whatever the repository says. Only the page that is
     // gone differs: the bot knows what it has written.
     let text = t.index().await;
-    assert!(text.contains("in the repository: 2."), "{text}");
+    assert!(text.contains("In the repository: 2 pages"), "{text}");
     assert!(
-        text.contains("Not checked: 1, published or deleted"),
+        text.contains("Not checked: 1 page, published or deleted"),
         "{text}"
     );
     assert!(!text.contains("matches"), "{text}");
@@ -427,7 +427,7 @@ async fn the_list_follows_the_repository() {
          UPDATE pages SET updated_at = updated_at - interval '14 minutes'",
     )
     .await;
-    assert!(t.index().await.contains("Not checked: 1"));
+    assert!(t.index().await.contains("Not checked: 1 page"));
     assert_eq!(t.world.lock().blobs_read, 0);
     assert_eq!(t.pages().await.len(), 3);
 
@@ -436,7 +436,7 @@ async fn the_list_follows_the_repository() {
     t.sql("UPDATE publications SET status = 'merged' WHERE path = 'pages/plan'")
         .await;
     let text = t.index().await;
-    assert!(text.contains("Not checked: 1"), "{text}");
+    assert!(text.contains("Not checked: 1 page"), "{text}");
     assert_eq!(t.pages().await.len(), 3);
     t.sql("UPDATE publications SET status = 'deployed'").await;
 
@@ -463,13 +463,15 @@ async fn the_list_follows_the_repository() {
         w.blobs_read = 0;
     }
     let text = t.index().await;
-    assert!(text.contains("in the repository: 6."), "{text}");
-    assert!(
-        text.contains(
-            "added: 4, removed: 1, renamed: 1, skipped (the folder's name cannot be an address): 4"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("In the repository: 6 pages"), "{text}");
+    for line in [
+        "Added to the list: 4 pages\n",
+        "Removed from the list: 1 page\n",
+        "Got a new title: 1 page\n",
+        "Skipped: 4 folders, because the name cannot be an address",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
     // trip, notes and broken. Not the huge one, and not rules, which has not changed.
     assert_eq!(t.world.lock().blobs_read, 3);
     let pages = t.pages().await;
@@ -481,7 +483,7 @@ async fn the_list_follows_the_repository() {
     assert_eq!(pages[4], "pages/rules|Rules|Olga");
     assert_eq!(pages[5], "pages/trip|Trip <b>2</b> & more|Max");
     t.olga.press("Show the list");
-    let list = t.olga.expect("6 total").await;
+    let list = t.olga.expect(": 6 pages").await;
     assert!(
         list.contains("Trip &lt;b&gt;2&lt;/b&gt; &amp; more"),
         "{list}"
@@ -530,11 +532,11 @@ async fn the_list_follows_the_repository() {
     .await;
     let text = t.index().await;
     assert!(
-        text.contains("4 pages of the list are not in the repository"),
+        text.contains("Not in the repository anymore: 4 pages."),
         "{text}"
     );
-    t.olga.press("Remove 4 from the list");
-    t.olga.expect("removed: 4").await;
+    t.olga.press("Yes, remove 4 pages");
+    t.olga.expect("Removed from the list: 4 pages").await;
     assert_eq!(
         t.pages().await,
         [
@@ -558,14 +560,14 @@ async fn many_pages_are_not_removed_without_a_question() {
     for name in ["d1", "d2", "d3", "d4"] {
         t.add(&format!("pages/{name}"), Some(&meta(name)));
     }
-    assert!(t.index().await.contains("added: 11"));
+    assert!(t.index().await.contains("Added to the list: 11 pages"));
 
     // Four pages, but not most of the list.
     t.hour_later().await;
     for name in ["d1", "d2", "d3", "d4"] {
         t.remove(&format!("pages/{name}"));
     }
-    assert!(t.index().await.contains("removed: 4"));
+    assert!(t.index().await.contains("Removed from the list: 4 pages"));
 
     // GitHub does not list everything: nothing is missing, but new pages count.
     t.hour_later().await;
@@ -574,7 +576,7 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.add("pages/b1", Some(&meta("b1")));
     let text = t.index().await;
     assert!(
-        text.contains("added: 1.") && !text.contains("removed:"),
+        text.contains("Added to the list: 1 page") && !text.contains("Removed"),
         "{text}"
     );
     assert!(text.contains("GitHub has not listed all files"), "{text}");
@@ -584,7 +586,7 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.hour_later().await;
     t.remove("pages/a2");
     t.remove("pages/a3");
-    assert!(t.index().await.contains("removed: 3"));
+    assert!(t.index().await.contains("Removed from the list: 3 pages"));
     assert_eq!(t.pages().await.len(), 5);
 
     // Four of five is most of the list. New pages are added all the same.
@@ -595,45 +597,45 @@ async fn many_pages_are_not_removed_without_a_question() {
     t.add("pages/c1", Some(&meta("c1")));
     let text = t.index().await;
     assert!(
-        text.contains("4 pages of the list are not in the repository"),
+        text.contains("Not in the repository anymore: 4 pages."),
         "{text}"
     );
-    assert!(text.contains("added: 1"), "{text}");
+    assert!(text.contains("Added to the list: 1 page"), "{text}");
     assert_eq!(t.pages().await.len(), 6);
-    t.olga.press("Keep them");
-    t.olga.expect("the list stays as it is").await;
+    t.olga.press("Cancel");
+    t.olga.expect("The list stays as it is").await;
     assert_eq!(t.pages().await.len(), 6);
 
     // The answer is about four pages, not about more.
     t.hour_later().await;
     let text = t.index().await;
     assert!(
-        text.contains("4 pages of the list are not in the repository"),
+        text.contains("Not in the repository anymore: 4 pages."),
         "{text}"
     );
     t.remove("pages/b1");
     // Nobody else can press it.
-    let (_, data) = t.olga.button("Remove 4 from the list").unwrap();
+    let (_, data) = t.olga.button("Yes, remove 4 pages").unwrap();
     t.max.press_forwarded(&data);
     t.max.expect("Only the space owner").await;
-    t.olga.press("Remove 4 from the list");
+    t.olga.press("Yes, remove 4 pages");
     t.olga
-        .expect("5 pages of the list are not in the repository")
+        .expect("Not in the repository anymore: 5 pages.")
         .await;
     assert_eq!(t.pages().await.len(), 6);
     // The next answer in a minute; the button stays.
-    t.olga.press("Remove 5 from the list");
+    t.olga.press("Yes, remove 5 pages");
     t.olga.expect("at most once a minute").await;
     t.sql("UPDATE spaces SET next_sync_confirm_at = next_sync_confirm_at - interval '1 minute'")
         .await;
-    t.olga.press("Remove 5 from the list");
-    t.olga.expect("removed: 5").await;
+    t.olga.press("Yes, remove 5 pages");
+    t.olga.expect("Removed from the list: 5 pages").await;
     assert_eq!(t.pages().await, ["pages/c1|c1|Olga"]);
 
     // The whole list, but only one page.
     t.hour_later().await;
     t.remove("pages/c1");
-    assert!(t.index().await.contains("removed: 1"));
+    assert!(t.index().await.contains("Removed from the list: 1 page"));
     assert_eq!(t.pages().await, Vec::<String>::new());
     t.stop().await;
 }
@@ -647,17 +649,17 @@ async fn ten_presses_make_one_comparison() {
     for n in 0..5 {
         t.add(&format!("pages/a{n}"), Some(&meta("A")));
     }
-    assert!(t.index().await.contains("added: 5"));
+    assert!(t.index().await.contains("Added to the list: 5 pages"));
     t.hour_later().await;
     for n in 0..5 {
         t.remove(&format!("pages/a{n}"));
     }
     let text = t.index().await;
     assert!(
-        text.contains("5 pages of the list are not in the repository"),
+        text.contains("Not in the repository anymore: 5 pages."),
         "{text}"
     );
-    let (_, data) = t.olga.button("Remove 5 from the list").unwrap();
+    let (_, data) = t.olga.button("Yes, remove 5 pages").unwrap();
     let refused = |t: &Shared| {
         let unread = t.olga.unread();
         unread
@@ -750,7 +752,7 @@ async fn a_space_has_a_limit_of_pages() {
     }
     let text = t.index().await;
     assert!(
-        text.contains("added: 2.") && text.contains("Not added: 2."),
+        text.contains("Added to the list: 2 pages") && text.contains("Not added: 2 pages."),
         "{text}"
     );
     assert_eq!(t.pages().await.len(), 3);
@@ -759,22 +761,20 @@ async fn a_space_has_a_limit_of_pages() {
     t.max.send_page("Fourth", "4");
     t.max.expect("Address:").await;
     t.max.press("Publish");
-    t.max
-        .expect("The space has 3 pages, which is the limit")
-        .await;
+    t.max.expect("reached its limit of 3 pages").await;
     t.max.send_page("Plan", "again");
     t.max.expect("You already have a page").await;
-    t.max.press("Update existing");
-    t.max.expect("Done").await;
+    t.max.press("Update the page");
+    t.max.expect("is online").await;
     t.olga.expect("Max updated a page").await;
     t.max.say("/list");
-    t.max.expect("1 total").await;
+    t.max.expect(": 1 page").await;
     t.max.press("Replace 1");
     t.max.expect("Send me the new").await;
     t.max.send_page("Plan B", "b");
     t.max.expect("This replaces").await;
     t.max.press("Replace the page");
-    t.max.expect("Done").await;
+    t.max.expect("is online").await;
     t.stop().await;
 }
 
@@ -787,8 +787,8 @@ async fn a_large_repository_is_read_at_once() {
         t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
     }
     let text = t.index().await;
-    assert!(text.contains("in the repository: 130."), "{text}");
-    assert!(text.contains("added: 130."), "{text}");
+    assert!(text.contains("In the repository: 130 pages"), "{text}");
+    assert!(text.contains("Added to the list: 130 pages"), "{text}");
     assert!(!text.contains("Not read"), "{text}");
     assert_eq!(t.world.lock().blobs_read, 130);
     t.stop().await;
@@ -802,7 +802,7 @@ async fn an_unread_file_waits_for_the_next_comparison() {
         return;
     };
     t.add("pages/known", Some(&meta("Known")));
-    assert!(t.index().await.contains("added: 1."));
+    assert!(t.index().await.contains("Added to the list: 1 page"));
     let hash = |t: &Shared| {
         let pool = t.db.pool.clone();
         async move {
@@ -823,9 +823,9 @@ async fn an_unread_file_waits_for_the_next_comparison() {
         ("Fails", StatusCode::NOT_FOUND),
     ];
     let text = t.index().await;
-    assert!(text.contains("in the repository: 8."), "{text}");
-    assert!(text.contains("added: 6."), "{text}");
-    assert!(text.contains("Not read: 2."), "{text}");
+    assert!(text.contains("In the repository: 8 pages"), "{text}");
+    assert!(text.contains("Added to the list: 6 pages"), "{text}");
+    assert!(text.contains("Not read: 2 files."), "{text}");
     assert!(text.contains("Send /index again in a minute"), "{text}");
     assert!(!text.contains("matches"), "{text}");
     let pages = t.pages().await;
@@ -837,10 +837,33 @@ async fn an_unread_file_waits_for_the_next_comparison() {
     t.world.lock().blob_failures.clear();
     t.world.lock().blobs_read = 0;
     let text = t.index().await;
-    assert!(text.contains("added: 1, renamed: 1."), "{text}");
+    assert!(
+        text.contains("Added to the list: 1 page\nGot a new title: 1 page"),
+        "{text}"
+    );
     assert!(!text.contains("Not read"), "{text}");
     assert_eq!(t.world.lock().blobs_read, 2);
     assert_eq!(t.pages().await[1], "pages/known|Changed|Olga");
+    t.stop().await;
+}
+
+/// Only failures in a row stop the reading. These are far from each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_failures_do_not_stop_the_reading() {
+    let Some(mut t) = shared(|_| ()).await else {
+        return;
+    };
+    for n in 0..120 {
+        let title = if n % 20 == 10 { "Fails" } else { "Page" };
+        t.add(
+            &format!("pages/n{n:03}"),
+            Some(&meta(&format!("{title} {n}"))),
+        );
+    }
+    t.world.lock().blob_failures = vec![("Fails", StatusCode::BAD_GATEWAY)];
+    let text = t.index().await;
+    assert!(text.contains("Added to the list: 114 pages"), "{text}");
+    assert!(text.contains("Not read: 6 files."), "{text}");
     t.stop().await;
 }
 
@@ -850,7 +873,7 @@ async fn a_failing_github_is_not_asked_for_every_file() {
         return;
     };
     t.add("pages/gone", Some(&meta("Gone")));
-    assert!(t.index().await.contains("added: 1."));
+    assert!(t.index().await.contains("Added to the list: 1 page"));
     t.remove("pages/gone");
     for n in 0..100 {
         t.add(&format!("pages/n{n}"), Some(&meta(&format!("Page {n}"))));
@@ -858,8 +881,8 @@ async fn a_failing_github_is_not_asked_for_every_file() {
     t.world.lock().blob_failures = vec![("Page", StatusCode::BAD_GATEWAY)];
     t.world.lock().blobs_read = 0;
     let text = t.index().await;
-    assert!(text.contains("removed: 1."), "{text}");
-    assert!(text.contains("Not read: 100."), "{text}");
+    assert!(text.contains("Removed from the list: 1 page"), "{text}");
+    assert!(text.contains("Not read: 100 files."), "{text}");
     assert_eq!(t.pages().await, Vec::<String>::new());
     // At most 5 failures and 8 files on their way, 4 requests for each.
     let requests = t.world.lock().blobs_read;
@@ -877,14 +900,14 @@ async fn what_was_read_in_time_is_saved() {
     }
     t.world.lock().blobs_hang_after = Some(20);
     let text = t.index().await;
-    assert!(text.contains("added: 20."), "{text}");
-    assert!(text.contains("Not read: 20."), "{text}");
+    assert!(text.contains("Added to the list: 20 pages"), "{text}");
+    assert!(text.contains("Not read: 20 files."), "{text}");
     assert_eq!(t.pages().await.len(), 20);
 
     t.world.lock().blobs_hang_after = None;
     t.world.lock().blobs_read = 0;
     let text = t.index().await;
-    assert!(text.contains("added: 20."), "{text}");
+    assert!(text.contains("Added to the list: 20 pages"), "{text}");
     assert!(!text.contains("Not read"), "{text}");
     assert_eq!(t.world.lock().blobs_read, 20);
     t.stop().await;
@@ -941,9 +964,9 @@ async fn pages_are_found_when_a_repository_is_connected() {
     t.world.lock().installations.insert(1, vec![1, 2]);
     t.olga.connect(&mut browser).await;
     t.olga.expect("<b>olga/docs</b> is connected").await;
-    let text = t.olga.expect("pages in the repository: 4.").await;
+    let text = t.olga.expect("In the repository: 4 pages").await;
     assert!(
-        text.contains("olga/docs") && text.contains("added: 4."),
+        text.contains("olga/docs") && text.contains("Added to the list: 4 pages"),
         "{text}"
     );
 
@@ -958,7 +981,7 @@ async fn pages_are_found_when_a_repository_is_connected() {
     t.olga.expect("Which space?").await;
     t.olga.press("olga/blog");
     t.olga.expect("Comparing").await;
-    let text = t.olga.expect("pages in the repository: 4.").await;
+    let text = t.olga.expect("In the repository: 4 pages").await;
     assert!(text.contains("olga/blog"), "{text}");
 
     // The comparison fails, the connection does not.
@@ -972,7 +995,7 @@ async fn pages_are_found_when_a_repository_is_connected() {
     t.olga.say("/index");
     t.olga.expect("Which space?").await;
     t.olga.press("olga/wiki");
-    t.olga.expect("added: 4.").await;
+    t.olga.expect("Added to the list: 4 pages").await;
 
     // Back again with pages in the database: the usual rules, with the question.
     t.olga.say("/spaces");
@@ -988,13 +1011,13 @@ async fn pages_are_found_when_a_repository_is_connected() {
     t.olga.connect(&mut browser).await;
     t.olga.expect("Its pages and members are back").await;
     t.olga
-        .expect("4 pages of the list are not in the repository")
+        .expect("Not in the repository anymore: 4 pages.")
         .await;
-    t.olga.press("Remove 4 from the list");
-    t.olga.expect("removed: 4").await;
+    t.olga.press("Yes, remove 4 pages");
+    t.olga.expect("Removed from the list: 4 pages").await;
     // The question and the removal. The first connection has added nothing to these.
     let log = t.world.lock().log[&t.olga.id].join("\n");
-    assert_eq!(log.matches("pages in the repository: 0.").count(), 2);
+    assert_eq!(log.matches("In the repository: 0 pages").count(), 2);
     t.stop().await;
 }
 
@@ -1010,13 +1033,13 @@ async fn a_publication_does_not_look_like_a_difference() {
 
     // The new version has another title, and another `meta.json`.
     t.olga.say("/list");
-    t.olga.expect("1 total").await;
+    t.olga.expect(": 1 page").await;
     t.olga.press("Replace 1");
     t.olga.expect("Send me the new").await;
     t.olga.send_page("New rules", "new");
     t.olga.expect("This replaces").await;
     t.olga.press("Replace the page");
-    t.olga.expect("Done").await;
+    t.olga.expect("is online").await;
     let text = t.index().await;
     assert!(text.contains("The list matches the repository."), "{text}");
     t.hour_later().await;
@@ -1037,13 +1060,13 @@ async fn a_missing_page_leads_to_the_command() {
         t.olga.expect("Max published a page").await;
     }
     t.max.say("/list");
-    t.max.expect("2 total").await;
+    t.max.expect(": 2 pages").await;
     t.max.press("Replace 1");
     t.max.expect("for “Trip”").await;
     t.max.send_page("Trip", "new");
     t.max.expect("This replaces").await;
     t.olga.say("/list");
-    t.olga.expect("2 total").await;
+    t.olga.expect(": 2 pages").await;
     t.olga.press("Replace 1");
     t.olga.expect("for “Trip”").await;
     t.olga.send_page("Trip", "new");

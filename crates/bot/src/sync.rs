@@ -419,7 +419,7 @@ fn report_view(space: &Membership, report: &Report) -> (String, InlineKeyboardMa
                 texts::sync_remove_button(report.ask_to_remove),
                 format!("{CB_REMOVE}{}:{}", space.space_id, report.ask_to_remove),
             ),
-            InlineKeyboardButton::callback(texts::SYNC_KEEP_BUTTON, CB_KEEP),
+            InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_KEEP),
         ]);
     } else if report.done != Synced::default() {
         let data = manage::list_callback(space);

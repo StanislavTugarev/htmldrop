@@ -619,6 +619,15 @@ mod tests {
         assert!(insert_robots_meta(html).starts_with(&format!("<html><head>{ROBOTS_META}")));
     }
 
+    /// Postgres refuses `\0`, and one such title would stop a whole comparison.
+    #[test]
+    fn titles_have_no_control_characters() {
+        assert_eq!(clean_title("a\0b\u{7}  c\n").as_deref(), Some("a b c"));
+        assert_eq!(clean_title("\0 \u{1b}"), None);
+        let html = "<title>A\0B</title>";
+        assert_eq!(extract_title(html).as_deref(), Some("A B"));
+    }
+
     #[test]
     fn decodes_entities() {
         assert_eq!(

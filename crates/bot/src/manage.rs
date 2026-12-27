@@ -85,7 +85,7 @@ async fn list_view(
     let total = db::count_pages(&app.db, space.space_id, author).await?;
     if total == 0 {
         return Ok((
-            texts::no_pages(space.is_owner()),
+            texts::no_pages(&space.name(), space.is_owner()),
             InlineKeyboardMarkup::default(),
         ));
     }
@@ -683,7 +683,7 @@ mod tests {
             .unwrap();
         let (_, body) = take(&sent).remove(0);
         let text = body["text"].as_str().unwrap();
-        assert!(text.contains("12 total"), "{text}");
+        assert!(text.contains("</b>: 12 pages"), "{text}");
         assert!(text.contains("Hidden</a> (unlisted) — Author"), "{text}");
         assert!(text.contains("Page &lt;10&gt;"), "{text}");
         let buttons = button_data(&body);
@@ -706,7 +706,7 @@ mod tests {
             .unwrap();
         let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
         assert!(
-            text.contains("Your pages") && !text.contains("— Author"),
+            text.contains("published by you") && !text.contains("— Author"),
             "{text}"
         );
     }
@@ -842,7 +842,7 @@ mod tests {
         assert!(body["text"]
             .as_str()
             .unwrap()
-            .starts_with("Author published a page"));
+            .starts_with("ℹ️ Author published a page"));
         let buttons = button_data(&body);
         assert!(buttons[0].starts_with("https://") && buttons[0].ends_with("/x/"));
 

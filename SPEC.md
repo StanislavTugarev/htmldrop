@@ -112,6 +112,8 @@ Step by step: "Use this template" → Settings → Pages → Source: GitHub Acti
 - In a public repo, unlisted pages are visible in the repo's file list.
 - A deleted page stays in the git history, in any repo.
 
+And the full version of `/guide`: the prompt for an AI, why it asks for what it asks, and how to publish and change a page. The prompt is the same as in the bot, with the default `MAX_HTML_BYTES`; a test compares them.
+
 ## 5. Data model (Postgres)
 
 A guideline; justified changes go in the report.
@@ -139,6 +141,8 @@ A guideline; justified changes go in the report.
 ### Access
 
 - Any update from a user who is not in any space and may not connect repositories (section 8) gets a short "by invitation only" reply and nothing else. GitHub is not contacted.
+- `/start` greets and names one next step: connect a repository, publish the first page, or send one more file. It does not repeat `/help`. Somebody whose spaces are all disconnected is told which ones and who can connect them again.
+- Empty lists say what to do next: `/list` without pages, `/members` with only the owner, `/spaces` without spaces. A text or a picture that nobody has asked for gets a short answer that a file is needed.
 - Three things work for everyone, also without access: `/privacy`, `/forget_me` (section 6.1), and the code from the browser (section 8).
 - `/start inv_<code>` — accept an invite: check the expiry, `uses < max_uses` and that the space has room, add to `memberships` as `member`, increment `uses`, say which space the user was added to. The owner is notified: "X joined".
 
@@ -157,13 +161,13 @@ A guideline; justified changes go in the report.
 5. Suggest a slug: transliterate `title` → lowercase → `[a-z0-9-]`, collapse hyphens, at most 60 characters, non-empty (fallback — `page-<6 random>`). Reserved slugs (`p`) are rejected: an auto-generated one gets the suffix `-1`, a typed one gets an error with an explanation. The list of reserved slugs is a constant in `site`, next to `public_url`.
 6. Save to `pending_uploads` (at most 5 drafts per person, a new one pushes out the oldest; if all drafts together would exceed `MAX_DRAFTS_BYTES`, the file is refused with "try again later") and show a preview: title, description, future URL, warnings. Buttons:
    - **[Publish]**
-   - **[Change slug]** → the bot treats the next text message as the slug (state in `pending_uploads`, validated by the same rule)
+   - **[Change address]** → the bot treats the next text message as the slug (state in `pending_uploads`, validated by the same rule)
    - **[Make unlisted] / [Make listed]** — a toggle. When a page is made unlisted, the bot asks the GitHub API whether the repo is private; if it is public, the preview warns that the page is visible in the repo's file list
    - **[Cancel]**
 7. Slug conflicts (checked against the `pages` table, then against the repository):
-   - a page with this path exists and this user is its author → the button reads "Update existing";
-   - another author → publishing is unavailable, the slug has to be changed (the space owner may overwrite someone else's page — the "Overwrite" button is only for `owner`). Overwriting does not change the page's author: the owner's rights do not depend on authorship, and the author must not lose access to their page.
-   - there is no such page in the table, but the repository has files at this path in `main` (published by another bot, by hand, or before the space was connected) → the owner gets a warning and "Overwrite", a member has to change the slug;
+   - a page with this path exists and this user is its author → the button reads "Update the page";
+   - another author → publishing is unavailable, the slug has to be changed (the space owner may overwrite someone else's page — the "Overwrite the page" button is only for `owner`). Overwriting does not change the page's author: the owner's rights do not depend on authorship, and the author must not lose access to their page.
+   - there is no such page in the table, but the repository has files at this path in `main` (published by another bot, by hand, or before the space was connected) → the owner gets a warning and "Overwrite the page", a member has to change the slug;
    - GitHub did not answer → nothing is published, the only way on is "Check again".
 
    The check is repeated when the button is pressed, and once more on the commit that the new one is based on. "Publish" never overwrites: if a page has appeared in the meantime, the sender sees the warning first.
@@ -207,12 +211,14 @@ The bot compares its list with `main` in two cases: when the owner sends `/index
 - **A file that could not be read is not a broken one.** A known page keeps its title and its hash, a new page is not added; the next comparison reads the file. Reading ends after 40 seconds, or after 5 failures in a row; what was read is saved. The result says how many files were not read and asks to send `/index` again. If GitHub answers 401, 403 or 404 for a file, the bot checks whether it still has access to the repository, as after any failure.
 - Nothing is removed from the list if GitHub's answer is truncated. If more than three pages and more than half of the list would be removed, the bot removes nothing and asks with a button; the answer covers no more pages than the question.
 - No more pages are added than `MAX_PAGES_PER_SPACE`; the owner is told how many were not.
-- Addresses with an unfinished publication or deletion, or with any in the last 15 minutes, are left alone; the result says how many of them differ.
+- Addresses with an unfinished publication or deletion, or with any in the last 15 minutes, are left alone; the result says how many of them differ. The hash of `meta.json` is stored when the bot publishes a page, so its own pages do not count.
+- The log has the result of every comparison and its duration, and every refusal because of the minute interval.
 - When a page of the list turns out to be missing in the repository, on "Replace" or on a deletion, the bot suggests `/index` (to a member: that the owner can send it).
 
 ### Commands
 
 - `/start [inv_<code>]`, `/help`
+- `/guide` — how to make a page with an AI: a short prompt to copy, how to send the file, and the steps for one's own space for those who may use `/connect`. Like other commands, it does not answer strangers
 - `/list` — my pages in the space (the owner sees all), with "Open" / "Replace" / "Delete" buttons
 - `/index` (owner) — compare the list of pages with the repository, see above
 - `/delete <slug|id>` — delete (with confirmation)
@@ -223,12 +229,18 @@ The bot compares its list with `main` in two cases: when the owner sends `/index
 - `/forget_me` — delete the sender's data (section 6.1)
 - `/block`, `/unblock`, `/blocked` — only for `BOT_ADMIN` (section 6.2)
 
+The command menu is one for everyone. `/start` and `/delete` are not in it: they work, but there are buttons for them. The administrator's commands are not in it either.
+
 ### Telegram details
 
 - Messages use `ParseMode::Html`; all text from users and files is escaped.
 - `callback_data` ≤ 64 bytes: a short action prefix + a UUID (`pub:<uuid>`), not data.
 - Every callback re-checks permissions and freshness (the draft has not expired, the user is its author).
 - All user-facing bot texts are in English for now (other languages come with M9) and live **in one module** (`texts.rs`): functions or constants, not string literals across handlers. No i18n crates. Translation later means replacing one module rather than hunting for strings across the code.
+
+- **One style**, described at the top of `texts.rs`: a fixed set of signs, questions that say what will happen with the buttons "Yes, …" and "Cancel", failures that say what has become of the page and what to do next. The last part of a page's link is called its address, not a slug.
+- A sentence is written as a whole, with values put into it. A number with its noun ("3 pages") comes from one function, so that other languages can have their forms.
+- If Telegram does not take a message and the work goes on, the log says what the message was for and what kind of failure it was: no text, names or titles.
 
 ### 6.1. Personal data
 
@@ -375,7 +387,7 @@ After each stage — stop and report.
   - A "Replace" button in `/list`: a new version of the file at the same address (section 6).
   - Comparing `pages` with the repository after connecting and with `/index` (section 6), and a limit of pages in a space.
   - No "active space": the bot asks with buttons where to publish.
-- **M8. UX and the guide.** First start, a command menu, empty states, a consistent style of messages and buttons. `/guide`: a short version with a ready prompt for an AI (self-contained HTML, `localStorage` keys prefixed by slug, no hard dependency on `window.claude`) and the steps for one's own space; the full version is in the template README.
+- **M8. UX and the guide.** First start, a command menu, empty states, a consistent style of messages and buttons. `/guide`: a short version with a ready prompt for an AI (self-contained HTML, `localStorage` keys with a short name of the page in front, no hard dependency on `window.claude`) and the steps for one's own space; the full version is in the template README.
 - **M9. Languages: en, es, ru.**
   - The default comes from Telegram's `language_code`, English for other languages, `/language` changes it. The choice is stored in `users`.
   - A message to another person is in that person's language. The pages of `/connect` are in the language of whoever started connecting.

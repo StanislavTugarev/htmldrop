@@ -80,7 +80,7 @@ impl Person {
         self.say(&format!("/block {arg}"));
         self.expect(details).await;
         self.press("Yes, block");
-        self.expect("⛔ Blocked").await;
+        self.expect("✅ Blocked").await;
     }
 }
 
@@ -260,7 +260,7 @@ async fn a_repository_is_blocked_after_its_owner_has_left() {
     t.anna.press("anna/blog");
     t.anna.expect("Address:").await;
     t.anna.press("Publish");
-    t.anna.expect("Done").await;
+    t.anna.expect("is online").await;
     t.anna.say("/forget_me");
     t.anna.expect("Delete your data from the bot?").await;
     t.anna.press("Yes, delete my data");
@@ -437,7 +437,7 @@ async fn a_person_deletes_their_data() {
     t.max.say("/forget_me");
     let text = t.max.expect("Delete your data from the bot?").await;
     assert!(
-        text.contains("Your pages in other people's spaces: 1."),
+        text.contains("You have 1 page in other people's spaces."),
         "{text}"
     );
     assert!(!text.contains("Your spaces"), "{text}");
@@ -484,7 +484,7 @@ async fn a_person_deletes_their_data() {
     let left = traces(&t.db.pool, t.max.id).await;
     assert_eq!(left, ["connect_attempts.tg_id"]);
     // Anna gets the page, and nobody tells her whose it was. Olga had none of his.
-    let text = t.anna.expect("Their pages are yours now: 1").await;
+    let text = t.anna.expect("yours now: 1 page.").await;
     assert!(!text.contains("Max"), "{text}");
     assert_eq!(t.olga.unread(), Vec::<String>::new());
     t.anna.say("/members");
@@ -567,7 +567,7 @@ async fn limits() {
     t.world.lock().installations.insert(1, vec![1, 2]);
     let mut browser = Browser::new(&t.world, &t.bot, "anna");
     t.anna.connect(&mut browser).await;
-    t.anna.expect("at most 1 connected spaces").await;
+    t.anna.expect("reached the limit of 1 space.").await;
     t.anna.disconnect("corp/team").await;
     t.anna.connect(&mut browser).await;
     t.anna.expect("Which repository").await;
@@ -575,7 +575,7 @@ async fn limits() {
     t.anna.expect("<b>anna/blog</b> is connected").await;
     compared(&t.db.pool, &t.anna).await;
     t.anna.press("corp/team");
-    t.anna.expect("at most 1 connected spaces").await;
+    t.anna.expect("reached the limit of 1 space.").await;
     t.anna.disconnect("anna/blog").await;
     t.anna.press("corp/team");
     t.anna.expect("Its pages and members are back").await;
@@ -585,7 +585,7 @@ async fn limits() {
     t.anna.connect_link().await;
     t.anna.say("/connect");
     t.anna
-        .expect("At most 4 attempts to connect per hour")
+        .expect("The limit is 4 attempts to connect per hour")
         .await;
     sqlx::query("UPDATE connect_attempts SET created_at = now() - interval '61 minutes'")
         .execute(&t.db.pool)
@@ -600,11 +600,11 @@ async fn limits() {
     boss.send_page("Big too", &filler);
     boss.expect("Please try again later").await;
     t.anna.press("Cancel");
-    t.anna.expect("was cancelled").await;
+    t.anna.expect("was not published").await;
     boss.send_page("Big too", &filler);
     boss.expect("Address:").await;
     boss.press("Cancel");
-    boss.expect("was cancelled").await;
+    boss.expect("was not published").await;
     t.anna.send_page("Oldest", "1");
     t.anna.expect("Address:").await;
     let (oldest, _) = t.anna.button("Publish").unwrap();

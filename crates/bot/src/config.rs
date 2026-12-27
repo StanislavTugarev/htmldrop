@@ -18,6 +18,9 @@ pub struct Webhook {
     pub secret: String,
 }
 
+/// 5 MB. The template's README names it too.
+pub const DEFAULT_MAX_HTML_BYTES: usize = 5 * 1024 * 1024;
+
 pub struct Config {
     pub bot_mode: BotMode,
     pub telegram_bot_token: String,
@@ -111,7 +114,7 @@ impl Config {
         let port = parsed("PORT", "8080")
             .parse()
             .context("PORT must be a port number")?;
-        let max_html_bytes = parsed("MAX_HTML_BYTES", "5242880")
+        let max_html_bytes = parsed("MAX_HTML_BYTES", &DEFAULT_MAX_HTML_BYTES.to_string())
             .parse()
             .context("MAX_HTML_BYTES must be a positive integer")?;
         let rate_limit_per_hour = parsed("RATE_LIMIT_PER_HOUR", "20")

@@ -17,11 +17,46 @@ This repository was made from [htmldrop-template](https://github.com/StanislavTu
 4. Send `/connect` to the bot, for example [@htmldrop_bot](https://t.me/htmldrop_bot). It opens a page that names your Telegram account, then GitHub asks you to sign in and to install the bot's GitHub App. Choose **Only select repositories** and this repository. Then the page shows a code: press the button under it, or type the code into the chat with the bot. **Do not send this code to anyone else.** You have to be an administrator of the repository and stay one: if you lose this right, the bot stops working with the repository until an administrator connects it. Whoever runs the bot has to allow you to connect repositories.
 5. The navigator's title and subtitle are set in `site.json`.
 
+## How to make a page with an AI
+
+The bot takes any self-contained `.html` file. If you make pages with Claude or another AI, start with this prompt (`/guide` in the bot sends it too) and write at the end what the page is about:
+
+```text
+Make a web page as one self-contained .html file.
+
+- Put all CSS, JavaScript and images inside the file. Load nothing from other sites: no CDN, web fonts or trackers.
+- Start with <!doctype html>. Set the language, UTF-8, a viewport, a short <title> and a <meta name="description">: both are shown in the list of pages.
+- It must work on a phone, in light and dark themes.
+- It is static hosting: there is no server. The page is public, so put no passwords, API keys or private data in it.
+- Keep the file under 5 MB.
+- Other pages share the same localStorage. Start every key with a short name of this page, for example "trip-budget:".
+- Other pages on the same site can read localStorage and cookies, so store no passwords, keys or private data there.
+- Do not depend on window.claude or other chat features. If you use them, check that they exist, and make the page work without them.
+- Give me the result as a file to download.
+
+The page:
+```
+
+Why the prompt asks for this:
+
+- **One file.** The bot publishes exactly the file that you send. Pictures or scripts next to it are not published, and what is loaded from other sites can disappear or watch your readers.
+- **The title and the description** become the name of the page and the text under it in the navigator. The address is made from the title; you can change it in the preview.
+- **Names in `localStorage`.** All your pages, also those from other repositories of the same owner, are on one site, `https://<owner>.github.io`. Without a name of its own a page can overwrite what another page has saved.
+- **`window.claude`** exists only inside Claude. The bot warns you if a page calls it without checking.
+
+Then:
+
+1. Download the file and send it to the bot as a document.
+2. Look at the preview: the title, the address, the warnings. Here you can change the address or make the page unlisted.
+3. Press **Publish**. The bot sends the link when the page really opens, usually within a minute or two.
+
+To change a page later, press **Replace** in `/list` and send the new file: the address stays the same, and the previous version stays in the git history. To take a page down, press **Delete** there.
+
 ## How the repository is organized
 
 | In the repository | Address on the site |
 |---|---|
-| `pages/<slug>/index.html` | `https://<owner>.github.io/<repo>/<slug>/` — shown in the navigator |
+| `pages/<address>/index.html` | `https://<owner>.github.io/<repo>/<address>/` — shown in the navigator |
 | `p/<id>/index.html` | `https://<owner>.github.io/<repo>/p/<id>/` — unlisted, not in the navigator |
 | `site.json` | navigator heading |
 

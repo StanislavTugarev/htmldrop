@@ -4,6 +4,7 @@
 //! Like the database tests, it runs only when `TEST_DATABASE_URL` is set.
 
 mod connect;
+mod first_steps;
 mod limits;
 mod sync;
 
@@ -942,8 +943,8 @@ async fn two_people_share_a_space() {
     // He uploads a page, fixes the slug and looks at both visibilities.
     max.send_page("Trip", "by Max");
     max.expect("/site/trip/").await;
-    max.press("Change slug");
-    max.expect("Send a new slug").await;
+    max.press("Change address");
+    max.expect("Send a new address").await;
     max.say("p");
     max.expect("reserved").await;
     max.say("Shared Plan");
@@ -953,7 +954,7 @@ async fn two_people_share_a_space() {
     max.press("Make listed");
     max.expect("/site/shared-plan/").await;
     max.press("Publish");
-    max.expect("Done").await;
+    max.expect("is online").await;
     olga.expect("Max published a page").await;
     let (_, url) = olga.button("Open").unwrap();
     let online = reqwest::get(&url).await.unwrap().text().await.unwrap();
@@ -965,30 +966,30 @@ async fn two_people_share_a_space() {
     // Olga overwrites it, and it is still Max's page to update.
     olga.send_page("Shared Plan", "by Olga");
     olga.expect("Someone else's page").await;
-    olga.press("Overwrite");
-    olga.expect("Done").await;
+    olga.press("Overwrite the page");
+    olga.expect("is online").await;
     max.send_page("Shared Plan", "by Max again");
     max.expect("You already have a page").await;
-    max.press("Update existing");
-    max.expect("Done").await;
+    max.press("Update the page");
+    max.expect("is online").await;
     olga.expect("Max updated a page").await;
 
     // Max can neither take Olga's address nor delete her page.
     olga.send_page("Rules", "by Olga");
     olga.expect("/site/rules/").await;
     olga.press("Publish");
-    olga.expect("Done").await;
+    olga.expect("is online").await;
     max.send_page("Rules", "by Max");
     max.expect("taken by someone else's page").await;
-    assert!(max.button("Publish").is_none() && max.button("Overwrite").is_none());
+    assert!(max.button("Publish").is_none() && max.button("Overwrite the page").is_none());
     max.press("Cancel");
-    max.expect("was cancelled").await;
+    max.expect("was not published").await;
     max.say("/delete rules");
     max.expect("There is no page “rules”").await;
     max.say("/list");
-    let list = max.expect("Your pages").await;
+    let list = max.expect("published by you").await;
     assert!(
-        list.contains("1 total") && !list.contains("Rules"),
+        list.contains(": 1 page") && !list.contains("Rules"),
         "{list}"
     );
 
@@ -1086,7 +1087,7 @@ async fn webhook_bot_survives_restarts() {
     max.expect("Publishing").await;
     first.stop().await;
     assert!(world.lock().main().contains_key("pages/trip/index.html"));
-    max.expect("waiting for the GitHub Pages deploy").await;
+    max.expect("waiting for GitHub Pages").await;
     let webhook = world.lock().webhook.clone();
     let expected = ("https://bot.example/telegram".into(), "s3cret".into());
     assert_eq!(webhook, Some(expected));
@@ -1097,7 +1098,7 @@ async fn webhook_bot_survives_restarts() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(max.unread(), Vec::<String>::new(), "claimed too early");
     world.lock().fix_deploys();
-    max.expect("Done").await;
+    max.expect("is online").await;
     olga.expect("Max published a page").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(max.unread(), Vec::<String>::new());
@@ -1125,10 +1126,10 @@ async fn webhook_bot_survives_restarts() {
     let fifth = Process::start(&db.url, &cfg, true).await;
     olga.press("Publish");
     fourth.deliver(&world).await;
-    olga.expect("waiting for the GitHub Pages deploy").await;
+    olga.expect("waiting for GitHub Pages").await;
     fourth.stop().await;
     world.lock().fix_deploys();
-    olga.expect("Done").await;
+    olga.expect("is online").await;
     fifth.stop().await;
 
     db.drop().await;
@@ -1149,7 +1150,7 @@ async fn late_deploys_are_settled_at_startup() {
     let pages = [
         ("Online", "1", "Publish"),
         ("Twice", "1", "Publish"),
-        ("Twice", "2", "Update existing"),
+        ("Twice", "2", "Update the page"),
         ("Removed", "1", "Publish"),
         ("Forgotten", "1", "Publish"),
         ("Stuck", "1", "Publish"),
@@ -1160,7 +1161,7 @@ async fn late_deploys_are_settled_at_startup() {
         olga.expect("Address:").await;
         olga.press(button);
         bot.deliver(&world).await;
-        olga.expect("waiting for the GitHub Pages deploy").await;
+        olga.expect("waiting for GitHub Pages").await;
     }
     olga.say("/delete removed");
     bot.deliver(&world).await;
@@ -1195,12 +1196,12 @@ async fn late_deploys_are_settled_at_startup() {
     let mut texts = olga.unread();
     texts.sort();
     let expected = [
-        "☑️ “Removed”: this change was merged and then replaced",
-        "☑️ “Twice”: this change was merged and then replaced",
-        "⚠️ PR #6 is merged, but the deploy was not confirmed",
-        "🎉 Done: <a href=",
-        "🎉 Done: <a href=",
-        "🗑 “Removed” is deleted",
+        "ℹ️ “Removed”: this change got into the repository and was then replaced",
+        "ℹ️ “Twice”: this change got into the repository and was then replaced",
+        "⚠️ The page is in the repository (PR #6), but after 10 minutes",
+        "✅ <a href=",
+        "✅ <a href=",
+        "✅ “Removed” is deleted",
     ];
     assert_eq!(texts.len(), expected.len(), "{texts:#?}");
     for (text, start) in texts.iter().zip(expected) {
@@ -1271,14 +1272,14 @@ async fn unknown_pages_are_not_replaced_silently() {
     world.lock().add_page_behind_the_back("old");
     max.send_page("Old", "by Max");
     max.expect("taken by someone else's page").await;
-    assert!(max.button("Publish").is_none() && max.button("Overwrite").is_none());
+    assert!(max.button("Publish").is_none() && max.button("Overwrite the page").is_none());
     // The owner is warned and may overwrite.
     olga.send_page("Old", "by Olga");
     olga.expect("was not published through me").await;
     assert!(olga.button("Publish").is_none());
     assert_eq!(content("old"), "not from this bot");
-    olga.press("Overwrite");
-    olga.expect("Done").await;
+    olga.press("Overwrite the page");
+    olga.expect("is online").await;
     assert!(content("old").contains("by Olga"));
 
     // The page appears between the preview and the press.
@@ -1296,8 +1297,8 @@ async fn unknown_pages_are_not_replaced_silently() {
     olga.expect("was not published through me").await;
     assert_eq!(content("fresh"), "not from this bot");
     assert_eq!(world.lock().pulls.len(), 1, "only the first overwrite");
-    olga.press("Overwrite");
-    olga.expect("Done").await;
+    olga.press("Overwrite the page");
+    olga.expect("is online").await;
 
     // GitHub is silent: at the preview, and later at the press.
     let down = Some((StatusCode::BAD_GATEWAY, "Bad Gateway"));
@@ -1318,6 +1319,6 @@ async fn unknown_pages_are_not_replaced_silently() {
     max.press("Check again");
     max.expect("Address:").await;
     max.press("Publish");
-    max.expect("Done").await;
+    max.expect("is online").await;
     bot.stop().await;
 }

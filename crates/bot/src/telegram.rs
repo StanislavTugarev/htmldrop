@@ -311,12 +311,27 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
     match command {
         Some(("connect", _)) => return connect::on_connect(bot, msg.chat.id, user, app).await,
         Some(("spaces", _)) => return connect::on_spaces(bot, msg.chat.id, tg_id, app).await,
+        Some(("guide", _)) => {
+            let text = texts::guide(app.cfg.max_html_bytes, can_connect);
+            bot.send_message(msg.chat.id, text).await?;
+            return Ok(());
+        }
+        Some(("help", _)) => {
+            let is_owner = all.iter().any(|s| s.is_owner() && !s.disconnected);
+            bot.send_message(msg.chat.id, texts::help(is_owner, can_connect))
+                .await?;
+            return Ok(());
+        }
         _ => {}
     }
-    let spaces: Vec<Membership> = all.into_iter().filter(|s| !s.disconnected).collect();
+    let (disconnected, spaces): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.disconnected);
     if spaces.is_empty() {
-        bot.send_message(msg.chat.id, texts::no_spaces(can_connect))
-            .await?;
+        let text = if disconnected.is_empty() {
+            texts::welcome()
+        } else {
+            texts::all_disconnected(&disconnected, can_connect)
+        };
+        bot.send_message(msg.chat.id, text).await?;
         return Ok(());
     }
 
@@ -338,10 +353,15 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
 
     // Commands about one space ask which one if there are several.
     let owned: Vec<&Membership> = spaces.iter().filter(|m| m.is_owner()).collect();
-    let is_owner = !owned.is_empty();
     let reply = match command {
-        Some(("start", _)) => texts::greeting(&spaces, is_owner, can_connect),
-        Some(("help", _)) => texts::help(is_owner, can_connect),
+        Some(("start", _)) => {
+            let mut has_pages = false;
+            for space in &spaces {
+                let author = (!space.is_owner()).then_some(tg_id);
+                has_pages |= db::count_pages(&app.db, space.space_id, author).await? > 0;
+            }
+            texts::greeting(&spaces, has_pages)
+        }
         Some(("list", _)) => {
             if let [space] = &spaces[..] {
                 return manage::on_list(bot, msg.chat.id, space, tg_id, app).await;
@@ -380,7 +400,7 @@ async fn handle_message(bot: &Tg, msg: &Message, user: &User, app: &App) -> Resu
             }
         },
         Some(_) => texts::UNKNOWN_COMMAND.to_string(),
-        None => texts::help(is_owner, can_connect),
+        None => texts::SEND_A_FILE.to_string(),
     };
     bot.send_message(msg.chat.id, reply).await?;
     Ok(())
@@ -514,6 +534,9 @@ async fn members_view(space: &Membership, app: &App) -> Result<(String, InlineKe
                 format!("{CB_REMOVE_ASK}{}:{}", space.space_id, m.tg_id),
             )]);
         }
+    }
+    if rows.is_empty() {
+        text.push_str(texts::NO_MEMBERS);
     }
     Ok((text, InlineKeyboardMarkup::new(rows)))
 }

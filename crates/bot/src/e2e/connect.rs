@@ -183,7 +183,7 @@ impl Person {
         self.send_page(title, title);
         self.expect("Address:").await;
         self.press("Publish");
-        self.expect("Done").await;
+        self.expect("is online").await;
     }
 }
 
@@ -212,7 +212,7 @@ async fn connects_a_repository_and_publishes() {
     boris.say("/connect");
     boris.expect("by invitation only").await;
     anna.say("/start");
-    anna.expect("Create a repository from the template").await;
+    anna.expect("Create a repository from the").await;
     let link = anna.connect_link().await;
 
     // Looking at the page does nothing; it names the Telegram account.
@@ -428,19 +428,20 @@ async fn several_spaces_and_repositories() {
     olga.press("olga/blog");
     olga.expect("Address:").await;
     olga.press("Publish");
-    olga.expect("Done").await;
+    olga.expect("is online").await;
     assert_eq!(world.lock().pull_repos.last().unwrap(), "olga/blog");
 
     // So do the commands.
     olga.say("/list");
     olga.expect("Which space?").await;
     olga.press("olga/blog");
-    let list = olga.expect("Pages in <b>olga/blog</b>").await;
+    let list = olga.expect("<b>olga/blog</b>: 1 page").await;
     assert!(list.contains("Second") && !list.contains("First"), "{list}");
     olga.say("/invite 3");
     olga.expect("Which space?").await;
     olga.press("olga/blog");
-    olga.expect("Invite to <b>olga/blog</b>\nUses: 3").await;
+    let invite = olga.expect("invite to <b>olga/blog</b>").await;
+    assert!(invite.contains("Valid for: 3 uses"), "{invite}");
     olga.say("/members");
     olga.expect("Which space?").await;
     olga.press("olga/blog");
@@ -512,7 +513,7 @@ async fn disconnected_and_lost_repositories() {
     max.press("Publish");
     max.expect("not available to you anymore").await;
     max.say("/list");
-    max.expect("Your space is disconnected").await;
+    max.expect("all your spaces are disconnected").await;
     boss.say(&invite);
     boss.expect("invite is not valid").await;
 
@@ -522,7 +523,8 @@ async fn disconnected_and_lost_repositories() {
     anna.expect("Its pages and members are back").await;
     compared(&db.pool, &anna).await;
     max.say("/list");
-    max.expect("in <b>corp/team-new</b>, 1 total").await;
+    max.expect("<b>corp/team-new</b>, published by you: 1 page")
+        .await;
 
     // Renamed under a working space: the bot notices and goes on.
     world.lock().repos.get_mut(&1).unwrap().name = "team-newer".into();
@@ -531,7 +533,7 @@ async fn disconnected_and_lost_repositories() {
     max.press("Check again");
     max.expect("Address:").await;
     max.press("Publish");
-    max.expect("Done").await;
+    max.expect("is online").await;
     assert_eq!(world.lock().pull_repos.last().unwrap(), "corp/team-newer");
     anna.expect("Max published a page").await;
 
@@ -542,7 +544,7 @@ async fn disconnected_and_lost_repositories() {
     anna.expect("I have lost access to <b>corp/team-newer</b>")
         .await;
     max.say("/list");
-    max.expect("Your space is disconnected").await;
+    max.expect("all your spaces are disconnected").await;
 
     // Now another administrator connects it. The members are gone, the pages in the
     // repository are hers.
@@ -553,7 +555,7 @@ async fn disconnected_and_lost_repositories() {
     anna.expect("Another administrator of <b>corp/team-newer</b>")
         .await;
     boss.say("/list");
-    let list = boss.expect("2 total").await;
+    let list = boss.expect(": 2 pages").await;
     assert!(!list.contains("Max"), "the pages are hers now: {list}");
     max.say("/list");
     max.expect("by invitation only").await;
@@ -677,7 +679,7 @@ async fn space_with_a_token_goes_on_with_the_app() {
     assert_eq!((now.len(), now[0].space_id), (1, space.space_id));
     olga.publish("Second").await;
     olga.say("/list");
-    olga.expect("2 total").await;
+    olga.expect(": 2 pages").await;
     max.publish("By Max").await;
     bot.stop().await;
     db.drop().await;
@@ -732,12 +734,12 @@ async fn a_code_from_another_telegram_account_cancels_the_attempt() {
     // Mallory guesses. A new sign-in does not give him more tries.
     let link = mallory.connect_link().await;
     let reply = hers.connect(&link).await;
-    for left in ["4 more tries", "3 more tries"] {
+    for left in ["4 attempts left", "3 attempts left"] {
         mallory.say(&reply.wrong_code());
         mallory.expect(left).await;
     }
     let reply = hers.back_from_installation().await;
-    for left in ["2 more tries", "one more try", "attempt is cancelled"] {
+    for left in ["2 attempts left", "1 attempt left", "attempt is cancelled"] {
         mallory.say(&reply.wrong_code());
         mallory.expect(left).await;
     }
@@ -848,25 +850,25 @@ async fn a_code_goes_before_a_slug() {
     // Nothing expects a code: digits are a slug.
     olga.send_page("Report", "text");
     olga.expect("Address:").await;
-    olga.press("Change slug");
-    olga.expect("Send a new slug").await;
+    olga.press("Change address");
+    olga.expect("Send a new address").await;
     olga.say("202612");
     let text = olga.expect("Address:").await;
     assert!(text.contains(&slug("202612")), "{text}");
 
     // Now both are expected. A wrong code does not become a slug.
-    olga.press("Change slug");
-    olga.expect("Send a new slug").await;
+    olga.press("Change address");
+    olga.expect("Send a new address").await;
     let link = olga.connect_link().await;
     let reply = browser.connect(&link).await;
     olga.say(&reply.wrong_code());
-    olga.expect("4 more tries").await;
+    olga.expect("4 attempts left").await;
     // Anything else is a slug all the time.
     olga.say("report 2026");
     let text = olga.expect("Address:").await;
     assert!(text.contains(&slug("report-2026")), "{text}");
-    olga.press("Change slug");
-    olga.expect("Send a new slug").await;
+    olga.press("Change address");
+    olga.expect("Send a new address").await;
     olga.say(&reply.code());
     olga.expect("<b>olga/blog</b> is connected").await;
     compared(&db.pool, &olga).await;
@@ -976,7 +978,7 @@ async fn the_owner_has_to_stay_an_administrator() {
         };
         assert_eq!(world.lock().pulls.len(), pulls, "{action}");
         max.say("/list");
-        max.expect("Your space is disconnected").await;
+        max.expect("all your spaces are disconnected").await;
 
         // She gets the rights back, and with them everything else.
         world.lock().repos.get_mut(&1).unwrap().admins = vec!["anna", "boss"];
@@ -984,7 +986,7 @@ async fn the_owner_has_to_stay_an_administrator() {
         anna.expect("Its pages and members are back").await;
         compared(&db.pool, &anna).await;
         max.say("/list");
-        max.expect("2 total").await;
+        max.expect(": 2 pages").await;
         day_later(&db.pool).await;
     }
 
@@ -1020,7 +1022,7 @@ async fn space_without_a_github_account_waits_for_connect() {
     olga.say("/spaces");
     olga.expect("disconnected").await;
     olga.say("/list");
-    olga.expect("Create a repository from the template").await;
+    olga.expect("all your spaces are disconnected").await;
     olga.connect(&mut Browser::new(&world, &bot, "olga")).await;
     olga.expect("Its pages and members are back").await;
     compared(&db.pool, &olga).await;
@@ -1029,7 +1031,7 @@ async fn space_without_a_github_account_waits_for_connect() {
     max.say(&invite);
     max.expect("You were added").await;
     olga.say("/list");
-    olga.expect("1 total").await;
+    olga.expect(": 1 page").await;
     bot.stop().await;
     db.drop().await;
 }
