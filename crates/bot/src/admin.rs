@@ -2,6 +2,7 @@
 //! For everyone else these commands do not exist.
 
 use anyhow::{Context, Result};
+use site::Lang;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
@@ -278,7 +279,7 @@ async fn ask_to_confirm(bot: &Tg, chat_id: ChatId, found: &Found, app: &App) -> 
             texts::BLOCK_CONFIRM_BUTTON,
             callback_data(CB_BLOCK, found.target, found.github_owner),
         ),
-        InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_CANCEL),
+        InlineKeyboardButton::callback(texts::cancel_button(Lang::En), CB_CANCEL),
     ]]);
     bot.send_message(chat_id, &found.question)
         .reply_markup(keyboard)

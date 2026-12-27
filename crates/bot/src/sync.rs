@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use octocrab::Octocrab;
+use site::Lang;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use tokio::task::JoinSet;
@@ -65,6 +66,7 @@ pub fn index_callback(space: &Membership) -> String {
 /// `question` is the message that asked for the space, if there was one.
 pub async fn on_index(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     space: &Membership,
     question: Option<MessageId>,
@@ -72,9 +74,9 @@ pub async fn on_index(
 ) -> Result<()> {
     let claim = claim(app, space.space_id, false).await?;
     let (text, mark) = match claim {
-        SyncClaim::Claimed(mark) => (texts::SYNCING.to_string(), Some(mark)),
-        SyncClaim::Running(seconds) => (texts::sync_running(seconds), None),
-        SyncClaim::TooSoon(seconds) => (texts::sync_too_soon(seconds), None),
+        SyncClaim::Claimed(mark) => (texts::syncing(lang), Some(mark)),
+        SyncClaim::Running(seconds) => (texts::sync_running(lang, seconds), None),
+        SyncClaim::TooSoon(seconds) => (texts::sync_too_soon(lang, seconds), None),
     };
     let message_id = match question {
         Some(id) => {
@@ -85,7 +87,7 @@ pub async fn on_index(
         None => bot.send_message(chat_id, text).await?.id,
     };
     if let Some(mark) = mark {
-        spawn(bot, app, space, mark, 0, chat_id, message_id);
+        spawn(bot, lang, app, space, mark, 0, chat_id, message_id);
     }
     Ok(())
 }
@@ -105,8 +107,10 @@ async fn claim(app: &App, space_id: Uuid, confirmed: bool) -> Result<SyncClaim> 
 }
 
 /// Compares in the background and shows the result in the given message.
+#[allow(clippy::too_many_arguments)]
 fn spawn(
     bot: &Tg,
+    lang: Lang,
     app: &App,
     space: &Membership,
     mark: DateTime<Utc>,
@@ -117,9 +121,9 @@ fn spawn(
     let (bot, app, space) = (bot.clone(), app.clone(), space.clone());
     tokio::spawn(async move {
         let (text, keyboard) = match run(&bot, &app, &space, mark, confirmed).await {
-            Outcome::Compared(report) => report_view(&space, &report),
-            Outcome::Failed => (texts::SYNC_FAILED.to_string(), Default::default()),
-            Outcome::Lost => (texts::space_lost(&space.name()), Default::default()),
+            Outcome::Compared(report) => report_view(lang, &space, &report),
+            Outcome::Failed => (texts::sync_failed(lang), Default::default()),
+            Outcome::Lost => (texts::space_lost(lang, &space.name()), Default::default()),
         };
         let edited = bot
             .edit_message_text(chat_id, message_id, &text)
@@ -137,7 +141,13 @@ fn spawn(
 
 /// The same comparison right after a repository was connected. It is silent if there
 /// are no pages. The space is connected whatever happens here.
-pub async fn after_connect(bot: &Tg, chat_id: ChatId, space: Membership, app: &App) -> Result<()> {
+pub async fn after_connect(
+    bot: &Tg,
+    lang: Lang,
+    chat_id: ChatId,
+    space: Membership,
+    app: &App,
+) -> Result<()> {
     let SyncClaim::Claimed(mark) = claim(app, space.space_id, false).await? else {
         return Ok(());
     };
@@ -145,11 +155,8 @@ pub async fn after_connect(bot: &Tg, chat_id: ChatId, space: Membership, app: &A
     tokio::spawn(async move {
         let (text, keyboard) = match run(&bot, &app, &space, mark, 0).await {
             Outcome::Compared(report) if report == Report::default() => return,
-            Outcome::Compared(report) => report_view(&space, &report),
-            Outcome::Failed => (
-                texts::SYNC_FAILED_AFTER_CONNECT.to_string(),
-                Default::default(),
-            ),
+            Outcome::Compared(report) => report_view(lang, &space, &report),
+            Outcome::Failed => (texts::sync_failed_after_connect(lang), Default::default()),
             // The owner has been told.
             Outcome::Lost => return,
         };
@@ -411,28 +418,34 @@ async fn lost_access(bot: &Tg, app: &App, space: &Membership) -> bool {
     matches!(answer, Ok(Ok(true)))
 }
 
-fn report_view(space: &Membership, report: &Report) -> (String, InlineKeyboardMarkup) {
+fn report_view(lang: Lang, space: &Membership, report: &Report) -> (String, InlineKeyboardMarkup) {
     let mut rows = Vec::new();
     if report.ask_to_remove > 0 {
         rows.push(vec![
             InlineKeyboardButton::callback(
-                texts::sync_remove_button(report.ask_to_remove),
+                texts::sync_remove_button(lang, report.ask_to_remove),
                 format!("{CB_REMOVE}{}:{}", space.space_id, report.ask_to_remove),
             ),
-            InlineKeyboardButton::callback(texts::CANCEL_BUTTON, CB_KEEP),
+            InlineKeyboardButton::callback(texts::cancel_button(lang), CB_KEEP),
         ]);
     } else if report.done != Synced::default() {
         let data = manage::list_callback(space);
         rows.push(vec![InlineKeyboardButton::callback(
-            texts::SHOW_LIST_BUTTON,
+            texts::show_list_button(lang),
             data,
         )]);
     }
-    let text = texts::synced(&space.name(), report);
+    let text = texts::synced(lang, &space.name(), report);
     (text, InlineKeyboardMarkup::new(rows))
 }
 
-pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
+pub async fn on_callback(
+    bot: &Tg,
+    lang: Lang,
+    q: &CallbackQuery,
+    data: &str,
+    app: &App,
+) -> Result<()> {
     let Some(message) = &q.message else {
         bot.answer_callback_query(q.id.clone()).await?;
         return Ok(());
@@ -441,7 +454,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     let (prefix, payload) = data.split_at(CB_INDEX.len());
     if prefix == CB_KEEP {
         bot.answer_callback_query(q.id.clone()).await?;
-        bot.edit_message_text(chat_id, message_id, texts::SYNC_KEPT)
+        bot.edit_message_text(chat_id, message_id, texts::sync_kept(lang))
             .await?;
         return Ok(());
     }
@@ -450,20 +463,20 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     let space = db::membership(&app.db, space_id, tg_id(&q.from)?).await?;
     let Some(space) = space.filter(Membership::is_owner) else {
         bot.answer_callback_query(q.id.clone())
-            .text(texts::OWNER_ONLY)
+            .text(texts::owner_only(lang))
             .await?;
         return Ok(());
     };
     if prefix == CB_INDEX {
         bot.answer_callback_query(q.id.clone()).await?;
-        return on_index(bot, chat_id, &space, Some(message_id), app).await;
+        return on_index(bot, lang, chat_id, &space, Some(message_id), app).await;
     }
     // The button can be pressed many times before it disappears.
     let mark = match claim(app, space_id, true).await? {
         SyncClaim::Claimed(mark) => mark,
         SyncClaim::Running(seconds) | SyncClaim::TooSoon(seconds) => {
             bot.answer_callback_query(q.id.clone())
-                .text(texts::sync_too_soon(seconds))
+                .text(texts::sync_too_soon(lang, seconds))
                 .show_alert(true)
                 .await?;
             return Ok(());
@@ -473,10 +486,10 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     log_unsent("answer a button", result);
     // Without the button, so that it is not pressed twice.
     let result = bot
-        .edit_message_text(chat_id, message_id, texts::SYNCING)
+        .edit_message_text(chat_id, message_id, texts::syncing(lang))
         .await;
     log_unsent("show that a comparison goes on", result);
     // The repository is read again: it may have changed since the question.
-    spawn(bot, app, &space, mark, confirmed, chat_id, message_id);
+    spawn(bot, lang, app, &space, mark, confirmed, chat_id, message_id);
     Ok(())
 }

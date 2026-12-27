@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT tg_id, username, first_name FROM connect_requests\n           WHERE link_hash = $1 AND created_at > now() - $2::text::interval",
+  "query": "SELECT tg_id, username, first_name, language FROM connect_requests\n           WHERE link_hash = $1 AND created_at > now() - $2::text::interval",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "first_name"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "language",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connect_requests",
+            "name": "language"
+          }
+        }
       }
     ],
     "parameters": {
@@ -46,8 +57,9 @@
     "nullable": [
       false,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "817fae270ade58b4d569f06692d4a4aa29d7bfbcbc3ab44370e7ebd4c4025c5e"
+  "hash": "549f97617f38396eec0711d1a1b33f9fcefe53ae7b00fc7cf1fd8415f9520828"
 }

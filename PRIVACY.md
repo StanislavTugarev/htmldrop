@@ -11,13 +11,14 @@ Bugs and complaints about published pages go to [GitHub Issues](https://github.c
 | Data | Why | How long |
 |---|---|---|
 | Your Telegram ID, name and username | to know who may do what, and to show the owner of a space who its members are | until you delete your data |
+| Your language: English, Spanish or Russian. The bot takes it from Telegram at your first message, `/language` changes it | to write to you in it | the same |
 | Spaces: the repository's name and ID, the address of the site, members and their roles, invites | the bot's work | until the space's owner deletes their data |
 | The ID of the GitHub account that connected a repository | to check that the owner of a space still administers it | the same |
 | Pages: title, address, author, dates. The bot reads the list of pages and their titles from the repository when it is connected and when the owner of the space sends `/index`, **including pages that were created there without the bot** | lists of pages, and who may change them | until the page is gone from the repository or the space is deleted |
 | Which page you are going to replace, after you press “Replace” | the next file goes to that page | until you send the file, otherwise 15 minutes |
 | A log of publications and deletions: who, which page, when, the pull request, the result, a hash of the content, which Telegram message shows the status | the limit per hour, reporting the result, finding problems | until the person or the space's owner deletes their data |
 | A file you have sent, with its name, title and description | the preview before publishing | until you publish or cancel it, otherwise 1 hour |
-| An attempt to connect a repository: your Telegram ID, name and username, hashes of one-time secrets, the repositories that you administer and the App can see | finishing the connection | 15 minutes |
+| An attempt to connect a repository: your Telegram ID, name, username and language, hashes of one-time secrets, the repositories that you administer and the App can see | finishing the connection | 15 minutes |
 | When you sent `/connect` | the limit per hour | 1 hour |
 | Blocks: IDs of Telegram accounts, GitHub accounts and repositories, without names | keeping out those who break the rules | until the block is lifted, also after the data is deleted |
 
@@ -50,7 +51,7 @@ The bot sends data only to the services it runs on. Each of them has its own pri
 
 Send `/forget_me` to the bot. It works for everyone, also if you have no access anymore or are blocked. The bot shows what will be deleted and asks you to confirm.
 
-**Deleted:** your Telegram ID, name and username, your place in all spaces, drafts, an unfinished connection, your records in the log of publications. **Your own spaces are deleted from the bot for everyone**, with their members, invites, lists of pages and log. The members get a message that the space is closed; it does not name you.
+**Deleted:** your Telegram ID, name, username and language, your place in all spaces, drafts, an unfinished connection, your records in the log of publications. **Your own spaces are deleted from the bot for everyone**, with their members, invites, lists of pages and log. The members get a message that the space is closed; it does not name you.
 
 **What stays:**
 

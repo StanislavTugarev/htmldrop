@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO users (tg_id, username, first_name, language) VALUES ($1, $2, $3, $4)\n           ON CONFLICT (tg_id) DO UPDATE SET language = EXCLUDED.language",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b8b0aa1fb655bd5f6df8591f69b933847987cdce4b9474f9c64cfb27c75e0e9"
+}

@@ -6,6 +6,7 @@ mod deploy;
 #[cfg(test)]
 mod e2e;
 mod github;
+mod language;
 mod manage;
 mod page;
 mod privacy;

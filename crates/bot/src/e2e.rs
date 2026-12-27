@@ -5,6 +5,7 @@
 
 mod connect;
 mod first_steps;
+mod languages;
 mod limits;
 mod sync;
 
@@ -84,6 +85,8 @@ struct Fake {
     trees_read: usize,
     /// Requests for files, one by one.
     blobs_read: usize,
+    /// Somebody else writes this to `site.json` when the bot is about to commit.
+    late_site_json: Option<&'static str>,
     /// What GitHub answers instead of a file with this text in it.
     blob_failures: Vec<(&'static str, StatusCode)>,
     /// The App is uninstalled as soon as somebody asks for a file.
@@ -443,7 +446,12 @@ impl Fake {
         let sha = |i: usize| json!({ "sha": i.to_string() });
         let answer = match (method.as_str(), route) {
             ("GET", "") => json!({ "private": false }),
-            ("GET", "git/ref/heads/main") => json!({ "object": sha(self.branches["main"]) }),
+            ("GET", "git/ref/heads/main") => {
+                if let Some(text) = self.late_site_json.take() {
+                    self.main_mut().insert("site.json".into(), text.into());
+                }
+                json!({ "object": sha(self.branches["main"]) })
+            }
             ("GET", "git/trees/main") => {
                 self.trees_read += 1;
                 if self.trees_broken {
@@ -605,6 +613,8 @@ struct Person {
     id: i64,
     name: &'static str,
     username: Option<&'static str>,
+    /// Of their Telegram.
+    language: Option<&'static str>,
     world: World,
     /// How much of the chat log `expect` has already consumed.
     read: usize,
@@ -616,6 +626,7 @@ impl Person {
             id: unique_id(),
             name,
             username: None,
+            language: None,
             world: world.clone(),
             read: 0,
         }
@@ -624,6 +635,7 @@ impl Person {
     fn user(&self) -> Value {
         json!({
             "id": self.id, "is_bot": false, "first_name": self.name, "username": self.username,
+            "language_code": self.language,
         })
     }
 
@@ -682,6 +694,17 @@ impl Person {
             .push(json!({ "update_id": update_id, "callback_query": {
                 "id": format!("{}:{n}", self.id), "chat_instance": "1", "from": self.user(),
                 "message": message(self.id, message_id), "data": data,
+            }}));
+    }
+
+    /// Presses a button that this chat does not show, or that the bot never made.
+    fn press_data(&self, data: &str) {
+        let mut w = self.world.lock();
+        let (update_id, n) = (w.id(), w.id());
+        w.updates
+            .push(json!({ "update_id": update_id, "callback_query": {
+                "id": format!("{}:{n}", self.id), "chat_instance": "1", "from": self.user(),
+                "message": message(self.id, 1), "data": data,
             }}));
     }
 

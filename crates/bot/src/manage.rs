@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use octocrab::Octocrab;
+use site::Lang;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use uuid::Uuid;
@@ -63,12 +64,13 @@ pub fn list_callback(space: &Membership) -> String {
 /// `/list`: the sender's pages, or all pages of the space for its owner.
 pub async fn on_list(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     space: &Membership,
     tg_id: i64,
     app: &App,
 ) -> Result<()> {
-    let (text, keyboard) = list_view(space, tg_id, 0, app).await?;
+    let (text, keyboard) = list_view(lang, space, tg_id, 0, app).await?;
     bot.send_message(chat_id, text)
         .reply_markup(keyboard)
         .await?;
@@ -76,6 +78,7 @@ pub async fn on_list(
 }
 
 async fn list_view(
+    lang: Lang,
     space: &Membership,
     tg_id: i64,
     offset: i64,
@@ -85,7 +88,7 @@ async fn list_view(
     let total = db::count_pages(&app.db, space.space_id, author).await?;
     if total == 0 {
         return Ok((
-            texts::no_pages(&space.name(), space.is_owner()),
+            texts::no_pages(lang, &space.name(), space.is_owner()),
             InlineKeyboardMarkup::default(),
         ));
     }
@@ -94,7 +97,7 @@ async fn list_view(
     let offset = offset.clamp(0, last);
     let pages = db::list_pages(&app.db, space.space_id, author, LIST_PAGE_SIZE, offset).await?;
 
-    let mut text = texts::pages_header(&space.name(), space.is_owner(), total);
+    let mut text = texts::pages_header(lang, &space.name(), space.is_owner(), total);
     let mut rows = Vec::new();
     for (page, number) in pages.iter().zip(offset + 1..) {
         let url = page_url(page, space)?;
@@ -104,6 +107,7 @@ async fn list_view(
             page.author_tg_id,
         );
         text.push_str(&texts::pages_line(
+            lang,
             number,
             &page.title,
             &url,
@@ -111,26 +115,32 @@ async fn list_view(
             (page.author_tg_id != tg_id).then_some(author.as_str()),
         ));
         rows.push(vec![
-            url_button(texts::open_numbered_button(number), &url)?,
+            url_button(texts::open_numbered_button(lang, number), &url)?,
             InlineKeyboardButton::callback(
-                texts::replace_numbered_button(number),
+                texts::replace_numbered_button(lang, number),
                 format!("{CB_REPLACE}{}", page.id),
             ),
             InlineKeyboardButton::callback(
-                texts::delete_numbered_button(number),
+                texts::delete_numbered_button(lang, number),
                 format!("{CB_ASK}{}", page.id),
             ),
         ]);
     }
     let mut nav = Vec::new();
-    let nav_button = |label: &str, offset: i64| {
+    let nav_button = |label: String, offset: i64| {
         InlineKeyboardButton::callback(label, format!("{CB_LIST}{}:{offset}", space.space_id))
     };
     if offset > 0 {
-        nav.push(nav_button(texts::PREVIOUS_BUTTON, offset - LIST_PAGE_SIZE));
+        nav.push(nav_button(
+            texts::previous_button(lang),
+            offset - LIST_PAGE_SIZE,
+        ));
     }
     if offset < last {
-        nav.push(nav_button(texts::NEXT_BUTTON, offset + LIST_PAGE_SIZE));
+        nav.push(nav_button(
+            texts::next_button(lang),
+            offset + LIST_PAGE_SIZE,
+        ));
     }
     if !nav.is_empty() {
         rows.push(nav);
@@ -142,6 +152,7 @@ async fn list_view(
 /// confirmation, or for the space if several have such a page.
 pub async fn on_delete_command(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     spaces: &[Membership],
     tg_id: i64,
@@ -149,7 +160,7 @@ pub async fn on_delete_command(
     app: &App,
 ) -> Result<()> {
     if arg.is_empty() {
-        bot.send_message(chat_id, texts::DELETE_USAGE).await?;
+        bot.send_message(chat_id, texts::delete_usage(lang)).await?;
         return Ok(());
     }
     let name = arg.to_lowercase();
@@ -167,11 +178,11 @@ pub async fn on_delete_command(
     }
     match &found[..] {
         [] => {
-            bot.send_message(chat_id, texts::page_not_found(arg))
+            bot.send_message(chat_id, texts::page_not_found(lang, arg))
                 .await?;
             Ok(())
         }
-        [(page, space)] => ask_to_confirm(bot, chat_id, page, space, None).await,
+        [(page, space)] => ask_to_confirm(bot, lang, chat_id, page, space, None).await,
         _ => {
             let rows = found.iter().map(|(page, space)| {
                 vec![InlineKeyboardButton::callback(
@@ -179,7 +190,7 @@ pub async fn on_delete_command(
                     format!("{CB_ASK}{}", page.id),
                 )]
             });
-            bot.send_message(chat_id, texts::CHOOSE_SPACE)
+            bot.send_message(chat_id, texts::choose_space(lang))
                 .reply_markup(InlineKeyboardMarkup::new(rows))
                 .await?;
             Ok(())
@@ -188,17 +199,21 @@ pub async fn on_delete_command(
 }
 
 fn confirm_view(
+    lang: Lang,
     page: &Page,
     space: &Membership,
     notice: Option<&str>,
 ) -> Result<(String, InlineKeyboardMarkup)> {
-    let text = texts::delete_confirm(notice, &page.title, &page_url(page, space)?);
+    let text = texts::delete_confirm(lang, notice, &page.title, &page_url(page, space)?);
     let keyboard = InlineKeyboardMarkup::new(vec![vec![
         InlineKeyboardButton::callback(
-            texts::DELETE_CONFIRM_BUTTON,
+            texts::delete_confirm_button(lang),
             format!("{CB_CONFIRM}{}", page.id),
         ),
-        InlineKeyboardButton::callback(texts::CANCEL_BUTTON, format!("{CB_CANCEL}{}", page.id)),
+        InlineKeyboardButton::callback(
+            texts::cancel_button(lang),
+            format!("{CB_CANCEL}{}", page.id),
+        ),
     ]]);
     Ok((text, keyboard))
 }
@@ -206,12 +221,14 @@ fn confirm_view(
 /// Sends a confirmation as a new message, or turns `edit` into one.
 async fn ask_to_confirm(
     bot: &Tg,
+    lang: Lang,
     chat_id: ChatId,
     page: &Page,
     space: &Membership,
-    edit: Option<(MessageId, &str)>,
+    edit: Option<(MessageId, String)>,
 ) -> Result<()> {
-    let (text, keyboard) = confirm_view(page, space, edit.map(|(_, notice)| notice))?;
+    let notice = edit.as_ref().map(|(_, notice)| notice.as_str());
+    let (text, keyboard) = confirm_view(lang, page, space, notice)?;
     match edit {
         Some((message_id, _)) => {
             bot.edit_message_text(chat_id, message_id, text)
@@ -227,7 +244,13 @@ async fn ask_to_confirm(
     Ok(())
 }
 
-pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> Result<()> {
+pub async fn on_callback(
+    bot: &Tg,
+    lang: Lang,
+    q: &CallbackQuery,
+    data: &str,
+    app: &App,
+) -> Result<()> {
     let tg_id = tg_id(&q.from)?;
     let (prefix, payload) = data.split_at(CB_LIST.len());
     let Some(message) = &q.message else {
@@ -235,7 +258,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         return Ok(());
     };
     let (chat_id, message_id) = (message.chat().id, message.id());
-    let alert = |text: &'static str| {
+    let alert = |text: String| {
         bot.answer_callback_query(q.id.clone())
             .text(text)
             .show_alert(true)
@@ -246,11 +269,11 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             .split_once(':')
             .context("malformed list callback data")?;
         let Some(space) = db::membership(&app.db, space_id.parse()?, tg_id).await? else {
-            alert(texts::SPACE_UNAVAILABLE).await?;
+            alert(texts::space_unavailable(lang)).await?;
             return Ok(());
         };
         bot.answer_callback_query(q.id.clone()).await?;
-        let (text, keyboard) = list_view(&space, tg_id, offset.parse()?, app).await?;
+        let (text, keyboard) = list_view(lang, &space, tg_id, offset.parse()?, app).await?;
         bot.edit_message_text(chat_id, message_id, text)
             .reply_markup(keyboard)
             .await?;
@@ -261,12 +284,12 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     if prefix == CB_REPLACE_CANCEL {
         db::forget_replacement(&app.db, tg_id, page_id).await?;
         bot.answer_callback_query(q.id.clone()).await?;
-        bot.edit_message_text(chat_id, message_id, texts::REPLACE_CANCELLED)
+        bot.edit_message_text(chat_id, message_id, texts::replace_cancelled(lang))
             .await?;
         return Ok(());
     }
     if prefix == CB_REPLACE {
-        let page = match upload::replaceable(app, page_id, tg_id).await? {
+        let page = match upload::replaceable(lang, app, page_id, tg_id).await? {
             Ok((page, _)) => page,
             Err(refusal) => {
                 alert(refusal).await?;
@@ -276,20 +299,20 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         db::expect_replacement(&app.db, tg_id, page.id).await?;
         bot.answer_callback_query(q.id.clone()).await?;
         let cancel = InlineKeyboardButton::callback(
-            texts::CANCEL_BUTTON,
+            texts::cancel_button(lang),
             format!("{CB_REPLACE_CANCEL}{}", page.id),
         );
-        bot.send_message(chat_id, texts::ask_for_replacement(&page.title))
+        bot.send_message(chat_id, texts::ask_for_replacement(lang, &page.title))
             .reply_markup(InlineKeyboardMarkup::new([[cancel]]))
             .await?;
         return Ok(());
     }
     let Some(page) = db::page_by_id(&app.db, page_id).await? else {
-        alert(texts::PAGE_GONE).await?;
+        alert(texts::page_gone(lang)).await?;
         // A list or a notification keeps its other buttons.
         if prefix != CB_ASK {
             let result = bot
-                .edit_message_text(chat_id, message_id, texts::PAGE_GONE)
+                .edit_message_text(chat_id, message_id, texts::page_gone(lang))
                 .await;
             log_unsent("say that a page is gone", result);
         }
@@ -297,23 +320,27 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
     };
     let space = db::membership(&app.db, page.space_id, tg_id).await?;
     let Some(space) = space.filter(|s| can_manage(&page, s, tg_id)) else {
-        alert(texts::CANNOT_DELETE).await?;
+        alert(texts::cannot_delete(lang)).await?;
         return Ok(());
     };
 
     match prefix {
         CB_ASK => {
             bot.answer_callback_query(q.id.clone()).await?;
-            ask_to_confirm(bot, chat_id, &page, &space, None).await?;
+            ask_to_confirm(bot, lang, chat_id, &page, &space, None).await?;
         }
         CB_CANCEL => {
             bot.answer_callback_query(q.id.clone()).await?;
-            bot.edit_message_text(chat_id, message_id, texts::delete_cancelled(&page.title))
-                .await?;
+            bot.edit_message_text(
+                chat_id,
+                message_id,
+                texts::delete_cancelled(lang, &page.title),
+            )
+            .await?;
         }
         CB_CONFIRM => {
             if !db::claim_page_deletion(&app.db, page.id).await? {
-                alert(texts::ALREADY_DELETING).await?;
+                alert(texts::already_deleting(lang)).await?;
                 return Ok(());
             }
             // The page is claimed: from here on only `run_delete` may stop, and it
@@ -321,13 +348,14 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             let result = bot.answer_callback_query(q.id.clone()).await;
             log_unsent("answer a button", result);
             let result = bot
-                .edit_message_text(chat_id, message_id, texts::deleting(&page.title))
+                .edit_message_text(chat_id, message_id, texts::deleting(lang, &page.title))
                 .await;
             log_unsent("show that a page is being deleted", result);
             let busy = app.busy.clone().read_owned().await;
             let (bot, app) = (bot.clone(), app.clone());
             tokio::spawn(async move {
-                let merged = run_delete(&bot, &app, page, &space, tg_id, chat_id, message_id).await;
+                let merged =
+                    run_delete(&bot, lang, &app, page, &space, tg_id, chat_id, message_id).await;
                 drop(busy);
                 if let Some(deploy) = merged {
                     deploy::follow(&bot, &app, &space, &deploy).await;
@@ -343,8 +371,10 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
 
 /// Deletes the page and shows the outcome. Returns the deploy to wait for: the
 /// files are removed by then, but a failed deploy would keep the page online.
+#[allow(clippy::too_many_arguments)]
 async fn run_delete(
     bot: &Tg,
+    lang: Lang,
     app: &App,
     page: Page,
     space: &Membership,
@@ -363,11 +393,11 @@ async fn run_delete(
     .await;
     let e = match result {
         Ok((deploy, was_there, url)) => {
-            let text = texts::waiting_for_removal(&page.title, &url);
+            let text = texts::waiting_for_removal(lang, &page.title, &url);
             deploy::edit_status(bot, &deploy, text).await;
             if !was_there {
                 // On its own: the status message changes when the deploy ends.
-                let text = texts::was_not_in_repo(&page.title, space.is_owner());
+                let text = texts::was_not_in_repo(lang, &page.title, space.is_owner());
                 let result = bot.send_message(chat_id, text).await;
                 log_unsent("say that a page was not in the repository", result);
             }
@@ -381,14 +411,14 @@ async fn run_delete(
     }
     if connect::lost_access(bot, app, space).await {
         let result = bot
-            .edit_message_text(chat_id, message_id, texts::space_lost(&space.name()))
+            .edit_message_text(chat_id, message_id, texts::space_lost(lang, &space.name()))
             .await;
         log_unsent("say that a space is lost", result);
         return None;
     }
     // Give the buttons back so the user can retry.
-    let edit = Some((message_id, texts::DELETE_FAILED));
-    if let Err(e) = ask_to_confirm(bot, chat_id, &page, space, edit).await {
+    let edit = Some((message_id, texts::delete_failed(lang)));
+    if let Err(e) = ask_to_confirm(bot, lang, chat_id, &page, space, edit).await {
         tracing::warn!(error = ?e, "failed to report a failed deletion");
     }
     None
@@ -433,6 +463,7 @@ async fn delete_page(
             body: &format!("Deleted via htmldrop\n\nPath: `{}`", page.path),
             new_dir: None,
             existing_dir: None,
+            unchanged: None,
             files: files
                 .into_iter()
                 .map(|path| FileChange {
@@ -482,18 +513,22 @@ async fn try_notify_owner(
         return Ok(());
     };
     let url = page_url(&page, space)?;
+    let lang = db::language_of(&app.db, space.owner_tg_id).await;
     let name = texts::display_name(
         &page.author_first_name,
         page.author_username.as_deref(),
         page.author_tg_id,
     );
     let keyboard = InlineKeyboardMarkup::new(vec![vec![
-        url_button(texts::OPEN_BUTTON.to_string(), &url)?,
-        InlineKeyboardButton::callback(texts::TAKE_DOWN_BUTTON, format!("{CB_ASK}{}", page.id)),
+        url_button(texts::open_button(lang), &url)?,
+        InlineKeyboardButton::callback(
+            texts::take_down_button(lang),
+            format!("{CB_ASK}{}", page.id),
+        ),
     ]]);
     bot.send_message(
         ChatId(space.owner_tg_id),
-        texts::member_published(&name, updated, &page.title, &url, page.listed),
+        texts::member_published(lang, &name, updated, &page.title, &url, page.listed),
     )
     .reply_markup(keyboard)
     .await?;
@@ -595,7 +630,7 @@ mod tests {
                 db::create_invite(&db, &code, space_id, owner, expires, 1)
                     .await
                     .unwrap();
-                db::accept_invite(&db, &code, tg_id, None, name, 50)
+                db::accept_invite(&db, &code, &db::tests::named(tg_id, None, name), 50)
                     .await
                     .unwrap();
             }
@@ -670,7 +705,7 @@ mod tests {
 
         // A member without pages sees none, not even the count.
         let space = w.space(w.stranger).await;
-        on_list(&bot, ChatId(1), &space, w.stranger, &w.app)
+        on_list(&bot, Lang::En, ChatId(1), &space, w.stranger, &w.app)
             .await
             .unwrap();
         let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
@@ -678,7 +713,7 @@ mod tests {
 
         // The owner sees everything with the author's name, ten per message.
         let space = w.space(w.owner).await;
-        on_list(&bot, ChatId(1), &space, w.owner, &w.app)
+        on_list(&bot, Lang::En, ChatId(1), &space, w.owner, &w.app)
             .await
             .unwrap();
         let (_, body) = take(&sent).remove(0);
@@ -691,9 +726,15 @@ mod tests {
         assert!(buttons[0].ends_with("/p/abcdefghij/"), "{}", buttons[0]);
 
         // "Next" shows the remaining two and offers only the way back.
-        on_callback(&bot, &press(w.owner, &buttons[30]), &buttons[30], &w.app)
-            .await
-            .unwrap();
+        on_callback(
+            &bot,
+            Lang::En,
+            &press(w.owner, &buttons[30]),
+            &buttons[30],
+            &w.app,
+        )
+        .await
+        .unwrap();
         let calls = take(&sent);
         assert_eq!(calls[1].0, "EditMessageText");
         assert!(calls[1].1["text"].as_str().unwrap().contains("\n12. "));
@@ -701,7 +742,7 @@ mod tests {
 
         // The author's own list does not repeat their name.
         let space = w.space(w.author).await;
-        on_list(&bot, ChatId(1), &space, w.author, &w.app)
+        on_list(&bot, Lang::En, ChatId(1), &space, w.author, &w.app)
             .await
             .unwrap();
         let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
@@ -719,9 +760,17 @@ mod tests {
 
         for (tg_id, allowed) in [(w.stranger, false), (w.author, true), (w.owner, true)] {
             let space = w.space(tg_id).await;
-            on_delete_command(&bot, ChatId(1), &[space], tg_id, "ABCDEFGHIJ", &w.app)
-                .await
-                .unwrap();
+            on_delete_command(
+                &bot,
+                Lang::En,
+                ChatId(1),
+                &[space],
+                tg_id,
+                "ABCDEFGHIJ",
+                &w.app,
+            )
+            .await
+            .unwrap();
             let text = take(&sent)[0].1["text"].as_str().unwrap().to_string();
             assert_eq!(text.contains("git history"), allowed, "{text}");
             assert_eq!(text.contains("There is no page"), !allowed, "{text}");
@@ -732,24 +781,24 @@ mod tests {
         for tg_id in [w.stranger, outsider] {
             for prefix in [CB_ASK, CB_CONFIRM, CB_CANCEL] {
                 let data = format!("{prefix}{}", page.id);
-                on_callback(&bot, &press(tg_id, &data), &data, &w.app)
+                on_callback(&bot, Lang::En, &press(tg_id, &data), &data, &w.app)
                     .await
                     .unwrap();
                 let calls = take(&sent);
                 assert_eq!(calls.len(), 1, "only the alert: {calls:?}");
-                assert_eq!(calls[0].1["text"], texts::CANNOT_DELETE);
+                assert_eq!(calls[0].1["text"], texts::cannot_delete(Lang::En));
             }
         }
 
         // While a deletion is running, a second press does nothing.
         assert!(db::claim_page_deletion(&w.app.db, page.id).await.unwrap());
         let data = format!("{CB_CONFIRM}{}", page.id);
-        on_callback(&bot, &press(w.owner, &data), &data, &w.app)
+        on_callback(&bot, Lang::En, &press(w.owner, &data), &data, &w.app)
             .await
             .unwrap();
         let calls = take(&sent);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1["text"], texts::ALREADY_DELETING);
+        assert_eq!(calls[0].1["text"], texts::already_deleting(Lang::En));
     }
 
     #[tokio::test]
@@ -761,14 +810,14 @@ mod tests {
         assert!(db::claim_page_deletion(&w.app.db, page.id).await.unwrap());
         let (id, space) = (page.id, w.space(w.owner).await);
         let (chat, message) = (ChatId(1), MessageId(5));
-        let merged = run_delete(&bot, &w.app, page, &space, w.owner, chat, message).await;
+        let merged = run_delete(&bot, Lang::En, &w.app, page, &space, w.owner, chat, message).await;
         assert!(merged.is_none());
         let (method, body) = take(&sent).remove(0);
         assert_eq!(method, "EditMessageText");
         assert!(body["text"]
             .as_str()
             .unwrap()
-            .starts_with(texts::DELETE_FAILED));
+            .starts_with(&texts::delete_failed(Lang::En)));
         assert_eq!(button_data(&body)[0], format!("{CB_CONFIRM}{id}"));
         assert!(
             db::claim_page_deletion(&w.app.db, id).await.unwrap(),
@@ -847,9 +896,15 @@ mod tests {
         assert!(buttons[0].starts_with("https://") && buttons[0].ends_with("/x/"));
 
         // "Take down" asks first, in a new message.
-        on_callback(&bot, &press(w.owner, &buttons[1]), &buttons[1], &w.app)
-            .await
-            .unwrap();
+        on_callback(
+            &bot,
+            Lang::En,
+            &press(w.owner, &buttons[1]),
+            &buttons[1],
+            &w.app,
+        )
+        .await
+        .unwrap();
         let calls = take(&sent);
         assert_eq!(calls[1].0, "SendMessage");
         assert_eq!(

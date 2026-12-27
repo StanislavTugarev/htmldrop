@@ -24,10 +24,11 @@ Your pages live in your own repository, called a **space**. The bot only adds co
 | `/guide` | a prompt that makes an AI write a page for the bot, and how to connect a repository | members |
 | `/list` | published pages, with buttons to open, replace and delete | members see their own pages, the owner sees all |
 | `/delete <address>` | delete a page | the page's author and the owner |
-| `/spaces` | your spaces; the owner can disconnect one here, a member can leave | members |
+| `/spaces` | your spaces; the owner can disconnect one here or choose the language of its site, a member can leave | members |
 | `/invite`, `/invite 5` | an invite link for one person or for five, valid for 7 days | the owner |
 | `/members` | list and remove members | the owner |
 | `/index` | compare the list of pages with the repository | the owner |
+| `/language` | English, Spanish or Russian. At first the bot speaks the language of your Telegram | members |
 | `/connect` | connect your GitHub repository | people listed in `SPACE_CREATORS` |
 | `/privacy` | what the bot stores | everyone |
 | `/forget_me` | delete your data from the bot, with your spaces | everyone |

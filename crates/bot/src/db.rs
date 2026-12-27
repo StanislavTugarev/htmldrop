@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use site::Lang;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -23,6 +24,63 @@ pub async fn connect(database_url: &str) -> Result<PgPool> {
     migrator.set_ignore_missing(true);
     migrator.run(&pool).await.context("running migrations")?;
     Ok(pool)
+}
+
+/// The language to speak with somebody who has just written. It is remembered at their
+/// first message, `telegram` is what Telegram says. Nothing is stored about people the bot
+/// does not know.
+pub async fn language(pool: &PgPool, tg_id: i64, telegram: Lang) -> Result<Lang> {
+    let known = sqlx::query_scalar!("SELECT language FROM users WHERE tg_id = $1", tg_id)
+        .fetch_optional(pool)
+        .await?;
+    match known {
+        None => Ok(telegram),
+        Some(Some(code)) => Ok(Lang::from_code(&code).unwrap_or_default()),
+        Some(None) => {
+            sqlx::query!(
+                "UPDATE users SET language = $2 WHERE tg_id = $1 AND language IS NULL",
+                tg_id,
+                telegram.code()
+            )
+            .execute(pool)
+            .await?;
+            Ok(telegram)
+        }
+    }
+}
+
+/// The language of somebody else, who gets a message because of what another person did.
+pub async fn language_of(pool: &PgPool, tg_id: i64) -> Lang {
+    let code = sqlx::query_scalar!("SELECT language FROM users WHERE tg_id = $1", tg_id)
+        .fetch_optional(pool)
+        .await;
+    match code {
+        Ok(code) => code
+            .flatten()
+            .and_then(|c| Lang::from_code(&c))
+            .unwrap_or_default(),
+        // The message matters more than its language.
+        Err(e) => {
+            tracing::warn!(error = ?e, "failed to read a language");
+            Lang::default()
+        }
+    }
+}
+
+/// `/language`. The person may be new to the database: whoever may connect a repository
+/// is not there before they do.
+pub async fn set_language(pool: &PgPool, who: &Account) -> Result<()> {
+    sqlx::query!(
+        r#"INSERT INTO users (tg_id, username, first_name, language) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (tg_id) DO UPDATE SET language = EXCLUDED.language"#,
+        who.tg_id,
+        who.username,
+        who.first_name,
+        who.lang.code()
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Refreshes the display name of a user who already exists (members only).
@@ -196,11 +254,10 @@ pub enum InviteOutcome {
 pub async fn accept_invite(
     pool: &PgPool,
     code: &str,
-    tg_id: i64,
-    username: Option<&str>,
-    first_name: &str,
+    who: &Account,
     max_members: u32,
 ) -> Result<InviteOutcome> {
+    let tg_id = who.tg_id;
     let mut tx = pool.begin().await?;
     // The space goes first, as in `forget`: another order could end in a deadlock.
     // Its lock also makes people who join at once count one by one.
@@ -240,11 +297,14 @@ pub async fn accept_invite(
     }
 
     sqlx::query!(
-        r#"INSERT INTO users (tg_id, username, first_name) VALUES ($1, $2, $3)
-           ON CONFLICT (tg_id) DO UPDATE SET username = EXCLUDED.username, first_name = EXCLUDED.first_name"#,
-        tg_id,
-        username,
-        first_name
+        r#"INSERT INTO users (tg_id, username, first_name, language) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (tg_id) DO UPDATE
+           SET username = EXCLUDED.username, first_name = EXCLUDED.first_name,
+               language = COALESCE(users.language, EXCLUDED.language)"#,
+        who.tg_id,
+        who.username,
+        who.first_name,
+        who.lang.code()
     )
     .execute(&mut *tx)
     .await?;
@@ -939,7 +999,7 @@ pub async fn is_superseded(pool: &PgPool, d: &Deploy) -> Result<bool> {
     Ok(newer)
 }
 
-// --- Connecting repositories through the GitHub App ------------------------
+// --- Account repositories through the GitHub App ------------------------
 
 /// How long a `/connect` attempt lives.
 const CONNECT_TTL: &str = "15 minutes";
@@ -949,12 +1009,13 @@ fn secret_hash(secret: &str) -> Vec<u8> {
     Sha256::digest(secret.as_bytes()).to_vec()
 }
 
-/// The Telegram user who started `/connect`.
+/// A Telegram user, as the bot stores them.
 #[derive(Clone)]
-pub struct Connecting {
+pub struct Account {
     pub tg_id: i64,
     pub username: Option<String>,
     pub first_name: String,
+    pub lang: Lang,
 }
 
 /// Starts an attempt; the user's previous one stops working. Returns false if there
@@ -962,7 +1023,7 @@ pub struct Connecting {
 pub async fn start_connect(
     pool: &PgPool,
     link: &str,
-    who: &Connecting,
+    who: &Account,
     per_hour: u32,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
@@ -991,12 +1052,13 @@ pub async fn start_connect(
     .execute(&mut *tx)
     .await?;
     sqlx::query!(
-        r#"INSERT INTO connect_requests (link_hash, tg_id, username, first_name)
-           VALUES ($1, $2, $3, $4)"#,
+        r#"INSERT INTO connect_requests (link_hash, tg_id, username, first_name, language)
+           VALUES ($1, $2, $3, $4, $5)"#,
         secret_hash(link),
         who.tg_id,
         who.username,
-        who.first_name
+        who.first_name,
+        who.lang.code()
     )
     .execute(&mut *tx)
     .await?;
@@ -1025,17 +1087,37 @@ pub async fn cleanup_connects(pool: &PgPool) -> Result<u64> {
     Ok(requests.rows_affected() + options.rows_affected() + attempts.rows_affected())
 }
 
-pub async fn connect_request(pool: &PgPool, link: &str) -> Result<Option<Connecting>> {
-    let row = sqlx::query_as!(
-        Connecting,
-        r#"SELECT tg_id, username, first_name FROM connect_requests
+pub async fn connect_request(pool: &PgPool, link: &str) -> Result<Option<Account>> {
+    let row = sqlx::query!(
+        r#"SELECT tg_id, username, first_name, language FROM connect_requests
            WHERE link_hash = $1 AND created_at > now() - $2::text::interval"#,
         secret_hash(link),
         CONNECT_TTL
     )
     .fetch_optional(pool)
     .await?;
-    Ok(row)
+    Ok(row.map(|r| Account {
+        tg_id: r.tg_id,
+        username: r.username,
+        first_name: r.first_name,
+        lang: known_lang(r.language),
+    }))
+}
+
+fn known_lang(code: Option<String>) -> Lang {
+    code.and_then(|c| Lang::from_code(&c)).unwrap_or_default()
+}
+
+/// The language of the attempt that goes on in this browser. An old one will do too: only
+/// the language of a page depends on it.
+pub async fn connect_language(pool: &PgPool, browser: &str) -> Result<Option<Lang>> {
+    let row = sqlx::query_scalar!(
+        "SELECT language FROM connect_requests WHERE browser_hash = $1",
+        secret_hash(browser)
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(known_lang))
 }
 
 /// Binds the attempt to the browser in which the user confirmed it. Returns false
@@ -1079,20 +1161,24 @@ pub async fn take_connect_state(
     pool: &PgPool,
     browser: &str,
     state: &str,
-) -> Result<Option<Connecting>> {
-    let row = sqlx::query_as!(
-        Connecting,
+) -> Result<Option<Account>> {
+    let row = sqlx::query!(
         r#"UPDATE connect_requests SET state_hash = NULL
            WHERE browser_hash = $1 AND state_hash = $2
              AND created_at > now() - $3::text::interval
-           RETURNING tg_id, username, first_name"#,
+           RETURNING tg_id, username, first_name, language"#,
         secret_hash(browser),
         secret_hash(state),
         CONNECT_TTL
     )
     .fetch_optional(pool)
     .await?;
-    Ok(row)
+    Ok(row.map(|r| Account {
+        tg_id: r.tg_id,
+        username: r.username,
+        first_name: r.first_name,
+        lang: known_lang(r.language),
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1334,7 +1420,7 @@ pub enum ConnectOutcome {
 /// owner, another administrator starts with an empty space.
 pub async fn connect_space(
     pool: &PgPool,
-    who: &Connecting,
+    who: &Account,
     github_user_id: i64,
     repo: &Repo,
     installation_id: i64,
@@ -1354,11 +1440,14 @@ pub async fn connect_space(
     .await?;
 
     sqlx::query!(
-        r#"INSERT INTO users (tg_id, username, first_name) VALUES ($1, $2, $3)
-           ON CONFLICT (tg_id) DO UPDATE SET username = EXCLUDED.username, first_name = EXCLUDED.first_name"#,
+        r#"INSERT INTO users (tg_id, username, first_name, language) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (tg_id) DO UPDATE
+           SET username = EXCLUDED.username, first_name = EXCLUDED.first_name,
+               language = COALESCE(users.language, EXCLUDED.language)"#,
         who.tg_id,
         who.username,
-        who.first_name
+        who.first_name,
+        who.lang.code()
     )
     .execute(&mut *tx)
     .await?;
@@ -2191,7 +2280,7 @@ pub mod tests {
         .unwrap();
 
         let (alice, bob) = (unique_id(), unique_id());
-        let joined = accept_invite(&pool, &code, alice, Some("alice"), "Alice", 50)
+        let joined = accept_invite(&pool, &code, &named(alice, Some("alice"), "Alice"), 50)
             .await
             .unwrap();
         assert!(
@@ -2199,13 +2288,13 @@ pub mod tests {
         );
 
         // Re-using as an existing member does not burn a use and reports membership.
-        let again = accept_invite(&pool, &code, alice, None, "Alice", 50)
+        let again = accept_invite(&pool, &code, &named(alice, None, "Alice"), 50)
             .await
             .unwrap();
         assert!(matches!(again, InviteOutcome::AlreadyMember(_)));
 
         // Single-use invite is exhausted for anyone else.
-        let used_up = accept_invite(&pool, &code, bob, None, "Bob", 50)
+        let used_up = accept_invite(&pool, &code, &named(bob, None, "Bob"), 50)
             .await
             .unwrap();
         assert!(matches!(used_up, InviteOutcome::Invalid));
@@ -2243,13 +2332,13 @@ pub mod tests {
         .unwrap();
         let user = unique_id();
         assert!(matches!(
-            accept_invite(&pool, &code, user, None, "U", 50)
+            accept_invite(&pool, &code, &named(user, None, "U"), 50)
                 .await
                 .unwrap(),
             InviteOutcome::Invalid
         ));
         assert!(matches!(
-            accept_invite(&pool, "no-such-code", user, None, "U", 50)
+            accept_invite(&pool, "no-such-code", &named(user, None, "U"), 50)
                 .await
                 .unwrap(),
             InviteOutcome::Invalid
@@ -2407,11 +2496,20 @@ pub mod tests {
         );
     }
 
-    pub fn person(tg_id: i64) -> Connecting {
-        Connecting {
+    pub fn named(tg_id: i64, username: Option<&str>, first_name: &str) -> Account {
+        Account {
+            username: username.map(String::from),
+            first_name: first_name.into(),
+            ..person(tg_id)
+        }
+    }
+
+    pub fn person(tg_id: i64) -> Account {
+        Account {
             tg_id,
             username: None,
             first_name: "P".into(),
+            lang: Lang::En,
         }
     }
 
@@ -2459,7 +2557,7 @@ pub mod tests {
         create_invite(&pool, &code, old, anna, expires, 1)
             .await
             .unwrap();
-        accept_invite(&pool, &code, member, None, "M", 50)
+        accept_invite(&pool, &code, &named(member, None, "M"), 50)
             .await
             .unwrap();
         upsert_page(&pool, old, &published("pages/x", "X", member, Utc::now()))
@@ -2822,6 +2920,41 @@ pub mod tests {
         assert_eq!(left, expected);
         let page = page(&pool, id, "p/x").await.unwrap().unwrap();
         assert!(!page.listed, "the place decides, not meta.json");
+    }
+
+    /// The first message decides, then only `/language`.
+    #[tokio::test]
+    async fn a_language_is_remembered_once() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let id = unique_id();
+        // Nothing is stored about strangers.
+        assert_eq!(language(&pool, id, Lang::Ru).await.unwrap(), Lang::Ru);
+        assert_eq!(language_of(&pool, id).await, Lang::En);
+        assert!(super::person(&pool, id).await.unwrap().is_none());
+
+        // Somebody from the time before languages.
+        sqlx::query!("INSERT INTO users (tg_id) VALUES ($1)", id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(language_of(&pool, id).await, Lang::En);
+        assert_eq!(language(&pool, id, Lang::Es).await.unwrap(), Lang::Es);
+        for telegram in Lang::ALL {
+            assert_eq!(language(&pool, id, telegram).await.unwrap(), Lang::Es);
+        }
+        let russian = Account {
+            lang: Lang::Ru,
+            ..person(id)
+        };
+        set_language(&pool, &russian).await.unwrap();
+        assert_eq!(language(&pool, id, Lang::En).await.unwrap(), Lang::Ru);
+        assert_eq!(language_of(&pool, id).await, Lang::Ru);
+
+        // The database takes nothing else.
+        let unknown = sqlx::query!("UPDATE users SET language = 'de' WHERE tg_id = $1", id);
+        assert!(unknown.execute(&pool).await.is_err());
     }
 
     /// A comparison whose mark has run out must not end the next one.
