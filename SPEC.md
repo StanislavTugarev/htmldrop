@@ -218,7 +218,7 @@ The bot compares its list with `main` in two cases: when the owner sends `/index
 ### Commands
 
 - `/start [inv_<code>]`, `/help`
-- `/guide` — how to make a page with an AI: a short prompt to copy, how to send the file, and the steps for one's own space for those who may use `/connect`. Like other commands, it does not answer strangers
+- `/guide` — how to make a page with an AI: a prompt to copy that begins with the place for one's own description, how to send the file, and the steps for one's own space for those who may use `/connect`. Like other commands, it does not answer strangers
 - `/list` — my pages in the space (the owner sees all), with "Open" / "Replace" / "Delete" buttons
 - `/index` (owner) — compare the list of pages with the repository, see above
 - `/delete <slug|id>` — delete (with confirmation)

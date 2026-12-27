@@ -28,7 +28,9 @@ async fn everyone_is_told_what_to_do_next() {
         assert!(text.contains("3. Send /connect."), "{text}");
     }
     anna.say("/guide");
-    let guide = anna.expect("Make a web page as one self-contained").await;
+    let guide = anna
+        .expect("Make a web page: [describe the page here]")
+        .await;
     assert!(guide.contains("connect your own repository"), "{guide}");
     assert!(guide.contains("Pages are public"), "{guide}");
     anna.say("/help");

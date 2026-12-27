@@ -220,28 +220,34 @@ pub fn display_name(first_name: &str, username: Option<&str>, tg_id: i64) -> Str
 pub fn prompt(max_html_bytes: usize) -> String {
     format!(
         "\
-Make a web page as one self-contained .html file.
+Make a web page: [describe the page here]
 
-- Put all CSS, JavaScript and images inside the file. Load nothing from other sites: no CDN, web fonts or trackers.
+Requirements:
+- One self-contained .html file. Put all CSS, JavaScript and images inside it. Load nothing from other sites: no CDN, web fonts or trackers.
 - Start with <!doctype html>. Set the language, UTF-8, a viewport, a short <title> and a <meta name=\"description\">: both are shown in the list of pages.
 - It must work on a phone, in light and dark themes.
-- It is static hosting: there is no server. The page is public, so put no passwords, API keys or private data in it.
+- It is static hosting: there is no server and no shared storage. The page is public, so put no passwords, API keys or private data in it.
+- Anything a visitor changes on the page (checkboxes, notes, votes) can be saved only in that visitor's browser, on that device. Other people and other devices do not see it. If the page has such controls, say so next to them, for example \"Saved on this device only\".
+- If my description needs changes that everyone can see, do not fake it: tell me before you start that this hosting cannot do it, and ask what to do instead.
 - Keep the file under {}.
 - Other pages share the same localStorage. Start every key with a short name of this page, for example \"trip-budget:\".
 - Other pages on the same site can read localStorage and cookies, so store no passwords, keys or private data there.
 - Do not depend on window.claude or other chat features. If you use them, check that they exist, and make the page work without them.
-- Give me the result as a file to download.
-
-The page:",
+- Give me the result as a file to download.",
         megabytes(max_html_bytes)
     )
 }
 
+/// The template's README says the same.
+const PROMPT_NOTE: &str =
+    "Replace the text in square brackets with a description of your page, and \
+     keep in mind that whatever a visitor changes on the page is saved only on that visitor's \
+     device.";
+
 pub fn guide(max_html_bytes: usize, can_connect: bool) -> String {
     let mut text = format!(
         "<b>How to make a page with an AI</b>\n\n\
-         1. Copy this prompt, write at the end what the page is about, and send it to Claude or \
-         another AI.\n\n\
+         1. Copy this prompt and send it to Claude or another AI. {PROMPT_NOTE}\n\n\
          <pre>{}</pre>\n\n\
          2. Download the .html file and send it to me as a document.\n\
          3. Look at the preview and press “Publish”.\n\n\
@@ -1647,7 +1653,9 @@ mod tests {
         assert!(prompt.contains("- Keep the file under 5 MB.\n"));
         let readme = include_str!("../../../template/README.md");
         assert!(readme.contains(&format!("```text\n{prompt}\n```")));
-        assert!(guide(DEFAULT_MAX_HTML_BYTES, false).contains(&esc(&prompt)));
+        assert!(readme.contains(PROMPT_NOTE));
+        let guide_text = guide(DEFAULT_MAX_HTML_BYTES, false);
+        assert!(guide_text.contains(&esc(&prompt)) && guide_text.contains(PROMPT_NOTE));
         // The bot names the size that it really takes.
         assert!(guide(1024 * 1024, false).contains("under 1 MB."));
     }
