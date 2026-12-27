@@ -7,7 +7,7 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::db::{self, ForgetOutcome};
-use crate::telegram::{log_unsent, tg_id, App, Tg};
+use crate::telegram::{log_unsent, remove_chat_menu, tg_id, App, Tg};
 use crate::texts;
 
 const CB_FORGET: &str = "fgt:yes";
@@ -84,6 +84,7 @@ pub async fn on_callback(
     let text = texts::forgotten(lang, &installations_url(app));
     let result = bot.edit_message_text(chat_id, message_id, text).await;
     log_unsent("confirm that data is deleted", result);
+    remove_chat_menu(bot, chat_id).await;
 
     // The messages do not say who it was. Somebody may have blocked the bot.
     for (member, space) in members {

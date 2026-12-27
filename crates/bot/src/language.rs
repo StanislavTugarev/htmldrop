@@ -12,7 +12,7 @@ use crate::connect;
 use crate::db::{self, Membership};
 use crate::github::{self, Change, FileChange, Unchanged};
 use crate::page::random_id;
-use crate::telegram::{account_of, log_unsent, tg_id, App, Tg};
+use crate::telegram::{account_of, log_unsent, tg_id, update_chat_menu, App, Tg};
 use crate::texts;
 
 // Callback data. <code> is one of the three known ones, everything else is ignored.
@@ -78,6 +78,7 @@ pub async fn on_callback(
             db::set_language(&app.db, &account_of(&q.from, chosen)?).await?;
             bot.edit_message_text(chat_id, message_id, texts::language_chosen(chosen))
                 .await?;
+            update_chat_menu(bot, chosen, chat_id, &q.from).await;
         }
         return Ok(());
     }

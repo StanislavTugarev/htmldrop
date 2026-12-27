@@ -123,6 +123,134 @@ async fn everybody_reads_their_own_language() {
     db.drop().await;
 }
 
+/// The common menus follow Telegram. Whoever has chosen another language has their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_menu_follows_the_chosen_language() {
+    let Some(db) = OwnDb::create().await else {
+        return;
+    };
+    let (world, mut olga, cfg) = start_world(&db.pool).await;
+    let mut max = Person::new("Max", &world);
+    let cfg = with_creators(cfg, SpaceCreators::Only(vec![olga.id]));
+    let bot = Process::start(&db.url, &cfg, false).await;
+    let menu = |person: &Person| world.lock().menus.get(&person.id).cloned();
+    // The menu comes after the answer.
+    async fn requested(world: &World, times: usize) {
+        for _ in 0..500 {
+            if world.lock().menu_requests >= times {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(std::mem::take(&mut world.lock().menu_requests), times);
+    }
+    const RUSSIAN: &str = "/list Опубликованные страницы";
+    const SPANISH: &str = "/list Páginas publicadas";
+
+    // Her Telegram is in English, and so is she.
+    olga.say("/start");
+    olga.expect("I publish HTML pages").await;
+    requested(&world, 1).await;
+    assert_eq!(menu(&olga), None);
+    for (button, answer, expected) in [
+        ("Русский", "Теперь я говорю", Some(RUSSIAN)),
+        ("Español", "Ahora te hablo", Some(SPANISH)),
+        ("English", "I speak English", None),
+        ("Русский", "Теперь я говорю", Some(RUSSIAN)),
+    ] {
+        olga.say("/language");
+        olga.expect("").await;
+        olga.press(button);
+        olga.expect(answer).await;
+        requested(&world, 1).await;
+        assert_eq!(menu(&olga).as_deref(), expected);
+    }
+
+    // `/start` and `/help` bring it up to date, other commands leave it alone.
+    for (command, answer) in [("/start", "Здравствуйте!"), ("/help", "Я публикую")]
+    {
+        world.lock().menus.insert(olga.id, "/old menu".into());
+        olga.say(command);
+        olga.expect(answer).await;
+        requested(&world, 1).await;
+        assert_eq!(menu(&olga).as_deref(), Some(RUSSIAN));
+    }
+    olga.say("/spaces");
+    olga.expect("Ваши пространства").await;
+    requested(&world, 0).await;
+    // Her Telegram becomes Russian too: the common menu will do.
+    olga.language = Some("ru");
+    olga.say("/start");
+    olga.expect("Здравствуйте!").await;
+    requested(&world, 1).await;
+    assert_eq!(menu(&olga), None);
+    olga.language = None;
+
+    // Telegram refuses: the commands work all the same.
+    world.lock().menus_broken = true;
+    olga.say("/start");
+    olga.expect("Здравствуйте!").await;
+    olga.say("/language");
+    olga.expect("На каком языке").await;
+    olga.press("Español");
+    olga.expect("Ahora te hablo").await;
+    olga.say("/help");
+    olga.expect("Publico páginas").await;
+    requested(&world, 3).await;
+    assert_eq!(olga.unread(), Vec::<String>::new());
+    world.lock().menus_broken = false;
+
+    // Strangers have no menu of their own, not even with an old button.
+    for text in ["/start", "/help", "/language"] {
+        max.say(text);
+        max.expect("by invitation only").await;
+    }
+    max.press_data("lng:ru");
+    requested(&world, 0).await;
+
+    // He joins, chooses, leaves, and is back with the language that he has chosen.
+    async fn invite(olga: &mut Person) -> String {
+        olga.say("/invite");
+        let invite = olga.expect("start=inv_").await;
+        format!("/start {}", invite.rsplit("start=").next().unwrap())
+    }
+    max.say(&invite(&mut olga).await);
+    max.expect("You were added").await;
+    requested(&world, 1).await;
+    assert_eq!(menu(&max), None);
+    max.say("/language");
+    max.expect("Which language").await;
+    max.press("Русский");
+    max.expect("Теперь я говорю").await;
+    requested(&world, 1).await;
+    sqlx::query("DELETE FROM memberships WHERE tg_id = $1")
+        .bind(max.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    world.lock().menus.clear();
+    max.say(&invite(&mut olga).await);
+    max.expect("Вы добавлены в пространство").await;
+    requested(&world, 1).await;
+    assert_eq!(menu(&max).as_deref(), Some(RUSSIAN));
+
+    // Nothing is left after `/forget_me`; nothing happens if he changes his mind.
+    max.say("/forget_me");
+    max.expect("Удалить ваши данные").await;
+    max.press("Отмена");
+    max.expect("Ничего не удалено").await;
+    requested(&world, 0).await;
+    max.say("/forget_me");
+    max.expect("Удалить ваши данные").await;
+    max.press("Да, удалить мои данные");
+    max.expect("Ваши данные удалены").await;
+    requested(&world, 1).await;
+    assert_eq!(menu(&max), None);
+    bot.stop().await;
+    db.drop().await;
+}
+
 /// Pages of `/connect` are in the language of whoever started, not of the browser.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_browser_speaks_like_the_chat() {
