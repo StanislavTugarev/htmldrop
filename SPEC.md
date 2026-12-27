@@ -66,7 +66,7 @@ The bot repository is public: template repos download the `build-index` binary f
 
 - `pages/<slug>/index.html` + `pages/<slug>/meta.json` — **listed** pages, shown in the navigator.
 - `p/<random-id>/index.html` + `meta.json` — **unlisted** pages, not shown in the navigator. `random-id` is 10 characters of `[a-z0-9]`.
-- `site.json` — `{ "title": "...", "description": "..." }`, the navigator heading.
+- `site.json` — `{ "title": "...", "description": "...", "lang": "en" }`, the navigator heading and its language: `en`, `es` or `ru`. Without `lang`, or with anything else in it, the language is English.
 - `meta.json` is written by the bot: `{ "title", "description", "listed", "published_at", "updated_at" }` (times in RFC 3339). **No Telegram IDs or author names in the repo**: the repo may be public, so authorship is stored only in the bot's database.
 
 ### Mapping repo paths to URLs
@@ -100,6 +100,7 @@ The "repo path → URL" mapping is implemented by **one function in the `site` c
 - Generates `_site/index.html`: reads `site.json` and every `pages/*/meta.json`, sorts by `updated_at` (newest first), renders cards: title (a link to `<slug>/`), description, update date.
 - Navigator: one self-contained HTML file, inline CSS, light/dark theme via `prefers-color-scheme`, responsive, no JS (or a minimum). Neat, without excess. Contains `<meta name="robots" content="noindex, nofollow">`.
 - The navigator template is a string constant in `site` (`include_str!` from an `.html` file in the crate), filled in by hand. No template engines.
+- The language from `site.json` sets the `lang` attribute, the format of dates and the text of an empty navigator (since v0.1.2; older versions ignore the field). Titles and descriptions are shown as they are.
 - Every string from `meta.json` is escaped (`&`, `<`, `>`, `"`, `'`). The escaping function lives in `site`, and the bot uses the same one.
 - A broken or missing `meta.json` means the page is skipped with a warning on stderr, and the process exits with code 0.
 - The `Meta` type (serde) is defined in `site` and used by the bot to write `meta.json`, so the schema cannot diverge.
