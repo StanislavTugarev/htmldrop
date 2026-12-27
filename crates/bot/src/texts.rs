@@ -289,14 +289,14 @@ pub fn help(lang: Lang, is_owner: bool, can_connect: bool) -> String {
          “{publish}”, pondré la página en línea y te enviaré el enlace en cuanto se abra.\n\n\
          /guide — cómo hacer una página con una IA\n\
          /list — páginas publicadas, con botones para abrirlas, reemplazarlas y borrarlas\n\
-         /delete address — borrar una página por su dirección\n\
+         /delete dirección — borrar una página por su dirección\n\
          /spaces — tus espacios",
         "Я публикую HTML-страницы на GitHub Pages.\n\n\
          Пришлите мне файл .html как документ. Я покажу предпросмотр, а когда вы нажмёте \
          «{publish}», выложу страницу и пришлю ссылку, как только она откроется.\n\n\
          /guide — как сделать страницу с помощью ИИ\n\
          /list — опубликованные страницы с кнопками «открыть», «заменить» и «удалить»\n\
-         /delete address — удалить страницу по адресу\n\
+         /delete адрес — удалить страницу по адресу\n\
          /spaces — ваши пространства",
         publish = publish_new_button(lang)
     );
@@ -574,9 +574,9 @@ pub fn choose_site_language(lang: Lang, repo: &str) -> String {
 pub fn changing_site_language(lang: Lang, repo: &str) -> String {
     tr!(
         lang,
-        "⏳ Changing the language of <b>{repo}</b>…",
-        "⏳ Cambiando el idioma de <b>{repo}</b>…",
-        "⏳ Меняю язык <b>{repo}</b>…",
+        "⏳ Changing the language of the site <b>{repo}</b>…",
+        "⏳ Cambiando el idioma del sitio <b>{repo}</b>…",
+        "⏳ Меняю язык сайта <b>{repo}</b>…",
         repo = esc(repo)
     )
 }
@@ -585,11 +585,11 @@ pub fn changing_site_language(lang: Lang, repo: &str) -> String {
 pub fn site_language_changed(lang: Lang, repo: &str, chosen: Lang, site_url: &str) -> String {
     tr!(
         lang,
-        "✅ The language of <b>{repo}</b> is {chosen} now. The site is being rebuilt, usually this \
+        "✅ The language of the site <b>{repo}</b> is {chosen} now. The site is being rebuilt, usually this \
          takes a minute or two.\n{url}",
-        "✅ El idioma de <b>{repo}</b> ahora es: {chosen}. El sitio se está reconstruyendo, suele \
+        "✅ El idioma del sitio <b>{repo}</b> ahora es: {chosen}. El sitio se está reconstruyendo, suele \
          tardar uno o dos minutos.\n{url}",
-        "✅ Теперь язык <b>{repo}</b> — {chosen}. Сайт пересобирается, обычно это занимает \
+        "✅ Теперь язык сайта <b>{repo}</b> — {chosen}. Сайт пересобирается, обычно это занимает \
          минуту-две.\n{url}",
         repo = esc(repo),
         chosen = language_name(chosen),
@@ -600,9 +600,9 @@ pub fn site_language_changed(lang: Lang, repo: &str, chosen: Lang, site_url: &st
 pub fn site_language_same(lang: Lang, repo: &str, chosen: Lang) -> String {
     tr!(
         lang,
-        "ℹ️ The language of <b>{repo}</b> is {chosen} already. Nothing was changed.",
-        "ℹ️ El idioma de <b>{repo}</b> ya es: {chosen}. No se ha cambiado nada.",
-        "ℹ️ Язык <b>{repo}</b> уже {chosen}. Ничего не изменилось.",
+        "ℹ️ The language of the site <b>{repo}</b> is {chosen} already. Nothing was changed.",
+        "ℹ️ El idioma del sitio <b>{repo}</b> ya es: {chosen}. No se ha cambiado nada.",
+        "ℹ️ Язык сайта <b>{repo}</b> уже {chosen}. Ничего не изменилось.",
         repo = esc(repo),
         chosen = language_name(chosen)
     )
@@ -661,11 +661,11 @@ pub fn upgrade_generator(
 pub fn site_json_broken(lang: Lang, repo: &str) -> String {
     tr!(
         lang,
-        "❌ I could not change the language of <b>{repo}</b>: I cannot read its site.json. Nothing \
+        "❌ I could not change the language of the site <b>{repo}</b>: I cannot read its site.json. Nothing \
          was changed. Correct the file or delete it, then try again.",
-        "❌ No he podido cambiar el idioma de <b>{repo}</b>: no puedo leer su site.json. No se ha \
+        "❌ No he podido cambiar el idioma del sitio <b>{repo}</b>: no puedo leer su site.json. No se ha \
          cambiado nada. Corrige el archivo o bórralo e inténtalo de nuevo.",
-        "❌ Не удалось сменить язык <b>{repo}</b>: я не могу прочитать site.json. Ничего не \
+        "❌ Не удалось сменить язык сайта <b>{repo}</b>: я не могу прочитать site.json. Ничего не \
          изменилось. Исправьте файл или удалите его и попробуйте ещё раз.",
         repo = esc(repo)
     )
@@ -674,11 +674,11 @@ pub fn site_json_broken(lang: Lang, repo: &str) -> String {
 pub fn site_language_failed(lang: Lang, repo: &str) -> String {
     tr!(
         lang,
-        "❌ Could not change the language of <b>{repo}</b>: GitHub returned an error. Please try \
+        "❌ Could not change the language of the site <b>{repo}</b>: GitHub returned an error. Please try \
          again a bit later: /spaces.",
-        "❌ No se ha podido cambiar el idioma de <b>{repo}</b>: GitHub ha devuelto un error. \
+        "❌ No se ha podido cambiar el idioma del sitio <b>{repo}</b>: GitHub ha devuelto un error. \
          Inténtalo de nuevo un poco más tarde: /spaces.",
-        "❌ Не удалось сменить язык <b>{repo}</b>: GitHub вернул ошибку. Попробуйте ещё раз чуть \
+        "❌ Не удалось сменить язык сайта <b>{repo}</b>: GitHub вернул ошибку. Попробуйте ещё раз чуть \
          позже: /spaces.",
         repo = esc(repo)
     )
@@ -2177,7 +2177,7 @@ pub fn code_foreign(lang: Lang) -> String {
         "⚠️ Этот код принадлежит другому аккаунту Telegram, поэтому я отменил ту попытку. Ничего не \
          подключено.\n\n\
          Если вы пришли сюда по ссылке, которую вам кто-то прислал, возможно, вас пытаются обмануть: \
-         с этим кодом он получил бы доступ к вашему репозиторию на GitHub. Никому его не \
+         с этим кодом обманщик получил бы доступ к вашему репозиторию на GitHub. Никому его не \
          отправляйте.\n\n\
          Если вы начали подключение сами, отправьте /connect с того аккаунта, которым хотите \
          пользоваться."
@@ -3050,8 +3050,8 @@ pub fn pages_are_yours(lang: Lang, space: &str, pages: i64) -> String {
          yours now: {pages}. See /list.",
         "ℹ️ Alguien que publicaba en <b>{space}</b> ha borrado sus datos del bot. Lo que publicó \
          ahora es tuyo: {pages}. Mira /list.",
-        "ℹ️ Один из авторов в <b>{space}</b> удалил свои данные из бота. Всё, что он опубликовал, \
-         теперь ваше: {pages}. Смотрите /list.",
+        "ℹ️ Один из авторов в <b>{space}</b> удалил свои данные из бота. Страницы этого автора \
+         теперь ваши: {pages}. Смотрите /list.",
         space = esc(space),
         pages = count(lang, pages, Noun::Page)
     )
@@ -3879,7 +3879,7 @@ mod tests {
             for name in &menu {
                 assert!(all.contains(&format!("\n/{name} ")), "{name}");
             }
-            assert!(all.contains("\n/delete address"));
+            assert!(all.contains("\n/delete "));
             assert!(!all.contains("/block"), "{all}");
             for (command, owner, creator) in [
                 ("/invite", true, false),
