@@ -754,29 +754,36 @@ pub async fn delete_page(pool: &PgPool, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// Records a published page and returns its id. `author_tg_id` only applies to a new page: the
-/// author never changes, so an owner's overwrite keeps the author's access.
-pub async fn upsert_page(
-    pool: &PgPool,
-    space_id: Uuid,
-    path: &str,
-    listed: bool,
-    title: &str,
-    author_tg_id: i64,
-    at: DateTime<Utc>,
-) -> Result<Uuid> {
+/// A page that has just been published.
+pub struct Published<'a> {
+    pub path: &'a str,
+    pub listed: bool,
+    pub title: &'a str,
+    /// Only for a new page: the author never changes, so an owner's overwrite keeps the
+    /// author's access.
+    pub author_tg_id: i64,
+    /// The git hash of its `meta.json`.
+    pub meta_sha: Option<&'a str>,
+    pub at: DateTime<Utc>,
+}
+
+/// Records a published page and returns its id.
+pub async fn upsert_page(pool: &PgPool, space_id: Uuid, page: &Published<'_>) -> Result<Uuid> {
     let id = sqlx::query_scalar!(
-        r#"INSERT INTO pages (space_id, path, listed, title, author_tg_id, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $6)
+        r#"INSERT INTO pages
+             (space_id, path, listed, title, author_tg_id, meta_sha, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
            ON CONFLICT (space_id, path) DO UPDATE
-           SET listed = EXCLUDED.listed, title = EXCLUDED.title, updated_at = EXCLUDED.updated_at
+           SET listed = EXCLUDED.listed, title = EXCLUDED.title, meta_sha = EXCLUDED.meta_sha,
+               updated_at = EXCLUDED.updated_at
            RETURNING id"#,
         space_id,
-        path,
-        listed,
-        title,
-        author_tg_id,
-        at
+        page.path,
+        page.listed,
+        page.title,
+        page.author_tg_id,
+        page.meta_sha,
+        page.at
     )
     .fetch_one(pool)
     .await?;
@@ -2133,6 +2140,22 @@ pub async fn forget(pool: &PgPool, tg_id: i64) -> Result<ForgetOutcome> {
 pub mod tests {
     use super::*;
 
+    pub fn published<'a>(
+        path: &'a str,
+        title: &'a str,
+        author_tg_id: i64,
+        at: DateTime<Utc>,
+    ) -> Published<'a> {
+        Published {
+            path,
+            listed: path.starts_with("pages/"),
+            title,
+            author_tg_id,
+            meta_sha: None,
+            at,
+        }
+    }
+
     pub async fn test_pool() -> Option<PgPool> {
         let url = std::env::var("TEST_DATABASE_URL").ok()?;
         Some(connect(&url).await.unwrap())
@@ -2346,7 +2369,7 @@ pub mod tests {
         assert!(unfinished(hour_ago).await.is_none());
 
         let t1 = Utc::now() - chrono::Duration::days(1);
-        upsert_page(&pool, space, "pages/first", true, "A", owner, t1)
+        upsert_page(&pool, space, &published("pages/first", "A", owner, t1))
             .await
             .unwrap();
         // An overwrite by someone else (the owner) keeps the original author.
@@ -2355,18 +2378,26 @@ pub mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        upsert_page(&pool, space, "pages/theirs", true, "A", author, t1)
+        upsert_page(&pool, space, &published("pages/theirs", "A", author, t1))
             .await
             .unwrap();
-        upsert_page(&pool, space, "pages/theirs", true, "B", owner, Utc::now())
-            .await
-            .unwrap();
+        upsert_page(
+            &pool,
+            space,
+            &published("pages/theirs", "B", owner, Utc::now()),
+        )
+        .await
+        .unwrap();
         let theirs = page(&pool, space, "pages/theirs").await.unwrap().unwrap();
         assert_eq!(theirs.author_tg_id, author, "overwrite keeps the author");
 
-        upsert_page(&pool, space, "pages/first", true, "B", owner, Utc::now())
-            .await
-            .unwrap();
+        upsert_page(
+            &pool,
+            space,
+            &published("pages/first", "B", owner, Utc::now()),
+        )
+        .await
+        .unwrap();
         let page = page(&pool, space, "pages/first").await.unwrap().unwrap();
         assert_eq!(page.author_tg_id, owner);
         assert_eq!(
@@ -2431,7 +2462,7 @@ pub mod tests {
         accept_invite(&pool, &code, member, None, "M", 50)
             .await
             .unwrap();
-        upsert_page(&pool, old, "pages/x", true, "X", member, Utc::now())
+        upsert_page(&pool, old, &published("pages/x", "X", member, Utc::now()))
             .await
             .unwrap();
 
@@ -2476,7 +2507,7 @@ pub mod tests {
         let (anna, boris) = (unique_id(), unique_id());
         let repo = some_repo("site");
         let old = new_space(connect_repo(&pool, anna, &repo, 1).await);
-        upsert_page(&pool, old, "pages/x", true, "X", anna, Utc::now())
+        upsert_page(&pool, old, &published("pages/x", "X", anna, Utc::now()))
             .await
             .unwrap();
         let taken = connect_repo(&pool, boris, &repo, 1).await;
@@ -2730,7 +2761,7 @@ pub mod tests {
             ("pages/renamed", old),
             ("pages/kept", old),
         ] {
-            upsert_page(&pool, id, path, true, "T", owner, updated)
+            upsert_page(&pool, id, &published(path, "T", owner, updated))
                 .await
                 .unwrap();
         }

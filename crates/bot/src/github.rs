@@ -1,7 +1,7 @@
 //! GitHub access: picking a client for a space and committing files through a
 //! pull request that is merged right away.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -611,6 +611,8 @@ impl std::error::Error for AddressTaken {}
 pub struct Merged {
     pub pr_number: u64,
     pub merge_sha: String,
+    /// Written files: path → git hash.
+    pub blobs: HashMap<String, String>,
 }
 
 /// What exists on GitHub so far, for cleanup after a failure.
@@ -701,7 +703,7 @@ async fn try_commit_via_pr(
         .await
         .context("reading main commit")?;
 
-    let mut tree = Vec::new();
+    let (mut tree, mut blobs) = (Vec::new(), HashMap::new());
     for file in &c.files {
         let sha = match &file.content {
             Some(content) => {
@@ -712,6 +714,7 @@ async fn try_commit_via_pr(
                     )
                     .await
                     .with_context(|| format!("creating blob for {}", file.path))?;
+                blobs.insert(file.path.clone(), blob.sha.clone());
                 Some(blob.sha)
             }
             // `sha: null` removes the path from the tree.
@@ -765,6 +768,7 @@ async fn try_commit_via_pr(
     Ok(Merged {
         pr_number: pr.number,
         merge_sha,
+        blobs,
     })
 }
 

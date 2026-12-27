@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO pages\n             (space_id, path, listed, title, author_tg_id, meta_sha, created_at, updated_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $7)\n           ON CONFLICT (space_id, path) DO UPDATE\n           SET listed = EXCLUDED.listed, title = EXCLUDED.title, meta_sha = EXCLUDED.meta_sha,\n               updated_at = EXCLUDED.updated_at\n           RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "pages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text",
+        "Int8",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d4e595d181aad48218ab9a188a5cf4f4b18051a9613b1e6f53bac85da0e31eb7"
+}

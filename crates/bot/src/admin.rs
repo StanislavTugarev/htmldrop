@@ -7,7 +7,7 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::db::{self, BlockTarget, SpaceInfo};
 use crate::github::{self, AnyRepo};
-use crate::telegram::{tg_id, App, Tg};
+use crate::telegram::{log_unsent, tg_id, App, Tg};
 use crate::texts;
 
 // Callback data. <target> is p:<Telegram id>, r:<repository id>[:<owner's account id>]
@@ -335,10 +335,11 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             let text = unblock(app, target, &target_name(app, target).await?).await?;
             bot.send_message(chat_id, text).await?;
             let (text, keyboard) = list_view(app).await?;
-            bot.edit_message_text(chat_id, message_id, text)
+            let result = bot
+                .edit_message_text(chat_id, message_id, text)
                 .reply_markup(keyboard)
-                .await
-                .ok();
+                .await;
+            log_unsent("refresh the list of blocks", result);
             return Ok(());
         }
         _ => texts::BLOCK_CANCELLED.to_string(),

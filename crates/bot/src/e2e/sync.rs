@@ -413,11 +413,12 @@ async fn the_list_follows_the_repository() {
     t.max.expect("Only the space owner").await;
     assert_eq!(t.world.lock().trees_read, 0);
 
-    // Just published: left alone, whatever the repository says.
+    // Just published: left alone, whatever the repository says. Only the page that is
+    // gone differs: the bot knows what it has written.
     let text = t.index().await;
     assert!(text.contains("in the repository: 2."), "{text}");
     assert!(
-        text.contains("Not checked: 3, published or deleted"),
+        text.contains("Not checked: 1, published or deleted"),
         "{text}"
     );
     assert!(!text.contains("matches"), "{text}");
@@ -426,7 +427,8 @@ async fn the_list_follows_the_repository() {
          UPDATE pages SET updated_at = updated_at - interval '14 minutes'",
     )
     .await;
-    assert!(t.index().await.contains("Not checked: 3"));
+    assert!(t.index().await.contains("Not checked: 1"));
+    assert_eq!(t.world.lock().blobs_read, 0);
     assert_eq!(t.pages().await.len(), 3);
 
     // Unfinished for longer than 15 minutes: also left alone.
@@ -993,6 +995,34 @@ async fn pages_are_found_when_a_repository_is_connected() {
     // The question and the removal. The first connection has added nothing to these.
     let log = t.world.lock().log[&t.olga.id].join("\n");
     assert_eq!(log.matches("pages in the repository: 0.").count(), 2);
+    t.stop().await;
+}
+
+/// The bot knows the hashes of what it has published itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publication_does_not_look_like_a_difference() {
+    let Some(mut t) = shared(|_| ()).await else {
+        return;
+    };
+    t.olga.publish("Rules").await;
+    let text = t.index().await;
+    assert!(text.contains("The list matches the repository."), "{text}");
+
+    // The new version has another title, and another `meta.json`.
+    t.olga.say("/list");
+    t.olga.expect("1 total").await;
+    t.olga.press("Replace 1");
+    t.olga.expect("Send me the new").await;
+    t.olga.send_page("New rules", "new");
+    t.olga.expect("This replaces").await;
+    t.olga.press("Replace the page");
+    t.olga.expect("Done").await;
+    let text = t.index().await;
+    assert!(text.contains("The list matches the repository."), "{text}");
+    t.hour_later().await;
+    let text = t.index().await;
+    assert!(text.contains("The list matches the repository."), "{text}");
+    assert_eq!(t.world.lock().blobs_read, 0);
     t.stop().await;
 }
 

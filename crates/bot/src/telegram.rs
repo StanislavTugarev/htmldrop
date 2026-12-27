@@ -20,6 +20,7 @@ use teloxide::types::{
     AllowedUpdate, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User,
 };
 use teloxide::update_listeners::{polling_default, webhooks, UpdateListener};
+use teloxide::{ApiError, RequestError};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -166,9 +167,8 @@ async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {
     };
     if let Err(e) = handle_message(&bot, &msg, &user, &app).await {
         tracing::error!(error = ?e, tg_id = user.id.0, "message handler failed");
-        bot.send_message(msg.chat.id, texts::SOMETHING_WRONG)
-            .await
-            .ok();
+        let result = bot.send_message(msg.chat.id, texts::SOMETHING_WRONG).await;
+        log_unsent("report a failed message handler", result);
     }
     Ok(())
 }
@@ -176,12 +176,41 @@ async fn on_message(bot: Tg, msg: Message, app: App) -> Result<()> {
 async fn on_callback(bot: Tg, q: CallbackQuery, app: App) -> Result<()> {
     if let Err(e) = handle_callback(&bot, &q, &app).await {
         tracing::error!(error = ?e, tg_id = q.from.id.0, "callback handler failed");
-        bot.answer_callback_query(q.id.clone())
+        let result = bot
+            .answer_callback_query(q.id.clone())
             .text(texts::SOMETHING_WRONG)
-            .await
-            .ok();
+            .await;
+        log_unsent("report a failed button handler", result);
     }
     Ok(())
+}
+
+/// For a message whose failure must not stop the work. The log gets what the message was
+/// for and the kind of the failure.
+pub fn log_unsent<T>(what: &'static str, result: Result<T, RequestError>) {
+    match result {
+        // The message already says that.
+        Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => {}
+        Err(e) => tracing::warn!(
+            what,
+            reason = failure_kind(&e),
+            "Telegram did not take a message"
+        ),
+    }
+}
+
+/// Not the error itself: it may repeat the text that was sent.
+fn failure_kind(e: &RequestError) -> String {
+    match e {
+        RequestError::Api(ApiError::CantParseEntities(_)) => "CantParseEntities".into(),
+        RequestError::Api(ApiError::Unknown(_)) => "unknown refusal".into(),
+        RequestError::Api(e) => format!("{e:?}"),
+        RequestError::RetryAfter(wait) => format!("retry after {} seconds", wait.seconds()),
+        RequestError::Network(e) if e.is_timeout() => "timeout".into(),
+        RequestError::Network(_) => "network".into(),
+        RequestError::InvalidJson { .. } => "invalid answer".into(),
+        RequestError::MigrateToChatId(_) | RequestError::Io(_) => "other".into(),
+    }
 }
 
 pub fn tg_id(user: &User) -> Result<i64> {
@@ -698,6 +727,30 @@ mod tests {
         assert_eq!(parse_command("hello", "htmldrop_bot"), None);
         assert_eq!(parse_command("/", "htmldrop_bot"), None);
         assert_eq!(parse_command("", "htmldrop_bot"), None);
+    }
+
+    #[test]
+    fn a_failure_does_not_repeat_the_message() {
+        let text = || "Unsupported start tag \"secret\"".to_string();
+        let unclear = std::io::Error::other(text());
+        for (e, expected) in [
+            (
+                ApiError::CantParseEntities(text()).into(),
+                "CantParseEntities",
+            ),
+            (ApiError::Unknown(text()).into(), "unknown refusal"),
+            (ApiError::BotBlocked.into(), "BotBlocked"),
+            (RequestError::Io(Arc::new(unclear)), "other"),
+            (
+                RequestError::InvalidJson {
+                    source: Arc::new(serde_json::from_str::<i64>("x").unwrap_err()),
+                    raw: text().into(),
+                },
+                "invalid answer",
+            ),
+        ] {
+            assert_eq!(failure_kind(&e), expected);
+        }
     }
 
     #[test]

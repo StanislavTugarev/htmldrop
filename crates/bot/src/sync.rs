@@ -22,7 +22,7 @@ use crate::db::{self, FoundPage, Membership, Sync, SyncClaim, Synced};
 use crate::github::{self, MetaFile};
 use crate::manage;
 use crate::page;
-use crate::telegram::{tg_id, App, Tg};
+use crate::telegram::{log_unsent, tg_id, App, Tg};
 use crate::texts;
 
 // Callback data.
@@ -70,7 +70,7 @@ pub async fn on_index(
     question: Option<MessageId>,
     app: &App,
 ) -> Result<()> {
-    let claim = db::claim_sync(&app.db, space.space_id, false).await?;
+    let claim = claim(app, space.space_id, false).await?;
     let (text, mark) = match claim {
         SyncClaim::Claimed(mark) => (texts::SYNCING.to_string(), Some(mark)),
         SyncClaim::Running(seconds) => (texts::sync_running(seconds), None),
@@ -78,7 +78,8 @@ pub async fn on_index(
     };
     let message_id = match question {
         Some(id) => {
-            bot.edit_message_text(chat_id, id, text).await.ok();
+            let result = bot.edit_message_text(chat_id, id, text).await;
+            log_unsent("answer /index", result);
             id
         }
         None => bot.send_message(chat_id, text).await?.id,
@@ -87,6 +88,20 @@ pub async fn on_index(
         spawn(bot, app, space, mark, 0, chat_id, message_id);
     }
     Ok(())
+}
+
+async fn claim(app: &App, space_id: Uuid, confirmed: bool) -> Result<SyncClaim> {
+    let claim = db::claim_sync(&app.db, space_id, confirmed).await?;
+    match claim {
+        SyncClaim::Claimed(_) => {}
+        SyncClaim::Running(seconds) => {
+            tracing::info!(%space_id, seconds, "not compared: another comparison is running");
+        }
+        SyncClaim::TooSoon(seconds) => {
+            tracing::info!(%space_id, seconds, "not compared: the last one was less than a minute ago");
+        }
+    }
+    Ok(claim)
 }
 
 /// Compares in the background and shows the result in the given message.
@@ -109,11 +124,13 @@ fn spawn(
         let edited = bot
             .edit_message_text(chat_id, message_id, &text)
             .reply_markup(keyboard.clone());
-        if let Err(e) = edited.await {
+        let edited = edited.await;
+        if edited.is_err() {
+            log_unsent("show the result of a comparison", edited);
             // The person may have deleted the message; the result comes anyway.
-            tracing::warn!(error = ?e, "failed to show the result of a comparison");
             let sent = bot.send_message(chat_id, text).reply_markup(keyboard);
-            sent.await.ok();
+            let result = sent.await;
+            log_unsent("show the result of a comparison", result);
         }
     });
 }
@@ -121,8 +138,7 @@ fn spawn(
 /// The same comparison right after a repository was connected. It is silent if there
 /// are no pages. The space is connected whatever happens here.
 pub async fn after_connect(bot: &Tg, chat_id: ChatId, space: Membership, app: &App) -> Result<()> {
-    let SyncClaim::Claimed(mark) = db::claim_sync(&app.db, space.space_id, false).await? else {
-        tracing::info!(space_id = %space.space_id, "compared less than a minute ago");
+    let SyncClaim::Claimed(mark) = claim(app, space.space_id, false).await? else {
         return Ok(());
     };
     let (bot, app) = (bot.clone(), app.clone());
@@ -138,9 +154,7 @@ pub async fn after_connect(bot: &Tg, chat_id: ChatId, space: Membership, app: &A
             Outcome::Lost => return,
         };
         let sent = bot.send_message(chat_id, text).reply_markup(keyboard);
-        if let Err(e) = sent.await {
-            tracing::warn!(error = ?e, "failed to show the result of a comparison");
-        }
+        log_unsent("show the result of a comparison", sent.await);
     });
     Ok(())
 }
@@ -161,23 +175,25 @@ async fn run(
     mark: DateTime<Utc>,
     confirmed: usize,
 ) -> Outcome {
+    let started = Instant::now();
     let result = async {
-        let read_until = Instant::now() + READ_LIMIT;
+        let read_until = started + READ_LIMIT;
         connect::ensure_admin(bot, app, space).await?;
         compare(bot, app, space, confirmed, read_until).await
     };
     let result = tokio::time::timeout(TIME_LIMIT, result).await;
+    let ms = started.elapsed().as_millis() as u64;
     if let Err(e) = db::end_sync(&app.db, space.space_id, mark).await {
         // The mark runs out by itself.
         tracing::warn!(error = ?e, "failed to record the end of a comparison");
     }
     match result.unwrap_or_else(|_| Err(anyhow::anyhow!("took too long"))) {
         Ok(report) => {
-            tracing::info!(space_id = %space.space_id, ?report, "pages compared with the repository");
+            tracing::info!(space_id = %space.space_id, ms, ?report, "pages compared with the repository");
             Outcome::Compared(report)
         }
         Err(e) => {
-            tracing::warn!(error = ?e, space_id = %space.space_id, "pages not compared with the repository");
+            tracing::warn!(error = ?e, space_id = %space.space_id, ms, "pages not compared with the repository");
             if connect::lost_access(bot, app, space).await {
                 Outcome::Lost
             } else {
@@ -443,7 +459,7 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
         return on_index(bot, chat_id, &space, Some(message_id), app).await;
     }
     // The button can be pressed many times before it disappears.
-    let mark = match db::claim_sync(&app.db, space_id, true).await? {
+    let mark = match claim(app, space_id, true).await? {
         SyncClaim::Claimed(mark) => mark,
         SyncClaim::Running(seconds) | SyncClaim::TooSoon(seconds) => {
             bot.answer_callback_query(q.id.clone())
@@ -453,11 +469,13 @@ pub async fn on_callback(bot: &Tg, q: &CallbackQuery, data: &str, app: &App) -> 
             return Ok(());
         }
     };
-    bot.answer_callback_query(q.id.clone()).await.ok();
+    let result = bot.answer_callback_query(q.id.clone()).await;
+    log_unsent("answer a button", result);
     // Without the button, so that it is not pressed twice.
-    bot.edit_message_text(chat_id, message_id, texts::SYNCING)
-        .await
-        .ok();
+    let result = bot
+        .edit_message_text(chat_id, message_id, texts::SYNCING)
+        .await;
+    log_unsent("show that a comparison goes on", result);
     // The repository is read again: it may have changed since the question.
     spawn(bot, app, &space, mark, confirmed, chat_id, message_id);
     Ok(())

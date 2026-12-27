@@ -46,7 +46,8 @@ struct Fake {
     /// (url, secret) of the registered webhook.
     webhook: Option<(String, String)>,
     // GitHub
-    blobs: Vec<String>,
+    /// By hash.
+    blobs: HashMap<String, String>,
     trees: Vec<Files>,
     commits: Vec<usize>,
     branches: HashMap<String, usize>,
@@ -473,8 +474,9 @@ impl Fake {
                 json!({ "tree": sha(self.commits[commit]) })
             }
             ("POST", "git/blobs") => {
-                self.blobs.push(body["content"].as_str().unwrap().into());
-                sha(self.blobs.len() - 1)
+                let content = body["content"].as_str().unwrap();
+                self.blobs.insert(blob_sha(content), content.into());
+                json!({ "sha": blob_sha(content) })
             }
             ("POST", "git/trees") => {
                 let mut files = self.trees[index(&body["base_tree"])].clone();
@@ -486,7 +488,10 @@ impl Fake {
                             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                         }
                     } else {
-                        files.insert(path.into(), self.blobs[index(&entry["sha"])].clone());
+                        files.insert(
+                            path.into(),
+                            self.blobs[entry["sha"].as_str().unwrap()].clone(),
+                        );
                     }
                 }
                 self.trees.push(files);
