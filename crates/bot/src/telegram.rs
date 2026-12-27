@@ -18,7 +18,8 @@ use teloxide::error_handlers::LoggingErrorHandler;
 use teloxide::prelude::*;
 use teloxide::stop::mk_stop_token;
 use teloxide::types::{
-    AllowedUpdate, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, User,
+    AllowedUpdate, BotCommand, BotCommandScope, InlineKeyboardButton, InlineKeyboardMarkup,
+    MessageId, User,
 };
 use teloxide::update_listeners::{polling_default, webhooks, UpdateListener};
 use teloxide::{ApiError, RequestError};
@@ -55,14 +56,16 @@ pub struct App {
 
 const INVITE_TTL_DAYS: i64 = 7;
 
-/// The menu follows the language of Telegram, not `/language`: Telegram chooses between
-/// these lists by itself.
+fn menu(lang: Lang) -> Vec<BotCommand> {
+    let commands = texts::commands(lang).into_iter();
+    let command = |(command, description)| BotCommand::new(command, description);
+    commands.map(command).collect()
+}
+
+/// The common menus: Telegram chooses between them by its own language.
 pub async fn set_commands(bot: &Tg) -> Result<()> {
     for lang in Lang::ALL {
-        let commands = texts::commands(lang)
-            .into_iter()
-            .map(|(command, description)| BotCommand::new(command, description));
-        let request = bot.set_my_commands(commands);
+        let request = bot.set_my_commands(menu(lang));
         // Without a language code: for everyone whose language has no list.
         match lang {
             Lang::En => request.await?,
@@ -70,6 +73,28 @@ pub async fn set_commands(bot: &Tg) -> Result<()> {
         };
     }
     Ok(())
+}
+
+fn only_chat(chat_id: ChatId) -> BotCommandScope {
+    BotCommandScope::Chat {
+        chat_id: chat_id.into(),
+    }
+}
+
+/// Somebody who has chosen another language than their Telegram has gets a menu of their
+/// own, everybody else has the common one. Not for strangers. The menu is not worth
+/// failing or delaying an answer, so this comes after it.
+pub async fn update_chat_menu(bot: &Tg, lang: Lang, chat_id: ChatId, user: &User) {
+    if lang == telegram_language(user) {
+        return remove_chat_menu(bot, chat_id).await;
+    }
+    let request = bot.set_my_commands(menu(lang)).scope(only_chat(chat_id));
+    log_unsent("set the menu of a chat", request.await);
+}
+
+pub async fn remove_chat_menu(bot: &Tg, chat_id: ChatId) {
+    let request = bot.delete_my_commands().scope(only_chat(chat_id));
+    log_unsent("remove the menu of a chat", request.await);
 }
 
 /// How long a shutdown may take. Cloud Run kills the process 10 seconds after SIGTERM.
@@ -306,7 +331,7 @@ async fn handle_message(bot: &Tg, lang: Lang, msg: &Message, user: &User, app: &
     // the warning is for blocked people too. They have no `/connect` of their own.
     if let (Some(("start", arg)), false) = (command, blocked) {
         if let Some(code) = arg.strip_prefix("inv_") {
-            return accept_invite(bot, lang, msg, &account_of(user, lang)?, code, app).await;
+            return accept_invite(bot, lang, msg, user, code, app).await;
         }
     }
 
@@ -366,10 +391,12 @@ async fn handle_message(bot: &Tg, lang: Lang, msg: &Message, user: &User, app: &
             let is_owner = all.iter().any(|s| s.is_owner() && !s.disconnected);
             bot.send_message(msg.chat.id, texts::help(lang, is_owner, can_connect))
                 .await?;
+            update_chat_menu(bot, lang, msg.chat.id, user).await;
             return Ok(());
         }
         _ => {}
     }
+    let starts = matches!(command, Some(("start", _)));
     let (disconnected, spaces): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.disconnected);
     if spaces.is_empty() {
         let text = if disconnected.is_empty() {
@@ -378,6 +405,9 @@ async fn handle_message(bot: &Tg, lang: Lang, msg: &Message, user: &User, app: &
             texts::all_disconnected(lang, &disconnected, can_connect)
         };
         bot.send_message(msg.chat.id, text).await?;
+        if starts {
+            update_chat_menu(bot, lang, msg.chat.id, user).await;
+        }
         return Ok(());
     }
 
@@ -452,6 +482,9 @@ async fn handle_message(bot: &Tg, lang: Lang, msg: &Message, user: &User, app: &
         None => texts::send_a_file(lang),
     };
     bot.send_message(msg.chat.id, reply).await?;
+    if starts {
+        update_chat_menu(bot, lang, msg.chat.id, user).await;
+    }
     Ok(())
 }
 
@@ -481,11 +514,12 @@ async fn accept_invite(
     bot: &Tg,
     lang: Lang,
     msg: &Message,
-    who: &Account,
+    user: &User,
     code: &str,
     app: &App,
 ) -> Result<()> {
-    let outcome = db::accept_invite(&app.db, code, who, app.cfg.max_members_per_space).await?;
+    let who = account_of(user, lang)?;
+    let outcome = db::accept_invite(&app.db, code, &who, app.cfg.max_members_per_space).await?;
     let reply = match &outcome {
         InviteOutcome::Invalid => texts::invite_invalid(lang),
         InviteOutcome::Full => texts::space_full(lang),
@@ -493,6 +527,13 @@ async fn accept_invite(
         InviteOutcome::Joined(m) => texts::invite_joined(lang, &m.name(), &m.pages_base_url),
     };
     bot.send_message(msg.chat.id, reply).await?;
+    // Whoever comes back may have chosen a language before.
+    if matches!(
+        outcome,
+        InviteOutcome::Joined(_) | InviteOutcome::AlreadyMember(_)
+    ) {
+        update_chat_menu(bot, lang, msg.chat.id, user).await;
+    }
 
     if let InviteOutcome::Joined(m) = outcome {
         tracing::info!(tg_id = who.tg_id, space_id = %m.space_id, "user joined space via invite");

@@ -45,6 +45,12 @@ struct Fake {
     chats: HashMap<i64, BTreeMap<i64, (String, Value)>>,
     /// Per chat: every text ever sent, edited in, or shown as an alert.
     log: HashMap<i64, Vec<String>>,
+    /// Per chat: the first line of its own menu, "/command description".
+    menus: HashMap<i64, String>,
+    /// Requests about the menu of one chat.
+    menu_requests: usize,
+    /// Telegram refuses them.
+    menus_broken: bool,
     /// (url, secret) of the registered webhook.
     webhook: Option<(String, String)>,
     // GitHub
@@ -180,6 +186,12 @@ async fn serve(
     if api_method == "GetUpdates" && w.lock().updates.is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    if api_method.ends_with("MyCommands") && w.lock().menus_broken {
+        w.lock().menu_requests += 1;
+        let refusal = "Bad Request: chat not found";
+        return Json(json!({ "ok": false, "error_code": 400, "description": refusal }))
+            .into_response();
+    }
     let result = w.lock().telegram(api_method, &json_body);
     Json(json!({ "ok": true, "result": result })).into_response()
 }
@@ -249,6 +261,21 @@ impl Fake {
             }
             "GetWebhookInfo" => {
                 json!({ "url": "", "has_custom_certificate": false, "pending_update_count": 0 })
+            }
+            "SetMyCommands" | "DeleteMyCommands" => {
+                // The common menus are set in `main`, which the tests do not run.
+                assert_eq!(body["scope"]["type"], "chat", "{body}");
+                assert!(body["language_code"].is_null(), "{body}");
+                let chat = body["scope"]["chat_id"].as_i64().unwrap();
+                self.menu_requests += 1;
+                if method == "DeleteMyCommands" {
+                    self.menus.remove(&chat);
+                } else {
+                    let field = |k: &str| body["commands"][0][k].as_str().unwrap().to_string();
+                    let first = format!("/{} {}", field("command"), field("description"));
+                    self.menus.insert(chat, first);
+                }
+                json!(true)
             }
             "SetWebhook" => {
                 let field = |k: &str| body[k].as_str().unwrap().to_string();
